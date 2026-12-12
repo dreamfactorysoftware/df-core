@@ -307,7 +307,8 @@ class Service extends BaseSystemModel
     }
 
     /**
-     * Override selectByRequest to apply RBAC filtering for API docs
+     * Lists only the services in the caller's role. The rule is the same for
+     * every filter, and for selectByIds(), which reads through this method.
      *
      * @param array $criteria
      * @param array $options
@@ -315,69 +316,53 @@ class Service extends BaseSystemModel
      */
     public static function selectByRequest(array $criteria = [], array $options = [])
     {
-        $condition = array_get($criteria, 'condition', '');
-        $params = array_get($criteria, 'params', []);
-
-        // Detect different types of service listing requests that should be filtered by RBAC
-
-        // 1. API Docs Request: filtering for non-swagger services
-        $isApiDocsRequest = (
-            (strpos(strtolower($condition), 'type') !== false && strpos(strtolower($condition), 'not like') !== false) ||
-            (strpos($condition, '`type`') !== false && strpos($condition, 'NOT LIKE') !== false)
-        ) && (
-            !empty($params) && is_array($params) &&
-            count(array_filter($params, function($p) { return strpos($p, 'swagger') !== false; })) > 0
-        );
-
-        // 2. Services Management Request: general service listing (no specific type filter or type IN filter)
-        $isServicesManagementRequest = (
-            empty($condition) || // No filter condition
-            (strpos($condition, 'type in') !== false) || // Type IN filter (service type filtering)
-            (strpos($condition, '`type` IN') !== false) // SQL formatted type IN filter
-        );
-
-        // 3. Database Services Request: filtering for database-related service types
-        $isDatabaseServicesRequest = !empty($params) && is_array($params) &&
-            count(array_filter($params, function($p) {
-                return in_array($p, ['mysql', 'sqlite', 'postgres', 'sqlserver', 'mongodb', 'cassandra', 'oracle', 'firebird']);
-            })) > 0;
-
-        // 4. Role Configuration Request: when configuring service access for roles
-        // This can be detected by checking if we're in a role management context
-        $isRoleConfigRequest = strpos($condition, 'is_active') !== false && empty($params);
-
-        // Apply RBAC filtering for non-admin users on any of these request types
-        $shouldApplyFiltering = ($isApiDocsRequest || $isServicesManagementRequest || $isDatabaseServicesRequest || $isRoleConfigRequest);
-
-        if ($shouldApplyFiltering && !Session::isSysAdmin()) {
-            // Get the current user's accessible services
-            // Returns null if user has wildcard (all) access, empty array if no access,
-            // or array of service IDs for specific access
-            $userServices = static::getUserAccessibleServices();
-
-            if (is_null($userServices)) {
-                // User has wildcard access to all services, no filtering needed
-            } elseif (empty($userServices)) {
-                // User has no service access, return empty result
-                return [];
-            } else {
-                // Add service ID filter to criteria using parameterized queries
-                $placeholders = str_repeat('?,', count($userServices) - 1) . '?';
-                $existingCondition = array_get($criteria, 'condition', '');
-                $existingParams = array_get($criteria, 'params', []);
-
-                if (!empty($existingCondition)) {
-                    $criteria['condition'] = $existingCondition . " and id in ($placeholders)";
-                } else {
-                    $criteria['condition'] = "id in ($placeholders)";
-                }
-
-                // Merge the service IDs with existing parameters
-                $criteria['params'] = array_merge($existingParams, $userServices);
-            }
+        if (null === $criteria = static::addRoleFilter($criteria)) {
+            return [];
         }
 
         return parent::selectByRequest($criteria, $options);
+    }
+
+    /**
+     * Counts the same records selectByRequest() returns (include_count, count_only).
+     *
+     * @param array $criteria
+     * @return int
+     */
+    public static function countByRequest(array $criteria = [])
+    {
+        if (null === $criteria = static::addRoleFilter($criteria)) {
+            return 0;
+        }
+
+        return parent::countByRequest($criteria);
+    }
+
+    /**
+     * Narrow the criteria to the services in the current role.
+     *
+     * @param array $criteria
+     * @return array|null The criteria to run, or null when the role has no services
+     */
+    protected static function addRoleFilter(array $criteria)
+    {
+        // null = all services (system admin, or a role with a wildcard rule)
+        if (Session::isSysAdmin() || is_null($ids = static::getUserAccessibleServices())) {
+            return $criteria;
+        }
+
+        if (empty($ids)) {
+            return null;
+        }
+
+        // The ids are integers from the session, so they go in as literals:
+        // the caller's params can be named or positional, and PDO takes one kind.
+        $filter = 'id in (' . implode(',', array_map('intval', $ids)) . ')';
+        $condition = array_get($criteria, 'condition');
+        // Parentheses, or a top-level OR in the caller's filter escapes the role filter.
+        $criteria['condition'] = empty($condition) ? $filter : "($condition) and $filter";
+
+        return $criteria;
     }
 
     /**

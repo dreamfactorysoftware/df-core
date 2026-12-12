@@ -3,6 +3,8 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
+### Fixed
+- `GET system/service` gives a non-admin role the same services for every request: any `filter`, `ids=`, `include_count` and `count_only`. Before, the role filter applied only to some filter shapes, so `ids=` and other filters returned services outside the role and `meta.count` counted all services. An id outside the role now comes back as not found.
 
 ## [1.0.19] - 2026-11-18
 ### Changed

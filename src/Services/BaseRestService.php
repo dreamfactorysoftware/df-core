@@ -819,7 +819,7 @@ class BaseRestService extends RestHandler implements ServiceInterface, CacheInte
     {
         $model = $this->buildDataModel($refresh, $stockMode, null, $enrich);
 
-        $jsonStr = json_encode($model, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+        $jsonStr = self::encodeModel($model);
         return new StreamedResponse(function () use ($jsonStr) {
             echo $jsonStr;
         }, 200, [
@@ -830,25 +830,34 @@ class BaseRestService extends RestHandler implements ServiceInterface, CacheInte
 
     /**
      * ?model=semantics: run the data model enrichers over a skeleton of the tables
-     * the caller can read (API column names only) and return just what they add.
+     * the caller can read (API table and column names) and return just what they add.
      */
     protected function handleSemanticsResponse()
     {
         $out = $this->getDataModelSemantics();
 
         return new StreamedResponse(function () use ($out) {
-            echo json_encode($out, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+            echo self::encodeModel($out);
         }, 200, [
             'Content-Type'  => 'application/json; charset=utf-8',
             'Cache-Control' => 'no-store',
         ]);
     }
 
+    /** One value that JSON cannot represent must not cost the caller the whole model. */
+    private static function encodeModel(array $model): string
+    {
+        return (string)json_encode(
+            $model,
+            JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR
+        );
+    }
+
     /**
      * What ?model=semantics serves, in-process: {service, semantics}. The data
      * model enrichers run over a skeleton of the tables the current session can
-     * read (API column names only), so the result is exactly what an agent with
-     * that session's access receives. The caller is responsible for its own
+     * read (API table and column names), so the result is exactly what an agent
+     * with that session's access receives. The caller is responsible for its own
      * access checks (the HTTP handler checks GET on _spec).
      *
      * @return array{service: string, semantics: mixed}
@@ -859,7 +868,8 @@ class BaseRestService extends RestHandler implements ServiceInterface, CacheInte
         if (method_exists($this, 'getTableNames') && method_exists($this, 'getTableSchema')) {
             foreach ($this->getTableNames() as $table) {
                 $tableName = is_object($table) ? $table->name : (string)$table;
-                if (!(VerbsMask::GET_MASK & (int)$this->getPermissions('_table/' . $tableName))) {
+                $apiTable = self::apiTableName($table);
+                if (!(VerbsMask::GET_MASK & (int)$this->getPermissions('_table/' . $apiTable))) {
                     continue;
                 }
                 try {
@@ -875,7 +885,7 @@ class BaseRestService extends RestHandler implements ServiceInterface, CacheInte
                     $api = (string)$field->getName(true);
                     $columns[] = $api !== $field->name ? ['name' => $api, 'column' => $field->name] : ['name' => $api];
                 }
-                $model['tables'][$tableName] = ['columns' => $columns];
+                $model['tables'][$apiTable] = ($apiTable !== $tableName ? ['table' => $tableName] : []) + ['columns' => $columns];
             }
         }
         $model = $this->applyDataModelEnrichers($model);
@@ -890,7 +900,8 @@ class BaseRestService extends RestHandler implements ServiceInterface, CacheInte
      * ServiceManager::handleRequest. The caller is responsible for access
      * checks; the model itself is scoped to what the current session can read.
      * $tables limits the scan to those tables (row counts, samples and enums are
-     * per-table queries, so a 300-table catalog takes minutes without it).
+     * per-table queries, so a 300-table catalog takes minutes without it); an
+     * aliased table may be given by its alias or its database name.
      * $enrich is what ?enrich=true turns on over HTTP (see buildDataModel).
      *
      * @param string[]|null $tables
@@ -904,9 +915,10 @@ class BaseRestService extends RestHandler implements ServiceInterface, CacheInte
      * Build a condensed data model: tables → columns → types → FKs + patterns.
      *
      * $enrich (opt-in, ?enrich=true over HTTP; ignored in stock mode) adds what
-     * 1.0.19 did not have: aliased fields named as the API returns them (with the
-     * database `column`), recorded meaning (label, description, allowed_values),
-     * the data model enrichers and their `semantics` block first. Without it the
+     * 1.0.19 did not have: aliased tables, fields and relationships named as the
+     * API accepts them (with the database `table` / `column`), recorded meaning
+     * (label, description, allowed_values; a database comment stands in for a
+     * missing description), the data model enrichers and their `semantics` block first. Without it the
      * model is exactly the 1.0.19 one.
      */
     private function buildDataModel(bool $refresh, bool $stockMode = false, ?array $only = null, bool $enrich = false): array
@@ -931,18 +943,22 @@ class BaseRestService extends RestHandler implements ServiceInterface, CacheInte
         try {
             $tables = $this->getTableNames();
             $allRelationships = [];
+            $tableComments = $enrich ? $this->tableComments($tables) : [];
+            $apiRef = $enrich ? $this->apiReferenceResolver($tables) : null;
 
             foreach ($tables as $table) {
                 $tableName = is_object($table) ? $table->name : (string)$table;
-                if ($only !== null && !isset($only[$tableName])) {
+                // The name the API accepts for this table, which is also the one roles are written against.
+                $apiTable = $enrich ? self::apiTableName($table) : $tableName;
+                if ($only !== null && !isset($only[$tableName]) && !isset($only[$apiTable])) {
                     continue;
                 }
                 // Same table list the caller gets from GET _table.
-                if (!(VerbsMask::GET_MASK & (int)$this->getPermissions('_table/' . $tableName))) {
+                if (!(VerbsMask::GET_MASK & (int)$this->getPermissions('_table/' . $apiTable))) {
                     continue;
                 }
                 // Record-filtered tables: schema only, no counts or row-derived values.
-                $rowScoped = !empty(Session::getServiceFilters(Verbs::GET, $this->name, '_table/' . $tableName));
+                $rowScoped = !empty(Session::getServiceFilters(Verbs::GET, $this->name, '_table/' . $apiTable));
                 try {
                     $schema = $this->getTableSchema($tableName);
                     if (!$schema) {
@@ -974,7 +990,8 @@ class BaseRestService extends RestHandler implements ServiceInterface, CacheInte
                             $colDef['required'] = true;
                         }
                         if (!empty($col['ref_table'])) {
-                            $colDef['fk'] = $col['ref_table'] . '.' . ($col['ref_field'] ?? $col['ref_table'] . '_id');
+                            $refField = $col['ref_field'] ?? $col['ref_table'] . '_id';
+                            $colDef['fk'] = implode('.', $apiRef ? $apiRef($col['ref_table'], $refField) : [$col['ref_table'], $refField]);
                         }
                         if ($enrich) {
                             // Meaning an admin recorded in the schema extras (or the DB comment).
@@ -1006,7 +1023,11 @@ class BaseRestService extends RestHandler implements ServiceInterface, CacheInte
                         'columns' => $columns,
                     ];
                     if ($enrich) {
-                        $tableEntry = self::fieldSemantics($schema) + $tableEntry;
+                        $comment = $tableComments[self::tableCommentKey($schema->schemaName ?? '', $schema->resourceName ?? '')] ?? '';
+                        $tableEntry = self::fieldSemantics($schema, $comment) + $tableEntry;
+                        if ($apiTable !== $tableName) {
+                            $tableEntry = ['table' => $tableName] + $tableEntry;
+                        }
                     }
                     if ($rowCount !== null) {
                         $tableEntry['row_count'] = $rowCount;
@@ -1018,7 +1039,7 @@ class BaseRestService extends RestHandler implements ServiceInterface, CacheInte
                             if ($dbConnection) {
                                 $sampleRows = $dbConnection->table($tableName)->limit(3)->get();
                                 if ($sampleRows->isNotEmpty()) {
-                                    $tableEntry['sample_data'] = $sampleRows->map(fn($r) => self::keysToApi((array)$r, $toApi))->values()->toArray();
+                                    $tableEntry['sample_data'] = $sampleRows->map(fn($r) => self::keysToApi(self::printable((array)$r), $toApi))->values()->toArray();
                                 }
                             }
                         } catch (\Exception $e) {
@@ -1029,12 +1050,12 @@ class BaseRestService extends RestHandler implements ServiceInterface, CacheInte
                         if (!empty($stringColumns) && $dbConnection && $rowCount !== null && $rowCount > 0) {
                             $enumValues = $this->detectEnumValues($tableName, $stringColumns, $dbConnection);
                             if (!empty($enumValues)) {
-                                $tableEntry['enum_values'] = self::keysToApi($enumValues, $toApi);
+                                $tableEntry['enum_values'] = self::keysToApi(array_map([self::class, 'printable'], $enumValues), $toApi);
                             }
                         }
                     }
 
-                    $model['tables'][$tableName] = $tableEntry;
+                    $model['tables'][$apiTable] = $tableEntry;
 
                     // Collect relationships
                     $rels = $schema->getRelations(true);
@@ -1050,9 +1071,19 @@ class BaseRestService extends RestHandler implements ServiceInterface, CacheInte
                                 'ref_field' => $relArray['ref_field'] ?? '',
                                 'junction_table' => $relArray['junction_table'] ?? null,
                             ];
+                            if ($apiRef) {
+                                $relEntry['name'] = (string)$rel->getName(true);
+                                $relEntry['field'] = $apiRef($tableName, $relEntry['field'])[1];
+                                [$relEntry['ref_table'], $relEntry['ref_field']] =
+                                    $apiRef($relEntry['ref_table'], $relEntry['ref_field'], $relArray['ref_service_id'] ?? null);
+                                if (!empty($relEntry['junction_table'])) {
+                                    $relEntry['junction_table'] =
+                                        $apiRef($relEntry['junction_table'], '', $relArray['junction_service_id'] ?? null)[0];
+                                }
+                            }
                             if (!$stockMode) {
                                 // --- Enhancement #6: Related record usage hint ---
-                                $relName = $relArray['name'] ?? '';
+                                $relName = $relEntry['name'];
                                 if (!empty($relName)) {
                                     $relEntry['usage'] = "related={$relName}";
                                 }
@@ -1060,7 +1091,7 @@ class BaseRestService extends RestHandler implements ServiceInterface, CacheInte
                             $tableRels[] = $relEntry;
                         }
                         if (!empty($tableRels)) {
-                            $allRelationships[$tableName] = $tableRels;
+                            $allRelationships[$apiTable] = $tableRels;
                         }
                     }
                 } catch (\Exception $e) {
@@ -1120,13 +1151,113 @@ class BaseRestService extends RestHandler implements ServiceInterface, CacheInte
     }
 
     /**
+     * Values read straight from the connection, with the ones that are not text
+     * (binary columns arrive as streams or raw bytes) replaced by a marker.
+     */
+    protected static function printable(array $values): array
+    {
+        return array_map(
+            static fn ($v) => is_resource($v) || (is_string($v) && !mb_check_encoding($v, 'UTF-8')) ? '<binary>' : $v,
+            $values
+        );
+    }
+
+    /** The name the API accepts for an entry of getTableNames(): the alias when one is set. */
+    protected static function apiTableName($table): string
+    {
+        return is_object($table) && method_exists($table, 'getName') ? (string)$table->getName(true) : (is_object($table) ? (string)$table->name : (string)$table);
+    }
+
+    /**
+     * Translates a reference as the schema holds it (database table name, comma
+     * separated database column names) to API names. References into another
+     * service are returned as they are.
+     *
+     * @param iterable $tables getTableNames()
+     * @return callable(string, string, ?int=): array{0: string, 1: string}
+     */
+    private function apiReferenceResolver(iterable $tables): callable
+    {
+        $apiTables = [];
+        foreach ($tables as $table) {
+            $apiTables[strtolower(is_object($table) ? $table->name : (string)$table)] = self::apiTableName($table);
+        }
+        $schemas = [];
+
+        return function (string $table, string $fields, $serviceId = null) use ($apiTables, &$schemas): array {
+            $key = strtolower($table);
+            if (!isset($apiTables[$key]) || ($serviceId !== null && (int)$serviceId !== (int)$this->getServiceId())) {
+                return [$table, $fields];
+            }
+            if ($fields !== '') {
+                if (!array_key_exists($key, $schemas)) {
+                    try {
+                        $schemas[$key] = $this->getTableSchema($table);
+                    } catch (\Exception $e) {
+                        $schemas[$key] = null;
+                    }
+                }
+                $fields = implode(',', array_map(static function ($f) use ($schemas, $key) {
+                    $column = $schemas[$key] ? $schemas[$key]->getColumn($f) : null;
+
+                    return $column ? $column->getName(true) : $f;
+                }, explode(',', $fields)));
+            }
+
+            return [$apiTables[$key], $fields];
+        };
+    }
+
+    /**
+     * Table comments recorded in the database, where the driver reports them
+     * (MySQL family, PostgreSQL). One query for the whole service.
+     *
+     * @param iterable $tables getTableNames()
+     * @return array<string, string> tableCommentKey() => comment
+     */
+    private function tableComments(iterable $tables): array
+    {
+        $out = [];
+        if (!method_exists($this, 'getConnection')) {
+            return $out;
+        }
+        try {
+            $connection = $this->getConnection();
+            $schemas = [];
+            foreach ($tables as $table) {
+                if (!empty($table->schemaName)) {
+                    $schemas[$table->schemaName] = true;
+                }
+            }
+            if ($schemas === [] || !in_array($connection->getDriverName(), ['mysql', 'mariadb', 'pgsql'], true)) {
+                return $out;
+            }
+            foreach ($connection->getSchemaBuilder()->getTables(array_map('strval', array_keys($schemas))) as $info) {
+                if (trim((string)($info['comment'] ?? '')) !== '') {
+                    $out[self::tableCommentKey($info['schema'] ?? '', $info['name'])] = $info['comment'];
+                }
+            }
+        } catch (\Throwable $e) {
+            // Comments are optional; the model is served without them.
+        }
+
+        return $out;
+    }
+
+    private static function tableCommentKey(?string $schema, string $table): string
+    {
+        return strtolower($schema . '.' . $table);
+    }
+
+    /**
      * Label, description and picklist an admin recorded for a table or field
-     * (schema extras, or the database comment). Only values that were actually
-     * set: getLabel() would invent one from the name, so read the raw property.
+     * (schema extras), with the database comment as the description when none was
+     * recorded. Only values that were actually set: getLabel() would invent one
+     * from the name, so read the raw property.
      *
      * @return array<string, mixed>
      */
-    protected static function fieldSemantics(object $schema): array
+    protected static function fieldSemantics(object $schema, string $comment = ''): array
     {
         $out = [];
         $name = (string) ($schema->name ?? '');
@@ -1137,6 +1268,8 @@ class BaseRestService extends RestHandler implements ServiceInterface, CacheInte
         $description = trim((string) ($schema->description ?? ''));
         if ($description !== '') {
             $out['description'] = $description;
+        } elseif (($comment = trim($comment !== '' ? $comment : (string)($schema->comment ?? ''))) !== '') {
+            $out['description'] = $comment;
         }
         $picklist = property_exists($schema, 'picklist') ? $schema->picklist : null;
         if (is_string($picklist)) {
@@ -1163,6 +1296,8 @@ class BaseRestService extends RestHandler implements ServiceInterface, CacheInte
         try {
             $enrichers = self::orderEnrichers(app()->tagged(\DreamFactory\Core\Contracts\DataModelEnricherInterface::TAG));
         } catch (\Throwable $e) {
+            \Log::warning('Data model enrichers could not be loaded; none applied', ['service' => $this->name, 'error' => $e->getMessage()]);
+
             return $model;
         }
         foreach ($enrichers as $enricher) {

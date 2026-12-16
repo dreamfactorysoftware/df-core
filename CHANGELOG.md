@@ -3,6 +3,13 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
+### Added
+- `GET {service}/_spec?model=true&enrich=true` and `?model=semantics` name tables, columns and relationships the way the API accepts them. An aliased table carries its database name as `table`, as an aliased column does in `column`.
+- The enriched model uses the table or column comment stored in the database when no description was recorded (table comments on MySQL and PostgreSQL).
+
+### Fixed
+- `?model=true` returns the full model for databases with binary columns; such values are shown as `<binary>`.
+- A data model enricher that cannot be loaded is reported in the log.
 
 ## [1.0.19] - 2026-11-18
 ### Changed

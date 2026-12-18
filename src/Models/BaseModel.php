@@ -1282,8 +1282,11 @@ class BaseModel extends Model
             $builder->skip($offset);
         }
 
-        $orderBy = array_get($criteria, 'order', "$pk asc");
-        $orders = explode(',', $orderBy);
+        $groupBy = array_get($criteria, 'group');
+        // records are sorted by primary key unless an order is given; grouped
+        // results are sorted only when an order is given
+        $orderBy = array_get($criteria, 'order', empty($groupBy) ? "$pk asc" : null);
+        $orders = empty($orderBy) ? [] : explode(',', $orderBy);
         foreach ($orders as $order) {
             $order = trim($order);
 
@@ -1295,7 +1298,6 @@ class BaseModel extends Model
             $builder = $builder->orderBy($column, $direction);
         }
 
-        $groupBy = array_get($criteria, 'group');
         if (!empty($groupBy)) {
             $groups = explode(',', $groupBy);
             foreach ($groups as $group) {
@@ -1303,9 +1305,36 @@ class BaseModel extends Model
             }
         }
 
-        $response = $builder->get($selection);
+        try {
+            $response = $builder->get($selection);
+        } catch (\Illuminate\Database\QueryException $ex) {
+            if (!empty($groupBy) && static::isGroupingError($ex)) {
+                throw new BadRequestException(
+                    "Invalid group: '$groupBy'. The fields returned and the order must use only grouped fields."
+                );
+            }
+            throw $ex;
+        }
 
         return static::cleanResult($response, array_get($criteria, 'select'));
+    }
+
+    /**
+     * Whether the database refused a grouped query because a returned field is
+     * neither grouped nor determined by the grouped fields.
+     *
+     * @param \Illuminate\Database\QueryException $ex
+     *
+     * @return bool
+     */
+    protected static function isGroupingError(\Illuminate\Database\QueryException $ex)
+    {
+        $info = (array)$ex->errorInfo;
+        $state = (string)($info[0] ?? $ex->getCode());
+        $code = (int)($info[1] ?? 0);
+
+        // PostgreSQL grouping_error; MySQL/MariaDB ER_WRONG_FIELD_WITH_GROUP; SQL Server 8120
+        return ('42803' === $state) || (1055 === $code) || (8120 === $code);
     }
 
     /**

@@ -208,12 +208,12 @@ class SystemFilterValueTest extends \PHPUnit\Framework\TestCase
         return [
             'filter'           => [['filter' => "pin like 'a%'"], "filter request: 'pin'"],
             'filter in group'  => [['filter' => "(id > 0) and (PIN = 'x')"], "filter request: 'PIN'"],
-            'order'            => [['order' => 'name, pin desc'], "order request: 'pin'"],
-            'order alias'      => [['sort' => 'pin'], "order request: 'pin'"],
-            'order qualified'  => [['order' => 'user.pin asc'], "order request: 'pin'"],
-            'order json path'  => [['order' => 'pin->x'], "order request: 'pin'"],
-            'order quoted'     => [['order' => '`pin`'], "order request: 'pin'"],
-            'group'            => [['group' => 'name,pin'], "group request: 'pin'"],
+            'order'            => [['order' => 'name, pin desc'], "Invalid order: 'pin desc'"],
+            'order alias'      => [['sort' => 'pin'], "Invalid order: 'pin'"],
+            'order qualified'  => [['order' => 'user.pin asc'], "Invalid order: 'user.pin asc'"],
+            'order json path'  => [['order' => 'pin->x'], "Invalid order: 'pin->x'"],
+            'order quoted'     => [['order' => '`pin`'], "Invalid order: '`pin`'"],
+            'group'            => [['group' => 'name,pin'], "Invalid group: 'pin'"],
         ];
     }
 
@@ -237,7 +237,7 @@ class SystemFilterValueTest extends \PHPUnit\Framework\TestCase
         $fields['pin'] = new ColumnSchema(['name' => 'pin', 'type' => DbSimpleTypes::TYPE_STRING]);
         $host = new SystemFilterHost();
         $host->setRequest(
-            ['filter' => '(id = 2) and (name = x)', 'order' => 'pinboard, id desc', 'group' => 'name'],
+            ['filter' => '(id = 2) and (name = x)', 'order' => 'name, id desc', 'group' => 'name'],
             [],
             $fields,
             ['pin', 'id']
@@ -246,7 +246,7 @@ class SystemFilterValueTest extends \PHPUnit\Framework\TestCase
 
         $this->assertSame('(`id` = ?) AND (`name` = ?)', $criteria['condition']);
         $this->assertSame([2, 'x'], $criteria['params']);
-        $this->assertSame('pinboard, id desc', $criteria['order']);
+        $this->assertSame('name,id DESC', $criteria['order']);
         $this->assertSame('name', $criteria['group']);
     }
 
@@ -280,7 +280,106 @@ class SystemFilterValueTest extends \PHPUnit\Framework\TestCase
 
         $this->assertArrayNotHasKey('condition', $criteria);
         $this->assertSame([], $criteria['params']);
-        $this->assertSame('name desc', $criteria['order']);
+        $this->assertSame('name DESC', $criteria['order']);
+    }
+
+    public static function validOrderAndGroup(): array
+    {
+        return [
+            'single'             => [['order' => 'name'], 'order', 'name'],
+            'direction any case' => [['order' => 'name Desc, id asc'], 'order', 'name DESC,id ASC'],
+            'extra spaces'       => [['order' => '  name   desc ,id '], 'order', 'name DESC,id'],
+            'own table'          => [['order' => 'user.name desc'], 'order', 'name DESC'],
+            'own table any case' => [['order' => 'USER.Name'], 'order', 'name'],
+            'column any case'    => [['order' => 'NAME DESC'], 'order', 'name DESC'],
+            'sort alias'         => [['sort' => 'name'], 'order', 'name'],
+            'order_by alias'     => [['order_by' => 'id desc'], 'order', 'id DESC'],
+            'blank terms'        => [['order' => 'name,,id,'], 'order', 'name,id'],
+            'group'              => [['group' => 'name, is_active'], 'group', 'name,is_active'],
+            'group qualified'    => [['group' => 'user.name'], 'group', 'name'],
+            'group_by alias'     => [['group_by' => 'name'], 'group', 'name'],
+        ];
+    }
+
+    #[DataProvider('validOrderAndGroup')]
+    public function testOrderAndGroupUseModelColumns(array $parameters, string $option, string $expected)
+    {
+        $host = new SystemFilterHost();
+        $host->setRequest($parameters, [], $this->fields());
+
+        $this->assertSame($expected, $host->criteria()[$option]);
+    }
+
+    public function testOrderAndGroupFromPayload()
+    {
+        $host = new SystemFilterHost();
+        $host->setRequest([], ['order' => 'name desc', 'group' => 'name'], $this->fields());
+        $criteria = $host->criteria();
+
+        $this->assertSame('name DESC', $criteria['order']);
+        $this->assertSame('name', $criteria['group']);
+    }
+
+    public function testBlankOrderAndGroupAreLeftOut()
+    {
+        $host = new SystemFilterHost();
+        $host->setRequest(['order' => ' , ', 'group' => ''], [], $this->fields());
+        $criteria = $host->criteria();
+
+        $this->assertArrayNotHasKey('order', $criteria);
+        $this->assertArrayNotHasKey('group', $criteria);
+    }
+
+    public static function invalidOrderAndGroup(): array
+    {
+        return [
+            'unknown column'       => [['order' => 'nosuch'], "Invalid order: 'nosuch'"],
+            'unknown after known'  => [['order' => 'name, nosuch desc'], "Invalid order: 'nosuch desc'"],
+            'unknown direction'    => [['order' => 'name sideways'], "Invalid order: 'name sideways'"],
+            'two directions'       => [['order' => 'name asc desc'], "Invalid order: 'name asc desc'"],
+            'other table'          => [['order' => 'role.name'], "Invalid order: 'role.name'"],
+            'nested qualifier'     => [['order' => 'db.user.name'], "Invalid order: 'db.user.name'"],
+            'expression'           => [['order' => 'length(name)'], "Invalid order: 'length(name)'"],
+            'position'             => [['order' => '1'], "Invalid order: '1'"],
+            'subselect'            => [['order' => '(select 1)'], "Invalid order: '(select 1)'"],
+            'trailing text'        => [['order' => 'name desc limit 1'], "Invalid order: 'name desc limit 1'"],
+            'sort alias unknown'   => [['sort' => 'nosuch'], "Invalid order: 'nosuch'"],
+            'group unknown'        => [['group' => 'nosuch'], "Invalid group: 'nosuch'"],
+            'group with direction' => [['group' => 'name desc'], "Invalid group: 'name desc'"],
+            'group other table'    => [['group_by' => 'role.name'], "Invalid group: 'role.name'"],
+        ];
+    }
+
+    #[DataProvider('invalidOrderAndGroup')]
+    public function testOrderAndGroupOutsideModelColumnsAreRefused(array $parameters, string $message)
+    {
+        $host = new SystemFilterHost();
+        $host->setRequest($parameters, [], $this->fields());
+
+        $this->expectException(BadRequestException::class);
+        $this->expectExceptionMessage($message);
+        $host->criteria();
+    }
+
+    public static function orderAndGroupThatAreNotStrings(): array
+    {
+        return [
+            'list order'   => ['order', ['name']],
+            'object order' => ['order', ['name' => 'desc']],
+            'group list'   => ['group', ['name']],
+            'boolean'      => ['order', true],
+        ];
+    }
+
+    #[DataProvider('orderAndGroupThatAreNotStrings')]
+    public function testOrderAndGroupMustBeStrings(string $option, $value)
+    {
+        $host = new SystemFilterHost();
+        $host->setRequest([], [$option => $value], $this->fields());
+
+        $this->expectException(BadRequestException::class);
+        $this->expectExceptionMessage("Invalid $option");
+        $host->criteria();
     }
 }
 
@@ -364,6 +463,11 @@ class SystemFilterHost
             public function getKeyName()
             {
                 return 'id';
+            }
+
+            public function getTable()
+            {
+                return 'user';
             }
 
             public function getTableSchema()

@@ -114,8 +114,13 @@ trait DbRequestCriteria
         }
 
         foreach ([ApiOptions::ORDER, ApiOptions::GROUP] as $option) {
-            if (!empty($criteria[$option]) && is_string($criteria[$option])) {
-                static::checkHiddenFieldsNotUsed($option, $criteria[$option], $this->getModel());
+            if (array_key_exists($option, $criteria)) {
+                $terms = static::cleanOrderOrGroup($option, $criteria[$option], $this->getModel());
+                if ('' === $terms) {
+                    unset($criteria[$option]);
+                } else {
+                    $criteria[$option] = $terms;
+                }
             }
         }
 
@@ -149,34 +154,67 @@ trait DbRequestCriteria
     }
 
     /**
-     * Refuses an order or group list, e.g. "name desc, id", that names one of
-     * the model's hidden attributes, also as "table.field" or "field->path".
+     * Returns an order or group list, e.g. "name desc, id", as the column names
+     * of the model to sort or group by.
      *
-     * @param string $option
-     * @param string $value
+     * Each comma-separated term is a column of the model, optionally qualified
+     * with the model's table, e.g. "user.name". An order term may be followed by
+     * ASC or DESC (any case). Attributes the model hides from its records, other
+     * than its primary key, are not usable. Blank terms are skipped; the result
+     * is an empty string when no term is given.
+     *
+     * @param string $option ApiOptions::ORDER or ApiOptions::GROUP
+     * @param mixed  $value
      * @param object $model
      *
+     * @return string
      * @throws BadRequestException
      */
-    protected static function checkHiddenFieldsNotUsed($option, $value, $model)
+    protected static function cleanOrderOrGroup($option, $value, $model)
     {
-        if (empty($hidden = static::getHiddenFieldNames($model))) {
-            return;
+        if (null === $value) {
+            return '';
+        }
+        if (!is_string($value)) {
+            throw new BadRequestException("Invalid $option: the $option must be a comma-separated list of fields.");
         }
 
-        foreach (explode(',', $value) as $part) {
-            $field = strtolower((string)strtok(trim($part), ' '));
-            if (false !== ($pos = strpos($field, '->'))) {
-                $field = substr($field, 0, $pos);
-            }
-            if (false !== ($pos = strrpos($field, '.'))) {
-                $field = substr($field, $pos + 1);
-            }
-            $field = trim($field, '`"[]');
-            if (in_array($field, $hidden, true)) {
-                throw new BadRequestException("Invalid or unparsable field in $option request: '$field'");
-            }
+        $hidden = static::getHiddenFieldNames($model);
+        $columns = null;
+        if (is_object($model) && method_exists($model, 'getTableSchema') && ($schema = $model->getTableSchema())) {
+            $columns = array_diff_key((array)$schema->getColumns(), array_flip($hidden));
         }
+        $table = (is_object($model) && method_exists($model, 'getTable')) ? strtolower((string)$model->getTable()) : '';
+        $directions = (ApiOptions::ORDER === $option) ? '(?:\s+(ASC|DESC))?' : '';
+        $pattern = '/^(?:([A-Za-z_][A-Za-z0-9_]*)\.)?([A-Za-z_][A-Za-z0-9_]*)' . $directions . '$/i';
+
+        $out = [];
+        foreach (explode(',', $value) as $term) {
+            if ('' === ($term = trim($term))) {
+                continue;
+            }
+            if (!preg_match($pattern, $term, $matches) ||
+                (('' !== $matches[1]) && (strtolower($matches[1]) !== $table))
+            ) {
+                throw new BadRequestException("Invalid $option: '$term'");
+            }
+            $name = strtolower($matches[2]);
+            if (is_array($columns)) {
+                if (!isset($columns[$name])) {
+                    throw new BadRequestException("Invalid $option: '$term'");
+                }
+                $column = $columns[$name];
+                $field = (is_object($column) && !empty($column->name)) ? $column->name : $matches[2];
+            } elseif (in_array($name, $hidden, true)) {
+                throw new BadRequestException("Invalid $option: '$term'");
+            } else {
+                $field = $matches[2];
+            }
+            $direction = isset($matches[3]) ? strtoupper($matches[3]) : '';
+            $out[] = ('' === $direction) ? $field : "$field $direction";
+        }
+
+        return implode(',', $out);
     }
 
     /**

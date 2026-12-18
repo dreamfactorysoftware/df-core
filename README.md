@@ -46,6 +46,25 @@ Now if you have setup the phpunit config right in phpunit.xml (Use the supplied 
 
 	phpunit vendor/dreamfactory/df-core/tests/
 
+## Turning off all scripting
+
+`DF_SCRIPTING_DISABLE` turns off script engines (see df-script). With `DF_SCRIPTING_DISABLE=all` (or `true`, `1`, `yes`, `on`) it also turns off
+service settings that start a program, load native code or use files chosen in a service configuration. Packages
+check these with `DreamFactory\Core\Utility\ScriptingSetting`, which reads the setting the same way df-script does.
+Such a setting is refused with a 503 and a message that names it, when the configuration is saved and when the
+service runs. With the setting unset, or naming only some engines, these settings work as before. The setting is
+read from the configuration (`df.scripting.disable` from df-script, or `df.scripting_disable` from df-core), so after
+a change run `php artisan config:clear` (or `config:cache` again) and restart PHP-FPM and queue workers.
+
+In df-core, the database of a SQLite service must then be a name without a folder, or a path inside the SQLite
+storage folder (`DF_SQLITE_STORAGE`, by default `storage/databases`). The system database is not affected.
+
+`ScriptingSetting` also has the shared checks that packages use for connection strings: ODBC drivers must be the
+installed driver or a name registered with the ODBC driver manager, ODBC and PostgreSQL connection values may not
+contain the characters that separate settings in those connection strings, configured URLs must use http or https,
+and cURL options that use files, sockets or engines of the instance, set the URL or protocols, or take a callback are
+not available.
+
 ## Feedback and Contributions
 
 * Feedback is welcome in the form of pull requests and/or issues.

@@ -50,6 +50,9 @@ class Session
             if (false === $exception) {
                 return false;
             }
+            if (null !== $msg = static::getMissingAppRoleMessage()) {
+                throw new ForbiddenException($msg);
+            }
             $msg = ucfirst($action) . " access to ";
             if (!empty($component)) {
                 $msg .= "component '$component' of ";
@@ -702,7 +705,7 @@ class Session
         $appId = static::get('app.id', null);
 
         if (!empty($appId) && !empty($userId)) {
-            $roleId = UserAppRole::getRoleIdByAppIdAndUserId($appId, $userId);
+            $roleId = static::getUserRoleId($appId, $userId, App::getCachedInfo($appId, 'role_id'));
             $roleInfo = ($roleId) ? Role::getCachedInfo($roleId) : null;
             if (!empty($roleInfo) && !array_get($roleInfo, 'is_active', false)) {
                 throw new ForbiddenException('Role is not active.');
@@ -801,14 +804,16 @@ class Session
     {
         $appInfo = ($appId) ? App::getCachedInfo($appId) : null;
         $userInfo = ($userId) ? User::getCachedInfo($userId) : null;
+        $appRoleId = !empty($appInfo) ? array_get($appInfo, 'role_id') : null;
 
+        // The role assigned to the user for this app, otherwise the app's default role.
         $roleId = null;
         if (!empty($userId) && !empty($appId)) {
-            $roleId = UserAppRole::getRoleIdByAppIdAndUserId($appId, $userId);
+            $roleId = static::getUserRoleId($appId, $userId, $appRoleId);
         }
 
-        if (empty($roleId) && !empty($appInfo)) {
-            $roleId = array_get($appInfo, 'role_id');
+        if (empty($roleId)) {
+            $roleId = $appRoleId;
         }
 
         Session::setUserInfo($userInfo);
@@ -819,6 +824,99 @@ class Session
         }
 
         static::setSessionLookups();
+    }
+
+    /**
+     * Returns the role assigned to the user for the app. When there is none and the app has no
+     * default role, the user's role for another app is returned if the df.app_role_fallback
+     * setting is on (see UserAppRole::getFallbackRoleIdByUserId()).
+     *
+     * @param int      $appId
+     * @param int      $userId
+     * @param int|null $appRoleId Default role of the app
+     *
+     * @return int|null
+     */
+    protected static function getUserRoleId($appId, $userId, $appRoleId = null)
+    {
+        $roleId = UserAppRole::getRoleIdByAppIdAndUserId($appId, $userId);
+        if (empty($roleId) && empty($appRoleId)) {
+            $roleId = UserAppRole::getFallbackRoleIdByUserId($userId);
+        }
+
+        return $roleId ?: null;
+    }
+
+    /**
+     * Explains why a signed-in user has no access through the app in use: no role is assigned to
+     * them for that app and the app has no default role. Returns null in any other case.
+     *
+     * When the user has roles for other apps, a warning naming the app and the user id is logged,
+     * at most once an hour for each user and app.
+     *
+     * @return string|null
+     */
+    public static function getMissingAppRoleMessage()
+    {
+        $appId = static::get('app.id');
+        $userId = static::getCurrentUserId();
+        if (empty($appId) || empty($userId) || !empty(static::getRoleId()) || static::isSysAdmin()) {
+            return null;
+        }
+
+        try {
+            $appInfo = App::getCachedInfo($appId);
+        } catch (\Exception $ex) {
+            return null;
+        }
+        if (empty($appInfo) || !empty(array_get($appInfo, 'role_id'))) {
+            return null;
+        }
+
+        $appName = array_get($appInfo, 'name', $appId);
+        $isAdmin = static::getBool('user.is_sys_admin');
+        $email = static::get('user.email');
+        $who = ($isAdmin ? 'admin' : 'user') . ($email ? " '$email'" : " id $userId");
+
+        if (static::hasRole()) {
+            static::logMissingAppRole($appId, $appName, $userId);
+        }
+
+        return "No role is assigned to $who for app '$appName', and the app has no default role. " .
+            'A role assigned to a user for another app applies only to that app. ' .
+            ($isAdmin
+                ? "An administrator can change this admin's access under Admins."
+                : 'An administrator can assign the user a role for this app under Users (the user\'s Roles list), ' .
+                'or, for users who sign in through a sign-in service, in that service\'s Role per App list.');
+    }
+
+    /**
+     * Logs that a user with roles for other apps was refused for lack of a role for this app.
+     * Logged at most once an hour for each user and app.
+     *
+     * @param int    $appId
+     * @param string $appName
+     * @param int    $userId
+     */
+    protected static function logMissingAppRole($appId, $appName, $userId)
+    {
+        try {
+            if (!\Cache::add("app-$appId:user-$userId:missing_role_logged", true, 3600)) {
+                return;
+            }
+            \Log::warning(
+                "User id $userId has roles for other apps but none for app '$appName' (id $appId), " .
+                'and the app has no default role, so the request was refused. ' .
+                'Assign the user a role for this app under Users, or in the Role per App list of the ' .
+                "user's sign-in service. To list the users of this app without a role for it, run: " .
+                'php artisan df:app-role-report --app=' . escapeshellarg($appName) . '. ' .
+                'During a transition, DF_APP_ROLE_FALLBACK=true gives these users the role of their ' .
+                'earliest role assignment, as in 7.x releases.',
+                ['app_id' => (int)$appId, 'user_id' => (int)$userId]
+            );
+        } catch (\Throwable $ex) {
+            // Logging must not change the response.
+        }
     }
 
     public static function setRoleInfo($roleInfo)

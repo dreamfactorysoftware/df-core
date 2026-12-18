@@ -64,6 +64,16 @@ return [
     ],
     // Cache config, in seconds
     'default_cache_ttl'            => env('CACHE_DEFAULT_TTL', env('DF_CACHE_TTL', 18000)),
+    // A user calling through an app gets the role assigned to them for that app, otherwise the app's
+    // default role. Set true to let a user who has neither use the role from their earliest role
+    // assignment in another app, as in 7.x releases (the app's default role still comes first).
+    // Prefer assigning roles for the apps users call (see `php artisan df:app-role-report`) and use
+    // this setting only during a transition. For users who sign in through an OAuth, OpenID Connect,
+    // Azure AD, LDAP or SAML service, add the app to that service's Role per App list.
+    // A call refused because the user has no role for the app answers 403 with a message naming the
+    // user and the app; for users who have roles for other apps a warning is also logged, at most
+    // once an hour for each user and app.
+    'app_role_fallback'            => env('DF_APP_ROLE_FALLBACK', false),
     // Session config
     'allow_forever_sessions'       => env('DF_ALLOW_FOREVER_SESSIONS', false),
     // System URLs

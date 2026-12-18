@@ -339,7 +339,7 @@ class Service extends BaseSystemModel
         // 3. Database Services Request: filtering for database-related service types
         $isDatabaseServicesRequest = !empty($params) && is_array($params) &&
             count(array_filter($params, function($p) {
-                return in_array($p, ['mysql', 'sqlite', 'postgres', 'sqlserver', 'mongodb', 'cassandra', 'oracle', 'firebird']);
+                return in_array($p, ['mysql', 'sqlite', 'postgres', 'sqlserver', 'mongodb', 'cassandra', 'oracle', 'firebird'], true);
             })) > 0;
 
         // 4. Role Configuration Request: when configuring service access for roles
@@ -367,7 +367,7 @@ class Service extends BaseSystemModel
                 $existingParams = array_get($criteria, 'params', []);
 
                 if (!empty($existingCondition)) {
-                    $criteria['condition'] = $existingCondition . " and id in ($placeholders)";
+                    $criteria['condition'] = "($existingCondition) and id in ($placeholders)";
                 } else {
                     $criteria['condition'] = "id in ($placeholders)";
                 }

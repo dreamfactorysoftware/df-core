@@ -171,19 +171,107 @@ class BaseModel extends Model
     }
 
     /**
-     * Removes unwanted fields from field list if supplied.
+     * Returns the requested field list as column names to select.
+     *
+     * $fields is a comma-separated string or an array. Each entry is '*' or a column
+     * name, optionally qualified with the model's table, e.g. "user.email". Blank
+     * entries are skipped, and an empty list selects all fields. Attributes the
+     * model hides from its records, other than the primary key, are left out; when
+     * only those were requested, the primary key is selected.
      *
      * @param mixed $fields
      *
      * @return array
+     * @throws BadRequestException
      */
     public static function cleanFields($fields)
     {
-        if (!is_array($fields)) {
-            $fields = explode(',', $fields);
+        if (null === $fields) {
+            $fields = [];
+        } elseif (!is_array($fields)) {
+            $fields = explode(',', (string)$fields);
         }
 
-        return $fields;
+        $model = new static;
+        $table = strtolower((string)$model->getTable());
+        $pk = $model->getKeyName();
+        $hidden = array_diff(array_map('strtolower', $model->getHidden()), [strtolower((string)$pk)]);
+
+        $out = [];
+        $skipped = false;
+        foreach ($fields as $field) {
+            if (!is_string($field)) {
+                throw new BadRequestException('Invalid or unparsable field in fields request.');
+            }
+            if ('' === ($field = trim($field))) {
+                continue;
+            }
+            if ('*' === $field) {
+                $out[] = $field;
+                continue;
+            }
+            $name = $field;
+            if (false !== ($pos = strpos($field, '.'))) {
+                if (strtolower(substr($field, 0, $pos)) !== $table) {
+                    throw new BadRequestException("Invalid or unparsable field in fields request: '$field'");
+                }
+                $name = substr($field, $pos + 1);
+            }
+            if (!preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $name)) {
+                throw new BadRequestException("Invalid or unparsable field in fields request: '$field'");
+            }
+            if (in_array(strtolower($name), $hidden, true)) {
+                $skipped = true;
+                continue;
+            }
+            $out[] = $field;
+        }
+
+        if (empty($out)) {
+            $out = ($skipped && !empty($pk)) ? [$pk] : ['*'];
+        }
+
+        return $out;
+    }
+
+    /**
+     * Returns the requested related names as a list to eager load.
+     *
+     * $related is a comma-separated string or an array of names. Each name is a
+     * relation name, or a dot-separated path of relation names for nested records,
+     * e.g. "role_by_role_id.lookup_by_role_id". Blank entries are skipped.
+     *
+     * @param mixed $related
+     *
+     * @return array
+     * @throws BadRequestException
+     */
+    public static function cleanRelated($related)
+    {
+        if (null === $related) {
+            return [];
+        }
+        if (is_string($related)) {
+            $related = explode(',', $related);
+        } elseif (!is_array($related)) {
+            throw new BadRequestException('Unknown relationship.');
+        }
+
+        $out = [];
+        foreach ($related as $name) {
+            if (!is_string($name)) {
+                throw new BadRequestException('Unknown relationship.');
+            }
+            if ('' === ($name = trim($name))) {
+                continue;
+            }
+            if (!preg_match('/^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$/', $name)) {
+                throw new BadRequestException('Unknown relationship: ' . $name);
+            }
+            $out[] = $name;
+        }
+
+        return $out;
     }
 
     /**
@@ -409,9 +497,7 @@ class BaseModel extends Model
      */
     public static function updateByIds($ids, array $record, array $params = [])
     {
-        if (!is_array($ids)) {
-            $ids = explode(",", $ids);
-        }
+        $ids = static::normalizeIds($ids);
 
         $records = [];
 
@@ -565,9 +651,7 @@ class BaseModel extends Model
      */
     public static function deleteByIds($ids, array $params = [])
     {
-        if (!is_array($ids)) {
-            $ids = explode(",", $ids);
-        }
+        $ids = static::normalizeIds($ids);
 
         $m = new static;
         $pk = $m->getPrimaryKey();
@@ -1005,10 +1089,7 @@ class BaseModel extends Model
     public static function selectById($id, array $options = [], array $fields = ['*'])
     {
         $fields = static::cleanFields($fields);
-        $related = array_get($options, ApiOptions::RELATED, []);
-        if (is_string($related)) {
-            $related = explode(',', $related);
-        }
+        $related = static::cleanRelated(array_get($options, ApiOptions::RELATED));
 
         if ($model = static::with($related)->find($id, $fields)) {
             return static::cleanResult($model, $fields);
@@ -1034,31 +1115,22 @@ class BaseModel extends Model
             $criteria['select'] = ['*'];
         }
 
-        if (is_array($ids)) {
-            $ids = implode(',', $ids);
+        $ids = static::normalizeIds($ids);
+        if (empty($ids)) {
+            throw new BadRequestException('No record identifiers were given in the request.');
         }
 
         $pk = static::getPrimaryKeyStatic();
-        if (!empty($ids)) {
-            $idsPhrase = " $pk IN ($ids) ";
-
-            $condition = array_get($criteria, 'condition');
-
-            if (!empty($condition)) {
-                $condition .= ' AND ' . $idsPhrase;
-            } else {
-                $condition = $idsPhrase;
-            }
-
-            $criteria['condition'] = $condition;
-        }
+        $idsPhrase = $pk . ' IN (' . implode(',', array_fill(0, count($ids), '?')) . ')';
+        $condition = array_get($criteria, 'condition');
+        $params = array_get($criteria, 'params');
+        $params = is_array($params) ? $params : [];
+        $criteria['condition'] = empty($condition) ? $idsPhrase : "($condition) AND ($idsPhrase)";
+        $criteria['params'] = array_merge($params, $ids);
 
         $data = static::selectByRequest($criteria, $options);
 
         $data = static::cleanResult($data, array_get($criteria, 'select'));
-        if (!is_array($ids)) {
-            $ids = explode(',', $ids);
-        }
         if (count($data) != count($ids)) {
             $out = [];
             $continue = array_get_bool($options, ApiOptions::CONTINUES);
@@ -1086,6 +1158,95 @@ class BaseModel extends Model
     }
 
     /**
+     * Returns the record identifiers of a by-ids request as a list of values to bind.
+     *
+     * $ids is a comma-separated string, e.g. "1,2" or "1, 2", or an array of values.
+     * Values in a string are trimmed and may be wrapped in single or double quotes;
+     * empty values are skipped. When the primary key is an integer, every value must
+     * be a whole number and is returned as an integer. Otherwise values are returned
+     * as strings.
+     *
+     * @param string|array $ids
+     * @param bool|null    $integerKey whether the primary key is an integer, defaults to the model's
+     *
+     * @return array
+     * @throws BadRequestException
+     */
+    public static function normalizeIds($ids, $integerKey = null)
+    {
+        if (null === $integerKey) {
+            $integerKey = static::hasIntegerKey();
+        }
+
+        $fromString = !is_array($ids);
+        $values = $fromString ? explode(',', (string)$ids) : array_values($ids);
+
+        $out = [];
+        foreach ($values as $id) {
+            if (null === $id) {
+                continue;
+            }
+            if (!is_scalar($id) || is_bool($id)) {
+                throw new BadRequestException('Record identifiers must be strings or numbers.');
+            }
+            if (is_string($id) && ($fromString || $integerKey)) {
+                $id = trim($id);
+                $length = strlen($id);
+                if (($length > 1) && (('"' === $id[0]) || ("'" === $id[0])) && ($id[0] === $id[$length - 1])) {
+                    $id = substr($id, 1, -1);
+                }
+            }
+            if ('' === $id) {
+                continue;
+            }
+
+            if ($integerKey) {
+                if (is_float($id) && (floor($id) == $id) && (abs($id) < 1e18)) {
+                    $id = (int)$id;
+                }
+                if (is_int($id)) {
+                    $out[] = $id;
+                    continue;
+                }
+                $id = trim((string)$id);
+                // whole numbers in the 64-bit range; leading zeros are allowed
+                if (!preg_match('/^([+-]?)0*(\d+)$/', $id, $matches) ||
+                    (false === ($int = filter_var($matches[1] . $matches[2], FILTER_VALIDATE_INT)))
+                ) {
+                    throw new BadRequestException("Record identifier '$id' is not a valid integer.");
+                }
+                $out[] = $int;
+            } else {
+                $out[] = (string)$id;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * Whether the model's primary key is an integer column.
+     *
+     * @return bool
+     */
+    public static function hasIntegerKey()
+    {
+        $model = new static;
+        try {
+            $column = $model->getTableSchema()->getColumn($model->getPrimaryKey());
+        } catch (\Throwable $ex) {
+            $column = null;
+        }
+
+        if ($column) {
+            return in_array($column->type, [DbSimpleTypes::TYPE_BIG_ID, DbSimpleTypes::TYPE_BIG_INT], true) ||
+                ('integer' === DbSimpleTypes::toPhpType($column->type));
+        }
+
+        return $model->getIncrementing() && in_array($model->getKeyType(), ['int', 'integer'], true);
+    }
+
+    /**
      * Performs a SELECT query based on
      * query criteria supplied from api request.
      *
@@ -1103,10 +1264,7 @@ class BaseModel extends Model
             $selection = ['*'];
         }
 
-        $related = array_get($options, ApiOptions::RELATED, []);
-        if (is_string($related)) {
-            $related = explode(',', $related);
-        }
+        $related = static::cleanRelated(array_get($options, ApiOptions::RELATED));
 
         $condition = array_get($criteria, 'condition');
         if (!empty($condition)) {

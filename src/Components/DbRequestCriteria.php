@@ -56,29 +56,29 @@ trait DbRequestCriteria
             $criteria['select'] = ['*'];
         }
 
-        if (null !== ($value = $this->request->getPayloadData(ApiOptions::PARAMS))) {
-            $criteria['params'] = $value;
-        }
-
         if (null !== ($value = $this->request->getParameter(ApiOptions::FILTER))) {
+            if (!is_string($value)) {
+                // only a filter string can be parsed into a condition
+                throw new BadRequestException("The filter must be a string, e.g. name = 'x'.");
+            }
+            // Named values (":name") from the payload's params are substituted into the
+            // filter by the parser, which binds every value as a positional parameter.
+            $inParams = $this->request->getPayloadData(ApiOptions::PARAMS);
+            $inParams = is_array($inParams) ? $inParams : [];
+            //	Add current user ID into parameter array if in condition, but not specified.
+            if ((false !== stripos($value, ':user_id')) && !isset($inParams[':user_id'])) {
+                $inParams[':user_id'] = SessionUtility::getCurrentUserId();
+            }
+
             /** @type TableSchema $schema */
             /** @noinspection PhpUndefinedMethodInspection */
-            $schema = $this->getModel()->getTableSchema();
-            $native = $this->convertFilterToNative($value, $criteria['params'], [], $schema->getColumns());
+            $model = $this->getModel();
+            $schema = $model->getTableSchema();
+            // fields the model hides from its records can not be used in a filter either
+            $columns = array_diff_key((array)$schema->getColumns(), array_flip(static::getHiddenFieldNames($model)));
+            $native = $this->convertFilterToNative($value, $inParams, [], $columns);
             $criteria['condition'] = $native['where'];
-            if (is_array($native['params'])) {
-                if (is_array($criteria['params'])) {
-                    $criteria['params'] = array_merge($criteria['params'], $native['params']);
-                } else {
-                    $criteria['params'] = $native['params'];
-                }
-            }
-            //	Add current user ID into parameter array if in condition, but not specified.
-            if (false !== stripos($value, ':user_id')) {
-                if (!isset($criteria['params'][':user_id'])) {
-                    $criteria['params'][':user_id'] = SessionUtility::getCurrentUserId();
-                }
-            }
+            $criteria['params'] = is_array($native['params']) ? $native['params'] : [];
         }
 
         $value = intval($this->request->getParameter(ApiOptions::LIMIT));
@@ -113,7 +113,70 @@ trait DbRequestCriteria
             }
         }
 
+        foreach ([ApiOptions::ORDER, ApiOptions::GROUP] as $option) {
+            if (!empty($criteria[$option]) && is_string($criteria[$option])) {
+                static::checkHiddenFieldsNotUsed($option, $criteria[$option], $this->getModel());
+            }
+        }
+
         return $criteria;
+    }
+
+    /**
+     * Lower case names of the attributes the model hides from its records, other
+     * than its primary key. These can not be used to filter, order or group.
+     *
+     * @param object $model
+     *
+     * @return array
+     */
+    protected static function getHiddenFieldNames($model)
+    {
+        if (!is_object($model) || !method_exists($model, 'getHidden')) {
+            return [];
+        }
+
+        $key = method_exists($model, 'getKeyName') ? strtolower((string)$model->getKeyName()) : null;
+        $names = [];
+        foreach ((array)$model->getHidden() as $name) {
+            $name = strtolower((string)$name);
+            if (('' !== $name) && ($name !== $key)) {
+                $names[] = $name;
+            }
+        }
+
+        return $names;
+    }
+
+    /**
+     * Refuses an order or group list, e.g. "name desc, id", that names one of
+     * the model's hidden attributes, also as "table.field" or "field->path".
+     *
+     * @param string $option
+     * @param string $value
+     * @param object $model
+     *
+     * @throws BadRequestException
+     */
+    protected static function checkHiddenFieldsNotUsed($option, $value, $model)
+    {
+        if (empty($hidden = static::getHiddenFieldNames($model))) {
+            return;
+        }
+
+        foreach (explode(',', $value) as $part) {
+            $field = strtolower((string)strtok(trim($part), ' '));
+            if (false !== ($pos = strpos($field, '->'))) {
+                $field = substr($field, 0, $pos);
+            }
+            if (false !== ($pos = strrpos($field, '.'))) {
+                $field = substr($field, $pos + 1);
+            }
+            $field = trim($field, '`"[]');
+            if (in_array($field, $hidden, true)) {
+                throw new BadRequestException("Invalid or unparsable field in $option request: '$field'");
+            }
+        }
     }
 
     /**
@@ -154,8 +217,37 @@ trait DbRequestCriteria
 
         SessionUtility::replaceLookups($filter);
         $filterString = $this->parseFilterString($filter, $outParams, $avail_fields, $params);
+        // The condition is combined with other conditions, e.g. "(<condition>) AND ...",
+        // so it must be a complete group on its own.
+        if (!empty($filterString) && !static::parenthesesAreBalanced($filterString)) {
+            throw new BadRequestException('Unbalanced parentheses in filter request.');
+        }
 
         return ['where' => $filterString, 'params' => $outParams];
+    }
+
+    /**
+     * True when every parenthesis in an emitted SQL fragment is matched and no
+     * prefix closes a group it never opened. Values are bound as parameters, so
+     * the fragment carries no string literals whose parentheses would count.
+     *
+     * @param string $sql
+     *
+     * @return bool
+     */
+    protected static function parenthesesAreBalanced($sql)
+    {
+        $depth = 0;
+        $len = strlen((string)$sql);
+        for ($i = 0; $i < $len; $i++) {
+            if ($sql[$i] === '(') {
+                $depth++;
+            } elseif ($sql[$i] === ')' && --$depth < 0) {
+                return false;
+            }
+        }
+
+        return $depth === 0;
     }
 
     /**
@@ -230,6 +322,9 @@ trait DbRequestCriteria
                 $filter = str_ireplace(')' . $logicalOp . '(', ') ' . $logicalOp . ' (', $filter);
                 $paddedOp = ') ' . $logicalOp . ' (';
                 if (false !== $pos = stripos($filter, $paddedOp)) {
+                    if (DbLogicalOperators::NOR_STR === $logicalOp) {
+                        throw new BadRequestException("Logical operator 'NOR' is not supported in this filter.");
+                    }
                     $left = trim(substr($filter, 0, $pos)) . ')'; // add back right )
                     $right = '(' . trim(substr($filter, $pos + strlen($paddedOp))); // adding back left (
                     $left = $this->parseFilterString($left, $out_params, $fields_info, $in_params);
@@ -245,14 +340,20 @@ trait DbRequestCriteria
             // remove unnecessary wrapping ()
             $filter = substr($filter, 1, -1);
             $wrap = true;
+            // (a=1 AND b=2): the wrapper hid a bare logical operator from
+            // wrapBareConditions() above (it only splits at depth 0). Re-run on the inner.
+            $inner = DbLogicalOperators::wrapBareConditions($filter);
+            if ($inner !== $filter) {
+                return '(' . $this->parseFilterString($inner, $out_params, $fields_info, $in_params) . ')';
+            }
         }
 
-        // Some scenarios leave extra parens dangling
-        $pure = trim($filter, '()');
-        $pieces = explode($pure, $filter);
-        $leftParen = (!empty($pieces[0]) ? $pieces[0] : null);
-        $rightParen = (!empty($pieces[1]) ? $pieces[1] : null);
-        $filter = $pure;
+        // Splitting on logical operators can leave grouping parentheses at either
+        // end of a condition. Set aside only the leading run of "(" and the
+        // trailing run of ")". A function call in the value, such as NOW() in
+        // "created_date < NOW()", keeps its own "(" here; its ")" is handed back
+        // to the value below.
+        [$leftParen, $filter, $rightParen] = static::splitOuterParentheses($filter);
 
         // the rest should be comparison operators
         // Note: order matters here!
@@ -282,14 +383,19 @@ trait DbRequestCriteria
 
                 // make sure we haven't chopped off right side too much
                 $value = trim(substr($filter, $pos + strlen($paddedOp)));
-                if ((0 !== strpos($value, "'")) &&
+                if ((0 !== strpos($value, "'")) && (0 !== strpos($value, '"')) &&
                     (0 !== $lpc = substr_count($value, '(')) &&
-                    ($lpc !== $rpc = substr_count($value, ')'))
+                    ($lpc > $rpc = substr_count($value, ')'))
                 ) {
                     // add back to value from right
-                    $parenPad = str_repeat(')', $lpc - $rpc);
-                    $value .= $parenPad;
-                    $rightParen = preg_replace('/\)/', '', $rightParen, $lpc - $rpc);
+                    $need = $lpc - $rpc;
+                    if (('(' === substr($value, -1)) && (strlen((string)$rightParen) < $need)) {
+                        // The value ends with a "(" that nothing in the condition closes,
+                        // e.g. "created_date < NOW(" or "name = abc(".
+                        throw new BadRequestException('Unbalanced parentheses in filter request.');
+                    }
+                    $value .= str_repeat(')', $need);
+                    $rightParen = substr((string)$rightParen, $need);
                 }
                 if (DbComparisonOperators::requiresValueList($sqlOp)) {
                     if ((0 === strpos($value, '(')) && ((strlen($value) - 1) === strrpos($value, ')'))) {
@@ -344,26 +450,32 @@ trait DbRequestCriteria
     protected function parseFilterValue($value, ColumnSchema $info, array &$out_params, array $in_params = [])
     {
         // if a named replacement parameter, un-name it because Laravel can't handle named parameters
-        if (is_array($in_params) && (0 === strpos($value, ':'))) {
-            if (array_key_exists($value, $in_params)) {
-                $value = $in_params[$value];
+        $fromParams = false;
+        if (is_array($in_params) && is_string($value) && (0 === strpos($value, ':'))) {
+            if (array_key_exists($name = $value, $in_params)) {
+                $value = $in_params[$name];
+                $fromParams = true;
+                if (!is_null($value) && !is_scalar($value)) {
+                    throw new BadRequestException("Filter parameter '$name' must be a single value.");
+                }
             }
         }
 
-        // remove quoting on strings if used, i.e. 1.x required them
         if (is_string($value)) {
-
-            if ((0 === strcmp("'" . trim($value, "'") . "'", $value)) ||
-                (0 === strcmp('"' . trim($value, '"') . '"', $value))
-            ) {
+            if (static::isFilterFunction($value, !$fromParams)) {
+                // One of the recognized no-argument SQL functions, written as NOW() or
+                // (NOW()) in the filter, is used as is. A value supplied through params
+                // is used as is only in the (NOW()) form. Any other value, including
+                // other parenthesized text, is bound as a parameter below.
+                return $value;
+            }
+            if (!$fromParams) {
+                // a literal in redundant parentheses, e.g. (2) or ('abc'), is the literal
+                $value = static::unwrapFilterLiteral($value);
+            }
+            // remove quoting on strings if used, i.e. 1.x required them
+            if (static::isQuotedFilterValue($value)) {
                 $value = substr($value, 1, -1);
-            } elseif ((0 === strpos($value, '(')) && ((strlen($value) - 1) === strrpos($value, ')'))) {
-                // Allow SQL functions but block subqueries and dangerous expressions
-                $blocked = '/\b(SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|EXEC|EXECUTE|TRUNCATE|GRANT|REVOKE|UNION|INTO|SLEEP|BENCHMARK|LOAD_FILE|OUTFILE|DUMPFILE)\b/i';
-                if (!preg_match($blocked, $value)) {
-                    return $value;
-                }
-                // Fall through to parameterized binding for anything else
             }
         }
         // if not already a replacement parameter, evaluate it
@@ -371,6 +483,13 @@ trait DbRequestCriteria
 
         switch ($info->type) {
             case DbSimpleTypes::TYPE_BOOLEAN:
+                // true/false (also 1/0) compare as booleans on every database
+                if (is_string($value) || is_int($value)) {
+                    $bool = filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+                    if (null !== $bool) {
+                        $value = $bool;
+                    }
+                }
                 break;
 
             case DbSimpleTypes::TYPE_INTEGER:
@@ -401,19 +520,19 @@ trait DbRequestCriteria
             case DbSimpleTypes::TYPE_DATE:
                 $cfgFormat = Config::get('df.db.date_format');
                 $outFormat = 'Y-m-d';
-                $value = DataFormatter::formatDateTime($outFormat, $value, $cfgFormat);
+                $value = static::formatFilterDateTime($outFormat, $value, $cfgFormat, $info);
                 break;
 
             case DbSimpleTypes::TYPE_TIME:
                 $cfgFormat = Config::get('df.db.time_format');
                 $outFormat = 'H:i:s.u';
-                $value = DataFormatter::formatDateTime($outFormat, $value, $cfgFormat);
+                $value = static::formatFilterDateTime($outFormat, $value, $cfgFormat, $info);
                 break;
 
             case DbSimpleTypes::TYPE_DATETIME:
                 $cfgFormat = Config::get('df.db.datetime_format');
                 $outFormat = 'Y-m-d H:i:s';
-                $value = DataFormatter::formatDateTime($outFormat, $value, $cfgFormat);
+                $value = static::formatFilterDateTime($outFormat, $value, $cfgFormat, $info);
                 break;
 
             case DbSimpleTypes::TYPE_TIMESTAMP:
@@ -421,7 +540,7 @@ trait DbRequestCriteria
             case DbSimpleTypes::TYPE_TIMESTAMP_ON_UPDATE:
                 $cfgFormat = Config::get('df.db.timestamp_format');
                 $outFormat = 'Y-m-d H:i:s';
-                $value = DataFormatter::formatDateTime($outFormat, $value, $cfgFormat);
+                $value = static::formatFilterDateTime($outFormat, $value, $cfgFormat, $info);
                 break;
 
             default:
@@ -432,6 +551,104 @@ trait DbRequestCriteria
         $value = '?';
 
         return $value;
+    }
+
+    /**
+     * @param string       $out_format
+     * @param mixed        $value
+     * @param string|null  $in_format
+     * @param ColumnSchema $info
+     *
+     * @return string
+     * @throws BadRequestException
+     */
+    protected static function formatFilterDateTime($out_format, $value, $in_format, ColumnSchema $info)
+    {
+        try {
+            return DataFormatter::formatDateTime($out_format, $value, $in_format);
+        } catch (\Exception $ex) {
+            throw new BadRequestException("Field '{$info->getName(true)}' must be a valid date or time.");
+        }
+    }
+
+    /**
+     * True when a filter value is one of the recognized no-argument SQL functions
+     * that can be used directly, in one pair of parentheses ((NOW())) or, when
+     * $allowBare is true, also bare (NOW()). Everything else is bound as a
+     * parameter.
+     *
+     * @param string $value
+     * @param bool   $allowBare
+     *
+     * @return bool
+     */
+    protected static function isFilterFunction($value, $allowBare = true)
+    {
+        $function = '(?:NOW|CURDATE|CURTIME|UUID|CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME|GETDATE|GETUTCDATE|NEWID|SYSDATE|SYSDATETIME)\(\)';
+        $forms = '\(' . $function . '\)' . ($allowBare ? '|' . $function : '');
+
+        return (bool)preg_match('/^(?:' . $forms . ')$/i', trim((string)$value));
+    }
+
+    /**
+     * A number or quoted string in redundant parentheses, such as (2) or ('abc'),
+     * without the parentheses. Any other value is returned unchanged.
+     *
+     * @param string $value
+     *
+     * @return string
+     */
+    protected static function unwrapFilterLiteral($value)
+    {
+        $inner = $value;
+        while ((strlen($inner) > 1) && ('(' === $inner[0]) && (')' === substr($inner, -1))) {
+            $inner = trim(substr($inner, 1, -1));
+        }
+
+        if (($inner !== $value) && (is_numeric($inner) || static::isQuotedFilterValue($inner))) {
+            return $inner;
+        }
+
+        return $value;
+    }
+
+    /**
+     * Whether a filter value is wrapped in matching single or double quotes.
+     *
+     * @param string $value
+     *
+     * @return bool
+     */
+    protected static function isQuotedFilterValue($value)
+    {
+        return (0 === strcmp("'" . trim($value, "'") . "'", $value)) ||
+            (0 === strcmp('"' . trim($value, '"') . '"', $value));
+    }
+
+    /**
+     * Split a single condition into the grouping parentheses around it and the
+     * condition itself: [leading "(" run or null, condition, trailing ")" run or
+     * null]. Only "(" are taken from the start and only ")" from the end, so
+     * "created_date < NOW())" gives [null, "created_date < NOW(", "))"];
+     * parseFilterString() then returns the ")" the value needs.
+     *
+     * @param string $condition
+     *
+     * @return array
+     */
+    protected static function splitOuterParentheses($condition)
+    {
+        $condition = (string)$condition;
+        $leading = strspn($condition, '(');
+        $body = substr($condition, $leading);
+        $inner = rtrim($body, ')');
+        $trailing = strlen($body) - strlen($inner);
+
+        return [
+            $leading ? substr($condition, 0, $leading) : null,
+            $inner,
+            $trailing ? substr($body, -$trailing) : null,
+        ];
     }
 
     public static function padOperator($operator)

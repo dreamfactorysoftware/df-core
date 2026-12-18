@@ -57,6 +57,10 @@ class UserAppRole extends BaseModel
 
         static::saved(
             function (UserAppRole $map) {
+                // An assignment moved to another app or user no longer applies to the old pair.
+                if ($map->wasChanged('app_id') || $map->wasChanged('user_id')) {
+                    \Cache::forget(static::makeRoleIdCacheKey($map->getOriginal('app_id'), $map->getOriginal('user_id')));
+                }
                 static::setRoleIdByAppIdAndUserId($map->app_id, $map->user_id, $map->role_id);
             }
         );
@@ -69,13 +73,15 @@ class UserAppRole extends BaseModel
     }
 
     /**
+     * Returns the role assigned to the user for the app, if any.
+     *
      * Use this primarily in middle-ware or where no session is established yet.
      * Once session is established, the role id is accessible via Session.
      *
      * @param int $app_id
      * @param int $user_id
      *
-     * @return null|int The role id or null for admin
+     * @return null|int The role id or null if the user has no role for the app
      */
     public static function getRoleIdByAppIdAndUserId($app_id, $user_id)
     {
@@ -83,20 +89,33 @@ class UserAppRole extends BaseModel
         $result = \Cache::remember($cacheKey, \Config::get('df.default_cache_ttl'),
             function () use ($app_id, $user_id) {
                 try {
-                    $roleId = static::whereAppId($app_id)
-                        ->whereUserId($user_id)
-                        ->value('role_id');
-                    // try to get at least some role if it wasn't found by an app id
-                    if (empty($roleId)) {
-                        $roleId = static::whereUserId($user_id)->value('role_id');
-                    }
-                    return $roleId ?? null;
+                    return static::whereAppId($app_id)->whereUserId($user_id)->value('role_id');
                 } catch (ModelNotFoundException $ex) {
                     return null;
                 }
             });
 
         return $result;
+    }
+
+    /**
+     * Returns the role of the user's earliest role assignment, whatever its app, when the
+     * df.app_role_fallback setting is on, otherwise null.
+     *
+     * Session uses it only when the user has no role for the app in use and that app has
+     * no default role.
+     *
+     * @param int $user_id
+     *
+     * @return null|int
+     */
+    public static function getFallbackRoleIdByUserId($user_id)
+    {
+        if (empty($user_id) || !filter_var(\Config::get('df.app_role_fallback', false), FILTER_VALIDATE_BOOLEAN)) {
+            return null;
+        }
+
+        return static::whereUserId($user_id)->orderBy('id')->value('role_id');
     }
 
     /**
@@ -111,12 +130,15 @@ class UserAppRole extends BaseModel
     }
 
     /**
+     * Cache key for the role assigned to the user for the app. Entries that earlier
+     * releases cached under the key suffix ":role_id" are not read.
+     *
      * @param $app_id
      * @param $user_id
      * @return string
      */
     public static function makeRoleIdCacheKey($app_id, $user_id)
     {
-        return "app-$app_id:user-$user_id:role_id";
+        return "app-$app_id:user-$user_id:app_role_id";
     }
 }

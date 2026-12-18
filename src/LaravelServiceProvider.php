@@ -2,6 +2,7 @@
 
 namespace DreamFactory\Core;
 
+use DreamFactory\Core\Commands\AppRoleReport;
 use DreamFactory\Core\Commands\ClearAllFileCache;
 use DreamFactory\Core\Commands\Env;
 use DreamFactory\Core\Commands\HomesteadConfig;
@@ -186,6 +187,7 @@ class LaravelServiceProvider extends ServiceProvider
     protected function addCommands()
     {
         $this->commands([
+            AppRoleReport::class,
             ClearAllFileCache::class,
             Env::class,
             HomesteadConfig::class,

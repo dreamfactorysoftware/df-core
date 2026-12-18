@@ -702,7 +702,7 @@ class Session
         $appId = static::get('app.id', null);
 
         if (!empty($appId) && !empty($userId)) {
-            $roleId = UserAppRole::getRoleIdByAppIdAndUserId($appId, $userId);
+            $roleId = static::getUserRoleId($appId, $userId, App::getCachedInfo($appId, 'role_id'));
             $roleInfo = ($roleId) ? Role::getCachedInfo($roleId) : null;
             if (!empty($roleInfo) && !array_get($roleInfo, 'is_active', false)) {
                 throw new ForbiddenException('Role is not active.');
@@ -801,14 +801,16 @@ class Session
     {
         $appInfo = ($appId) ? App::getCachedInfo($appId) : null;
         $userInfo = ($userId) ? User::getCachedInfo($userId) : null;
+        $appRoleId = !empty($appInfo) ? array_get($appInfo, 'role_id') : null;
 
+        // The role assigned to the user for this app, otherwise the app's default role.
         $roleId = null;
         if (!empty($userId) && !empty($appId)) {
-            $roleId = UserAppRole::getRoleIdByAppIdAndUserId($appId, $userId);
+            $roleId = static::getUserRoleId($appId, $userId, $appRoleId);
         }
 
-        if (empty($roleId) && !empty($appInfo)) {
-            $roleId = array_get($appInfo, 'role_id');
+        if (empty($roleId)) {
+            $roleId = $appRoleId;
         }
 
         Session::setUserInfo($userInfo);
@@ -819,6 +821,27 @@ class Session
         }
 
         static::setSessionLookups();
+    }
+
+    /**
+     * Returns the role assigned to the user for the app. When there is none and the app has no
+     * default role, the user's role for another app is returned if the df.app_role_fallback
+     * setting is on (see UserAppRole::getFallbackRoleIdByUserId()).
+     *
+     * @param int      $appId
+     * @param int      $userId
+     * @param int|null $appRoleId Default role of the app
+     *
+     * @return int|null
+     */
+    protected static function getUserRoleId($appId, $userId, $appRoleId = null)
+    {
+        $roleId = UserAppRole::getRoleIdByAppIdAndUserId($appId, $userId);
+        if (empty($roleId) && empty($appRoleId)) {
+            $roleId = UserAppRole::getFallbackRoleIdByUserId($userId);
+        }
+
+        return $roleId ?: null;
     }
 
     public static function setRoleInfo($roleInfo)

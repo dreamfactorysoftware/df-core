@@ -20,6 +20,9 @@ return [
     'package_path'                 => env('DF_PACKAGE_PATH'),
     // File chunk size for downloadable files in Byte. Default is 10MB
     'file_chunk_size'              => env('DF_FILE_CHUNK_SIZE', 10000000),
+    // Same value as scripting.disable from df-script ('all' or a list of script engines to turn off). Packages read
+    // it through DreamFactory\Core\Utility\ScriptingSetting, also when df-script is not installed.
+    'scripting_disable'            => env('DF_SCRIPTING_DISABLE'),
     // User attribute to use for authentication (email or username).
     'login_attribute'              => env('DF_LOGIN_ATTRIBUTE', 'email'),
     // Allows you to use an alternate means (not using DF user table) of authentication.

@@ -30,12 +30,13 @@
   "minimum-stability": "dev",
   "prefer-stable": true,
   "require":     {
-    "php":                    "^8.3",
-    "guzzlehttp/guzzle":      "^7.8",
-    "laravel/helpers":        "^1.8",
-    "symfony/yaml":           "^6.0|^7.0",
-    "tymon/jwt-auth":         "^2.1.0",
-    "dreamfactory/df-system": "~0.6.2"
+    "php":                              "^8.3",
+    "guzzlehttp/guzzle":                "^7.8",
+    "laravel/helpers":                  "^1.8",
+    "symfony/polyfill-intl-normalizer": "^1.28",
+    "symfony/yaml":                     "^6.0|^7.0",
+    "tymon/jwt-auth":                   "^2.1.0",
+    "dreamfactory/df-system":           "~0.6.2"
   },
   "require-dev": {
     "laravel/framework":      "^13.7",

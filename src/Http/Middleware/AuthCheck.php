@@ -9,6 +9,7 @@ use DreamFactory\Core\Exceptions\UnauthorizedException;
 use DreamFactory\Core\Models\App;
 use DreamFactory\Core\Models\User;
 use DreamFactory\Core\Utility\JWTUtilities;
+use DreamFactory\Core\Utility\LoginAttemptLimiter;
 use DreamFactory\Core\Utility\ResponseFactory;
 use DreamFactory\Core\Utility\Session;
 use DreamFactory\Core\Enums\Verbs;
@@ -256,8 +257,11 @@ class AuthCheck
                     }
                 } elseif (!empty($basicAuthUser = $request->getUser()) ||
                     !empty($basicAuthPassword = $request->getPassword())) {
-                    // Attempting to login using basic auth.
-                    Auth::onceBasic();
+                    // Attempting to login using basic auth, within the login attempt limits. Any account
+                    // can use basic auth, so it counts for both the admin and the user login.
+                    LoginAttemptLimiter::attempt((string)$request->getUser(), function () {
+                        Auth::onceBasic();
+                    }, $request, LoginAttemptLimiter::userScopes());
                     /** @var User $authenticatedUser */
                     $authenticatedUser = Auth::user();
                     if (!empty($authenticatedUser)) {

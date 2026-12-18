@@ -70,6 +70,9 @@ return [
     // Prefer assigning roles for the apps users call (see `php artisan df:app-role-report`) and use
     // this setting only during a transition. For users who sign in through an OAuth, OpenID Connect,
     // Azure AD, LDAP or SAML service, add the app to that service's Role per App list.
+    // A call refused because the user has no role for the app answers 403 with a message naming the
+    // user and the app; for users who have roles for other apps a warning is also logged, at most
+    // once an hour for each user and app.
     'app_role_fallback'            => env('DF_APP_ROLE_FALLBACK', false),
     // Session config
     'allow_forever_sessions'       => env('DF_ALLOW_FOREVER_SESSIONS', false),

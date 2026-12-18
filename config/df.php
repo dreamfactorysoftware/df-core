@@ -66,6 +66,32 @@ return [
     'default_cache_ttl'            => env('CACHE_DEFAULT_TTL', env('DF_CACHE_TTL', 18000)),
     // Session config
     'allow_forever_sessions'       => env('DF_ALLOW_FOREVER_SESSIONS', false),
+    // Login attempt limits. Failed credential checks (login, HTTP Basic auth, current password checks,
+    // directory logins) are counted per account and client address and per client address across all
+    // accounts. Once a limit is reached, further attempts are answered with 429 and Retry-After, without
+    // checking the credential, until the window ends. Successful logins are not counted. 0 turns a limit off.
+    // The counters are kept in the application cache (CACHE_STORE); with several web nodes use a shared
+    // store such as Redis, otherwise each node counts on its own. HTTP Basic auth counts by email, while
+    // the login counts by user name when DF_LOGIN_ATTRIBUTE=username.
+    'login_attempts'               => [
+        // Failed attempts allowed per account and client address within the window.
+        'max_attempts'        => env('DF_LOGIN_MAX_ATTEMPTS', 5),
+        // Failed attempts allowed per client address, all accounts together, within the window.
+        'max_attempts_per_ip' => env('DF_LOGIN_MAX_ATTEMPTS_PER_IP', 100),
+        // Window length in seconds, counted from the first failed attempt.
+        'decay_seconds'       => env('DF_LOGIN_DECAY_SECONDS', 60),
+        // Comma separated addresses or CIDR ranges of reverse proxies or load balancers in front of
+        // DreamFactory. When a request comes from one of them, the client address is taken from
+        // X-Forwarded-For (right-most address that is not listed here). '*' (or '**') trusts whatever
+        // address a request comes from, as in Laravel's TrustProxies; use it only when clients can reach
+        // DreamFactory through the proxy alone. Host names are not resolved: entries that are not an IP
+        // address or CIDR range are ignored, with a warning in the log. Leave empty when clients connect
+        // directly; X-Forwarded-For is then ignored for these limits. Behind a load balancer, reverse proxy
+        // or NAT without this setting, all clients share the per client address limit. df-aauth reads its
+        // own DF_AAUTH_TRUSTED_PROXIES (addresses and CIDR ranges only); set both to the same proxies.
+        // IPv6 clients are counted per /64 network.
+        'trusted_proxies'     => env('DF_LOGIN_TRUSTED_PROXIES', ''),
+    ],
     // System URLs
     'confirm_reset_url'            => env('DF_CONFIRM_RESET_URL', '/dreamfactory/dist/#/auth/reset-password'),
     'confirm_invite_url'           => env('DF_CONFIRM_INVITE_URL', '/dreamfactory/dist/#/auth/user-invite'),

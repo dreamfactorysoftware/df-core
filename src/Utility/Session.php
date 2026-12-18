@@ -666,11 +666,41 @@ class Session
      * @param integer $appId
      *
      * @return bool
+     * @throws \DreamFactory\Core\Exceptions\TooManyRequestsException when the login attempt limit is reached
+     * @throws \DreamFactory\Core\Exceptions\BadRequestException when the login name or password is not text
      * @throws \Exception
      */
     public static function authenticate(array $credentials, $remember = false, $login = true, $appId = null)
     {
-        if (Auth::attempt($credentials)) {
+        foreach (['email', 'username', 'password'] as $field) {
+            if (array_key_exists($field, $credentials)) {
+                $credentials[$field] = LoginAttemptLimiter::credential($credentials[$field], $field);
+            }
+        }
+
+        $account = array_get($credentials, 'email');
+        if (empty($account)) {
+            $account = array_get($credentials, 'username');
+        }
+
+        // The admin login and the user login accept different accounts, so each has its own account counter.
+        // A name that matches no account (such as an admin trying the user login first) is taken off the
+        // client address count again once it signs in.
+        $authenticated = LoginAttemptLimiter::attempt(
+            $account,
+            function () use ($credentials) {
+                return Auth::attempt($credentials);
+            },
+            null,
+            LoginAttemptLimiter::userScopes(
+                isset($credentials['is_sys_admin']) ? (bool)$credentials['is_sys_admin'] : null
+            ),
+            function () {
+                return null === Auth::getLastAttempted();
+            }
+        );
+
+        if ($authenticated) {
             $user = Auth::getLastAttempted();
             /** @noinspection PhpUndefinedFieldInspection */
             static::checkRole($user->id);

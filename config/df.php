@@ -91,5 +91,39 @@ return [
         // list of allowed lookup modifying functions like urlencode, trim, etc.
         'allowed_modifiers' => explode(',', env('DF_LOOKUP_MODIFIERS',
             'strtoupper,strtolower,ucfirst,lcfirst,ucwords,urlencode,urldecode,rawurlencode,rawurldecode,base64_encode,base64_decode,trim')),
-    ]
+    ],
+    // Request statistics for administrators and licence reports. Every value here has the same literal default in
+    // DreamFactory\Core\Statistics\Config, so a configuration cached before these keys existed behaves the same.
+    'stats'                        => [
+        // Record request statistics. Turn off only for troubleshooting; the gap shows as days without data.
+        'enabled'           => env('DF_STATS_ENABLED', true),
+        // Declared environment of this instance: production, non-production or unspecified.
+        'environment'       => env('DF_STATS_ENVIRONMENT', 'unspecified'),
+        // Buffer directory for recorded requests. Empty means storage/framework/stats. Relative values resolve
+        // against the install root.
+        'path'              => env('DF_STATS_PATH', ''),
+        // Keep a second copy of the closed daily records in a journal directory.
+        'journal'           => env('DF_STATS_JOURNAL', true),
+        // Journal directory. Empty means storage/framework/stats-journal. Keep it outside every file service root.
+        'journal_path'      => env('DF_STATS_JOURNAL_PATH', ''),
+        // When buffered records are moved into the database from a web request: auto, always or never. With never,
+        // only the scheduler (df:stats rollup --scheduled), the loopback tick, an administrator's statistics read or
+        // a df:stats command store them, and nothing else enforces segment_cap_mb. Installs that cache routes need
+        // route:cache (or route:clear) after an upgrade for the tick route to exist.
+        'inline_flush'      => env('DF_STATS_INLINE_FLUSH', 'auto'),
+        // Origin (scheme://host[:port]) DreamFactory uses to call itself, for example http://127.0.0.1.
+        'internal_base_url' => env('DF_STATS_INTERNAL_BASE_URL', ''),
+        // Per-node limit of buffered, not yet stored records, in MB.
+        'segment_cap_mb'    => env('DF_STATS_SEGMENT_CAP_MB', 64),
+        // Days the daily records are kept (minimum 400).
+        'retention_days'    => env('DF_STATS_RETENTION_DAYS', 400),
+        // Licence report submission. Disabled; no destination is configured in this release.
+        'checkin'           => [
+            'enabled' => env('DF_STATS_CHECKIN', false),
+            'url'     => env('DF_STATS_CHECKIN_URL', ''),
+            'proxy'   => env('DF_STATS_PROXY', ''),
+            'keys'    => [],
+            'ack_keys' => [],
+        ],
+    ],
 ];

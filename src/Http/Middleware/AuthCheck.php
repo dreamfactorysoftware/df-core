@@ -8,9 +8,11 @@ use DreamFactory\Core\Enums\ServiceRequestorTypes;
 use DreamFactory\Core\Exceptions\UnauthorizedException;
 use DreamFactory\Core\Models\App;
 use DreamFactory\Core\Models\User;
+use DreamFactory\Core\Statistics\StatContext;
 use DreamFactory\Core\Utility\JWTUtilities;
 use DreamFactory\Core\Utility\ResponseFactory;
 use DreamFactory\Core\Utility\Session;
+use DreamFactory\Core\Utility\TraceId;
 use DreamFactory\Core\Enums\Verbs;
 use Illuminate\Http\Request;
 use JWTAuth;
@@ -205,6 +207,10 @@ class AuthCheck
                     $scriptTokenData = Cache::get('script-token:' . $scriptToken);
                     if (!empty($scriptTokenData)) {
                         Session::setRequestor(ServiceRequestorTypes::SCRIPT);
+                        // join the trace of the request that started the script
+                        if (is_array($scriptTokenData) && is_string($scriptTokenData['trace'] ?? null)) {
+                            TraceId::adopt($scriptTokenData['trace']);
+                        }
                     }
                 }
 
@@ -281,6 +287,8 @@ class AuthCheck
 
                 return $next($request);
             } catch (\Exception $e) {
+                StatContext::stop('auth');
+
                 return ResponseFactory::sendException($e);
             }
         }

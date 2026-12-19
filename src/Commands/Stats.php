@@ -1,0 +1,589 @@
+<?php
+
+namespace DreamFactory\Core\Commands;
+
+use DreamFactory\Core\Statistics\Budget;
+use DreamFactory\Core\Statistics\Canonical;
+use DreamFactory\Core\Statistics\Checkin;
+use DreamFactory\Core\Statistics\Config;
+use DreamFactory\Core\Statistics\Dims;
+use DreamFactory\Core\Statistics\Flusher;
+use DreamFactory\Core\Statistics\Journal;
+use DreamFactory\Core\Statistics\Keys;
+use DreamFactory\Core\Statistics\Lease;
+use DreamFactory\Core\Statistics\NodeIdentity;
+use DreamFactory\Core\Statistics\Report;
+use DreamFactory\Core\Statistics\Rollup;
+use DreamFactory\Core\Statistics\SegmentWriter;
+use DreamFactory\Core\Statistics\Sql;
+use DreamFactory\Core\Statistics\Statistics;
+use DreamFactory\Core\Statistics\Verifier;
+use Illuminate\Console\Command;
+
+/**
+ * php artisan df:stats {action}: request statistics for administrators and licence reports.
+ *
+ * Run as root on a storage tree owned by the web server user, the command logs to stderr and creates no files, so it
+ * never leaves files the web server cannot open later.
+ */
+class Stats extends Command
+{
+    public const ACTIONS = [
+        'show', 'status', 'flush', 'rollup', 'export', 'attest', 'ack', 'verify', 'rebuild', 'checkin', 'rekey',
+        'new-env', 'purge',
+    ];
+
+    protected $signature = 'df:stats
+                            {action=status : show, status, flush, rollup, export, attest, ack, verify, rebuild, checkin, rekey, new-env or purge}
+                            {--from= : First day (YYYY-MM-DD)}
+                            {--to= : Last day (YYYY-MM-DD)}
+                            {--month= : Month (YYYY-MM)}
+                            {--view= : View for show (requests, calls, failed, internal, ...)}
+                            {--by= : Comma separated grouping for show (service, channel, origin, status, cache_hit, app_class, verb, tool, agent)}
+                            {--all : flush: also the segment being written and every node directory}
+                            {--force : rollup: run now whatever the schedule says}
+                            {--partial : attest: allow a month with open days}
+                            {--sealed : export: write the sealed form}
+                            {--out= : export: file to write (default: standard output)}
+                            {--file= : verify: an exported file; ack: an acknowledgement file}
+                            {--line= : ack: an acknowledgement line}
+                            {--from-journal : rebuild: restore days from the journal}
+                            {--dry-run : rebuild, checkin: show what would be done}
+                            {--confirm : purge: confirm the removal of all request statistics}
+                            {--json : print JSON}
+                            {--scheduled : (set by the scheduler entry)}';
+
+    protected $description = 'Request statistics for administrators and licence reports';
+
+    public function handle()
+    {
+        $action = (string)$this->argument('action');
+        if (!in_array($action, self::ACTIONS, true)) {
+            $this->error('Unknown action. Use one of: ' . implode(', ', self::ACTIONS));
+
+            return 2;
+        }
+        $this->guardRoot();
+        try {
+            $method = 'do' . str_replace(' ', '', ucwords(str_replace('-', ' ', $action)));
+
+            return (int)$this->$method();
+        } finally {
+            Sql::purge();
+        }
+    }
+
+    /** One line on buffer storage health, from Report::storage(). */
+    private function storageLine(array $st): string
+    {
+        $parts = [];
+        if ($st['this_node'] === 'temp_dir') {
+            $parts[] = 'this node cannot write ' . $st['path'] . ', buffering in ' . SegmentWriter::tempRoot();
+        } elseif ($st['this_node'] === 'none') {
+            $parts[] = 'this node cannot write ' . $st['path'] . ' or the temp directory';
+        }
+        if ($st['unwritable_nodes'] > 0) {
+            $parts[] = $st['unwritable_nodes'] . ' node(s) without a writable buffer directory, requests sampled' .
+                ' into the database';
+        }
+
+        return $parts === [] ? 'ok' : implode('; ', $parts);
+    }
+
+    /** One line on whether days can be closed, from Report::dayClose(). */
+    private function dayCloseLine(array $dc): string
+    {
+        if ($dc['status'] === 'ok') {
+            return 'ok';
+        }
+        if ($dc['reason'] === 'name_salt_missing') {
+            return 'stopped: the name_salt row of stat_state is missing; no day closes until it is restored from a ' .
+                'database backup';
+        }
+
+        return 'stopped: ' . (string)$dc['reason'];
+    }
+
+    /** As root on a storage tree owned by another user: log to stderr and create no files. */
+    private function guardRoot(): void
+    {
+        if (!function_exists('posix_geteuid') || posix_geteuid() !== 0) {
+            return;
+        }
+        $owner = @fileowner(storage_path());
+        if ($owner !== false && $owner !== 0) {
+            config(['logging.default' => 'stderr']);
+            Flusher::$noNewFiles = true;
+            Journal::$mayCreate = false;
+        }
+    }
+
+    // ---- actions ----------------------------------------------------------------------------------------------
+
+    protected function doStatus(): int
+    {
+        $rows = [
+            ['enabled', Config::enabled() ? 'yes' : 'no'],
+            ['environment', Config::environment()],
+            ['this node', NodeIdentity::key() . ' (' . PHP_SAPI . ')'],
+        ];
+        foreach (SegmentWriter::roots() as $root) {
+            foreach (@glob($root . DIRECTORY_SEPARATOR . '*', GLOB_ONLYDIR) ?: [] as $dir) {
+                $files = @glob($dir . DIRECTORY_SEPARATOR . '*.{seg,ing}', GLOB_BRACE) ?: [];
+                $bytes = 0;
+                foreach ($files as $f) {
+                    $bytes += (int)@filesize($f);
+                }
+                $tick = @filemtime($dir . DIRECTORY_SEPARATOR . Flusher::TICK_FILE);
+                $rows[] = ['buffer ' . basename($dir) . ($root === SegmentWriter::tempRoot() ? ' (temp dir)' : ''), count($files) . ' file(s), ' . $bytes . ' bytes' .
+                    ($tick ? ', last tick ' . gmdate('Y-m-d H:i:s', $tick) . 'Z' : '')];
+            }
+        }
+        try {
+            $c = Sql::connection();
+            if (!Sql::ready($c)) {
+                $rows[] = ['database', 'tables missing (run php artisan migrate)'];
+            } else {
+                $lease = (array)$c->table('stat_state')->where('name', Lease::NAME)->first();
+                $last = Dims::int(Sql::state($c, 'rollup:last_ok_at'));
+                $rows[] = ['nodes', (string)$c->table('stat_node')->count()];
+                $rows[] = ['staged rows', (string)Rollup::backlog($c)];
+                $rows[] = ['last rollup', $last > 0 ? gmdate('Y-m-d H:i:s', $last) . 'Z' : 'never'];
+                $rows[] = ['lease', Dims::int($lease['lease_until'] ?? 0) > time() ?
+                    'held by ' . ($lease['lease_owner'] ?? '') : 'free'];
+                $rows[] = ['first day', (string)Sql::state($c, 'first_day')];
+                $rows[] = ['last closed day', (string)($c->table('stat_chain')->max('day') ?? 'none')];
+                $rows[] = ['day close', $this->dayCloseLine(Report::dayClose($c))];
+                $rows[] = ['storage', $this->storageLine(Report::storage($c, time()))];
+                $rows[] = ['journal', Config::journal() ? (string)(Sql::state($c, Journal::STATUS) ?? 'on') : 'off'];
+                $rows[] = ['report submission', Checkin::enabled() ? 'enabled' : 'disabled'];
+            }
+        } catch (\Throwable $e) {
+            $rows[] = ['database', 'unavailable: ' . $this->short($e)];
+        }
+        $this->table(['', ''], $rows);
+
+        return 0;
+    }
+
+    protected function doShow(): int
+    {
+        if ($this->option('view') === null && $this->option('by') === null && $this->option('from') === null) {
+            $s = Statistics::summary();
+            if ($this->option('json')) {
+                $this->line(json_encode($s, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+
+                return 0;
+            }
+            $cols = array_merge(Report::SUMMARY_VIEWS, ['unique_apis']);
+            $rows = [];
+            $rows[] = array_merge(['today ' . $s['today']['day']], array_map(fn($v) => $s['today'][$v], $cols));
+            foreach ($s['last_7_days'] as $d) {
+                $rows[] = array_merge([$d['day'] . ($d['closed'] ? ' (closed)' : '')], array_map(fn($v) => $d[$v], $cols));
+            }
+            $rows[] = array_merge(['month ' . $s['month_to_date']['month']],
+                array_map(fn($v) => $s['month_to_date'][$v], $cols));
+            $this->table(array_merge(['period'], $cols), $rows);
+            $this->line('environment: ' . $s['environment'] . '   journal: ' . $s['integrity']['journal'] .
+                '   last closed day: ' . ($s['integrity']['last_closed_day'] ?? 'none') .
+                '   storage: ' . $this->storageLine($s['storage']));
+            if ($s['day_close']['status'] !== 'ok') {
+                $this->warn('day close: ' . $this->dayCloseLine($s['day_close']));
+            }
+            if ($s['attestation']) {
+                $this->line('previous month: ' . $s['attestation']);
+            }
+
+            return 0;
+        }
+        [$from, $to] = $this->range(6);
+        $view = (string)($this->option('view') ?? 'requests');
+        if (!in_array($view, Statistics::VIEWS, true)) {
+            $this->error('Unknown view. Use one of: ' . implode(', ', Statistics::VIEWS));
+
+            return 2;
+        }
+        $by = array_values(array_filter(array_map('trim', explode(',', (string)$this->option('by')))));
+        $bad = array_diff($by, Statistics::GROUP_BY);
+        if ($bad !== []) {
+            $this->error('Unknown grouping: ' . implode(', ', $bad));
+
+            return 2;
+        }
+        $rows = Statistics::daily($from, $to, $view, $by);
+        if ($this->option('json')) {
+            $this->line(json_encode($rows, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+
+            return 0;
+        }
+        $head = [];
+        foreach ($rows as $r) {
+            $head = array_unique(array_merge($head, array_keys($r)));
+        }
+        $this->table($head, array_map(fn($r) => array_map(fn($k) => $r[$k] ?? '', $head), $rows));
+
+        return 0;
+    }
+
+    protected function doFlush(): int
+    {
+        $rep = Flusher::run(Budget::unlimited(), ['all' => (bool)$this->option('all'), 'force' => true]);
+        $this->printReport($rep);
+        if ($rep['stopped'] !== null) {
+            $this->warn('Stopped: ' . $rep['stopped'] . ' (the buffered requests stay for the next run).');
+        }
+
+        return 0;
+    }
+
+    protected function doRollup(): int
+    {
+        $flush = Flusher::run(Budget::unlimited(), ['force' => true]);
+        $rep = Rollup::maybeRun(Budget::unlimited(), ['force' => (bool)$this->option('force') ||
+            !$this->option('scheduled')]);
+        if ($this->option('scheduled')) {
+            try {
+                Sql::setState(Sql::connection(), 'schedule:last_at', (string)time());
+            } catch (\Throwable $e) {
+            }
+        }
+        $this->printReport(['flush' => $flush['segments'] . ' segment(s), ' . $flush['lines'] . ' line(s)' .
+            ($flush['stopped'] ? ' (' . $flush['stopped'] . ')' : '')]);
+        if ($rep === null) {
+            $this->line('Rollup not run: another runner holds the lease, it is not due, or the tables are missing.');
+
+            return 0;
+        }
+        $this->printReport($rep);
+
+        return ($rep['stopped'] ?? null) === 'error' ? 1 : 0;
+    }
+
+    protected function doExport(): int
+    {
+        [$from, $to] = $this->period();
+        if ($from === null) {
+            return 2;
+        }
+        $p = Statistics::report($from, $to);
+        $json = Canonical::encode($p);
+        if ($this->option('sealed')) {
+            $key = Checkin::sealingKey();
+            if (!function_exists('sodium_crypto_box_seal')) {
+                $this->error('ext-sodium is not available; use the plain export.');
+
+                return 1;
+            }
+            if ($key === null) {
+                $this->error('No report key is configured (df.stats.checkin.keys).');
+
+                return 1;
+            }
+            $json = json_encode(Checkin::seal($json, $key[0], $key[1]), JSON_UNESCAPED_SLASHES);
+        }
+        $out = $this->option('out');
+        if ($out) {
+            if (@file_put_contents($out, $json) === false) {
+                $this->error('Cannot write ' . $out);
+
+                return 1;
+            }
+            $this->info(count($p['days']) . ' closed day(s) written to ' . $out . ' (sha256 ' .
+                hash('sha256', $json) . ')');
+        } else {
+            $this->line($json);
+        }
+
+        return 0;
+    }
+
+    protected function doAttest(): int
+    {
+        $month = (string)($this->option('month') ?? gmdate('Y-m', strtotime(gmdate('Y-m-01')) - 86400));
+        $r = Report::attestation(Sql::connection(), $month, (bool)$this->option('partial'));
+        if ($r['line'] === null) {
+            $this->error(match ($r['error']) {
+                'open_days'      => $month . ' has ' . $r['open'] . ' day(s) not closed yet; use --partial.',
+                'invalid_month'  => 'Use --month=YYYY-MM.',
+                default          => $month . ' has no closed days.',
+            });
+
+            return 1;
+        }
+        $this->line($r['line']);
+
+        return 0;
+    }
+
+    protected function doAck(): int
+    {
+        $ack = null;
+        if ($this->option('line')) {
+            $ack = (string)$this->option('line');
+        } elseif ($this->option('file')) {
+            $raw = @file_get_contents((string)$this->option('file'));
+            $ack = $raw === false ? null : (json_decode($raw, true) ?? trim($raw));
+        }
+        if ($ack === null || $ack === '') {
+            $this->error('Use --file=<ack.json> or --line="<acknowledgement line>".');
+
+            return 2;
+        }
+        $data = Verifier::verifyAck($ack);
+        if ($data === null) {
+            $this->error('The acknowledgement does not verify with the configured keys.');
+
+            return 1;
+        }
+        $c = Sql::connection();
+        if (($data['env_id'] ?? null) !== null && $data['env_id'] !== Sql::state($c, 'env_id')) {
+            $this->error('The acknowledgement is for another environment.');
+
+            return 1;
+        }
+        if ($c->table('stat_chain')->where('day', Dims::int($data['ack_day']))->value('head') !== $data['ack_head']) {
+            $this->error('The acknowledged head does not match this instance\'s records for that day.');
+
+            return 1;
+        }
+        Sql::setState($c, 'ack:last', Canonical::encode(['ack_day' => Dims::int($data['ack_day']),
+            'ack_head' => $data['ack_head'], 'imported_at' => time()]));
+        $this->info('Acknowledgement imported: day ' . $data['ack_day'] . ' head ' . substr($data['ack_head'], 0, 16));
+
+        return 0;
+    }
+
+    protected function doVerify(): int
+    {
+        if ($this->option('file')) {
+            $p = json_decode((string)@file_get_contents((string)$this->option('file')), true);
+            if (!is_array($p)) {
+                $this->error('Not a JSON file.');
+
+                return 1;
+            }
+            if (isset($p['ct'])) {
+                $this->error('A sealed file can only be opened by its recipient; verify the plain export.');
+
+                return 1;
+            }
+            $r = Verifier::verifyPayload($p);
+        } else {
+            $opts = [];
+            if ($this->option('from') || $this->option('to')) {
+                [$opts['from'], $opts['to']] = $this->range(0);
+            }
+            $r = Verifier::verify(Sql::connection(), $opts);
+            try {
+                Sql::setState(Sql::connection(), 'verify:last', Canonical::encode(['at' => time(),
+                    'status' => $r['status'], 'result' => Verifier::word($r), 'days' => $r['days']]));
+            } catch (\Throwable $e) {
+            }
+        }
+        if ($this->option('json')) {
+            $this->line(json_encode($r, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+        } else {
+            $this->line(strtoupper($r['status']) . ': ' . $r['days'] . ' day(s)' .
+                (!empty($r['head']) ? ', head ' . substr((string)$r['head'], 0, 16) : '') .
+                (isset($r['journal']) ? ', journal ' . $r['journal'] : '') .
+                (isset($r['signature']) ? ', signature ' . $r['signature'] : ''));
+            foreach ($r['problems'] as $p) {
+                $this->line('  problem ' . $p['day'] . ' ' . $p['code']);
+            }
+            foreach ($r['warnings'] ?? [] as $w) {
+                $this->line('  note ' . $w['day'] . ' ' . $w['code']);
+            }
+        }
+
+        return $r['status'] === 'ok' ? 0 : 1;
+    }
+
+    protected function doRebuild(): int
+    {
+        if (!$this->option('from-journal')) {
+            $this->error('Use rebuild --from-journal [--dry-run].');
+
+            return 2;
+        }
+        $lease = $this->lease();
+        if ($lease === null) {
+            return 1;
+        }
+        try {
+            $rep = Verifier::rebuild($lease, (bool)$this->option('dry-run'));
+        } finally {
+            $lease->release(time());
+        }
+        $this->printReport($rep);
+
+        return 0;
+    }
+
+    protected function doCheckin(): int
+    {
+        $c = Sql::connection();
+        if ($this->option('dry-run')) {
+            $p = Checkin::plaintext($c, time());
+            $this->line($p === null ? 'No closed day is waiting to be sent.' :
+                json_encode($p, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+            $this->line('Report submission is ' . (Checkin::enabled() ? 'enabled.' : 'disabled.'));
+
+            return 0;
+        }
+        if (!Checkin::enabled()) {
+            $this->line('Report submission is disabled (DF_STATS_CHECKIN, DF_STATS_CHECKIN_URL). Nothing was sent.');
+
+            return 0;
+        }
+        $lease = $this->lease();
+        if ($lease === null) {
+            return 1;
+        }
+        try {
+            $r = Checkin::send($lease, time());
+        } finally {
+            $lease->release(time());
+        }
+        $this->printReport($r);
+
+        return $r['sent'] || ($r['reason'] ?? '') === 'nothing_pending' ? 0 : 1;
+    }
+
+    protected function doRekey(): int
+    {
+        $r = Keys::rekey(Sql::connection());
+        $this->printReport($r);
+
+        return 0;
+    }
+
+    protected function doNewEnv(): int
+    {
+        $r = Keys::newEnv(Sql::connection());
+        $this->printReport($r);
+
+        return 0;
+    }
+
+    protected function doPurge(): int
+    {
+        if (!$this->option('confirm')) {
+            $this->error('This removes all request statistics tables and files. Run with --confirm to proceed.');
+
+            return 2;
+        }
+        $c = Sql::connection();
+        $schema = $c->getSchemaBuilder();
+        foreach (Sql::TABLES as $t) {
+            $schema->dropIfExists($t);
+        }
+        $dirs = array_merge(SegmentWriter::roots(), [Journal::dir(), Checkin::sentDir()]);
+        foreach (array_unique($dirs) as $d) {
+            $this->rmrf($d);
+        }
+        // let migrate create the tables again on a later run if wanted
+        $c->table('migrations')->where('migration', '2026_12_20_000001_create_stat_tables')->delete();
+        $this->info('Request statistics tables and files removed.');
+
+        return 0;
+    }
+
+    // ---- helpers ----------------------------------------------------------------------------------------------
+
+    private function lease(): ?Lease
+    {
+        $c = Sql::connection();
+        if (!Sql::ready($c)) {
+            $this->error('The statistics tables are missing (run php artisan migrate).');
+
+            return null;
+        }
+        $lease = Lease::acquire($c);
+        if ($lease === null) {
+            $this->error('Another rollup is running; try again in a few minutes.');
+        }
+
+        return $lease;
+    }
+
+    /** [from, to] days from --from/--to (default: the last $days days up to today). */
+    private function range(int $days): array
+    {
+        $to = $this->option('to') ? $this->day((string)$this->option('to')) : Sql::day(time());
+        $from = $this->option('from') ? $this->day((string)$this->option('from')) : Sql::day(time() - $days * 86400);
+
+        return [min($from, $to), max($from, $to)];
+    }
+
+    /** [from, to] of an export: --month, or --from/--to (span <= 400 days); default the previous month. */
+    private function period(): array
+    {
+        if ($this->option('from') || $this->option('to')) {
+            [$from, $to] = $this->range(0);
+            if (Sql::dayStart($to) - Sql::dayStart($from) > 400 * 86400) {
+                $this->error('At most 400 days.');
+
+                return [null, null];
+            }
+
+            return [$from, $to];
+        }
+        $month = (string)($this->option('month') ?? gmdate('Y-m', strtotime(gmdate('Y-m-01')) - 86400));
+        if (!preg_match('/^(\d{4})-(\d{2})$/', $month, $m)) {
+            $this->error('Use --month=YYYY-MM.');
+
+            return [null, null];
+        }
+        $ym = (int)($m[1] . $m[2]);
+        $last = (int)gmdate('t', gmmktime(0, 0, 0, (int)$m[2], 1, (int)$m[1]));
+
+        return [$ym * 100 + 1, $ym * 100 + $last];
+    }
+
+    private function day(string $v): int
+    {
+        $v = str_replace('-', '', trim($v));
+        if (!preg_match('/^\d{8}$/', $v) || !checkdate((int)substr($v, 4, 2), (int)substr($v, 6, 2),
+                (int)substr($v, 0, 4))) {
+            throw new \InvalidArgumentException('Dates are YYYY-MM-DD.');
+        }
+
+        return (int)$v;
+    }
+
+    private function printReport(array $rep): void
+    {
+        if ($this->option('json')) {
+            $this->line(json_encode($rep, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+
+            return;
+        }
+        $rows = [];
+        foreach ($rep as $k => $v) {
+            $rows[] = [$k, is_scalar($v) || $v === null ? var_export($v, true) : json_encode($v, JSON_UNESCAPED_SLASHES)];
+        }
+        $this->table(['', ''], $rows);
+    }
+
+    private function short(\Throwable $e): string
+    {
+        return substr(preg_replace('/\s+/', ' ', $e->getMessage()), 0, 160);
+    }
+
+    private function rmrf(string $path): void
+    {
+        if ($path === '' || $path === '/' || !file_exists($path)) {
+            return;
+        }
+        if (is_dir($path) && !is_link($path)) {
+            foreach (scandir($path) ?: [] as $f) {
+                if ($f !== '.' && $f !== '..') {
+                    $this->rmrf($path . DIRECTORY_SEPARATOR . $f);
+                }
+            }
+            @rmdir($path);
+        } else {
+            @unlink($path);
+        }
+    }
+}

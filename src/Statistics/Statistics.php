@@ -1,0 +1,146 @@
+<?php
+
+namespace DreamFactory\Core\Statistics;
+
+/**
+ * Entry points for reading request statistics (used by the system/statistics admin resource and df:stats). All
+ * methods use the dedicated statistics connection.
+ */
+final class Statistics
+{
+    public const VIEWS = Report::VIEWS;
+    public const GROUP_BY = Report::GROUP_BY;
+
+    /**
+     * Brings the numbers up to date before a read: stores this node's buffered requests (including the segment being
+     * written) and runs the rollup (including day close and the inventory snapshot) within the budget.
+     */
+    public static function refresh(int $budgetMs = 2000): void
+    {
+        if (!Config::enabled()) {
+            return;
+        }
+        $timeout = Checkin::$timeout;
+        try {
+            Checkin::$timeout = 5;
+            $half = max(200, intdiv($budgetMs, 2));
+            Flusher::run(new Budget($half), ['current' => true]);
+            Rollup::maybeRun(new Budget(max(200, $budgetMs - $half)), ['force' => true]);
+        } catch (\Throwable $e) {
+            // a read shows what is stored
+        } finally {
+            Checkin::$timeout = $timeout;
+            Sql::purge();
+        }
+    }
+
+    public static function summary(?int $now = null): array
+    {
+        return self::with(fn() => Report::summary(Sql::connection(), $now ?? time()));
+    }
+
+    public static function daily(int $from, int $to, string $view, array $groupBy): array
+    {
+        return self::with(fn() => Report::daily(Sql::connection(), $from, $to, $view, $groupBy));
+    }
+
+    public static function hourly(int $day): array
+    {
+        return self::with(fn() => Report::hourly(Sql::connection(), $day));
+    }
+
+    /** The inventory document and the day facts of a day, or null when there is neither. */
+    public static function snapshot(int $day): ?array
+    {
+        return self::with(function () use ($day) {
+            $c = Sql::connection();
+            $doc = $c->table('stat_snapshot')->where('day', $day)->value('doc');
+            $facts = $c->table('stat_chain')->where('day', $day)->value('day_facts');
+            if ($doc === null && $facts === null) {
+                return null;
+            }
+
+            return [
+                'day'       => $day,
+                'inventory' => $doc === null ? null : json_decode((string)$doc, true),
+                'facts'     => $facts === null ? null : json_decode((string)$facts, true),
+            ];
+        });
+    }
+
+    /** The report document for closed days in [$from, $to] (identical to df:stats export). */
+    public static function report(int $from, int $to): array
+    {
+        return self::with(fn() => Report::payload(Sql::connection(), $from, $to));
+    }
+
+    /** Verification result, journal status, report submission state and attestation lines. */
+    public static function integrity(?int $now = null): array
+    {
+        return self::with(function () use ($now) {
+            $now ??= time();
+            $c = Sql::connection();
+            $v = Verifier::verify($c);
+            try {
+                Sql::setState($c, 'verify:last', Canonical::encode(['at' => $now, 'status' => $v['status'],
+                    'result' => Verifier::word($v), 'days' => $v['days']]), $now);
+            } catch (\Throwable $e) {
+            }
+            $st = Checkin::state($c);
+            $today = Sql::day($now);
+            $monthStart = intdiv($today, 100) * 100 + 1;
+            $prev = intdiv(Sql::day(Sql::dayStart($monthStart) - 86400), 100);
+            $fmt = fn(int $ym) => sprintf('%04d-%02d', intdiv($ym, 100), $ym % 100);
+            $exposed = Journal::exposedBy(Journal::dir(), Journal::fileServiceRoots($c));
+
+            return [
+                'env_id'       => (string)Sql::state($c, 'env_id'),
+                'first_day'    => Dims::int(Sql::state($c, 'first_day')),
+                'install_pk'   => Keys::installPublicKey($c),
+                'verify'       => $v,
+                'journal'      => [
+                    'enabled'               => Config::journal(),
+                    'status'                => (string)(Sql::state($c, Journal::STATUS) ?? ''),
+                    'last_day'              => Dims::int(Sql::state($c, Journal::LAST_DAY)),
+                    'path_in_file_service'  => $exposed,
+                ],
+                'checkin'      => [
+                    'enabled'       => Checkin::enabled(),
+                    'last_ok_at'    => $st['last_ok_at'] ?? null,
+                    'last_day_sent' => $st['last_day_sent'] ?? null,
+                    'ack_day'       => $st['ack_day'] ?? null,
+                    'ack_head'      => $st['ack_head'] ?? null,
+                    'last_error'    => $st['last_error'] ?? null,
+                    'sent'          => $st['sent'] ?? [],
+                ],
+                'ack'          => Report::ack($c),
+                'attestation'  => [
+                    'previous_month' => Report::attestation($c, $fmt($prev), true, $now),
+                    'current_month'  => Report::attestation($c, $fmt(intdiv($today, 100)), true, $now),
+                ],
+            ];
+        });
+    }
+
+    /** Nodes that recorded requests (local host names included). */
+    public static function nodes(): array
+    {
+        return self::with(function () {
+            $out = [];
+            foreach (Sql::connection()->table('stat_node')->orderBy('id')->get() as $n) {
+                $out[] = (array)$n;
+            }
+
+            return $out;
+        });
+    }
+
+    private static function with(callable $fn): mixed
+    {
+        try {
+            return $fn();
+        } finally {
+            Sql::purge();
+        }
+    }
+}

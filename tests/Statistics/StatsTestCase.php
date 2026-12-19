@@ -1,0 +1,90 @@
+<?php
+
+namespace DreamFactory\Core\Tests\Statistics;
+
+use DreamFactory\Core\Statistics\Config;
+use DreamFactory\Core\Statistics\InternalHop;
+use DreamFactory\Core\Statistics\NodeIdentity;
+use DreamFactory\Core\Statistics\Recorder;
+use DreamFactory\Core\Statistics\SegmentWriter;
+use DreamFactory\Core\Statistics\StatContext;
+use DreamFactory\Core\Testing\TestCase;
+use DreamFactory\Core\Utility\TraceId;
+
+/**
+ * Base for request statistics tests: no database staging, fresh static state and a private buffer directory.
+ */
+abstract class StatsTestCase extends TestCase
+{
+    protected string $dir = '';
+
+    public function stage()
+    {
+        // no migrations or seed data needed
+    }
+
+    public function setUp(): void
+    {
+        parent::setUp();
+        $this->dir = sys_get_temp_dir() . '/df-stats-test-' . getmypid() . '-' . bin2hex(random_bytes(4));
+        mkdir($this->dir, 0775, true);
+        config(['df.stats.path' => $this->dir]);
+        $this->resetStatics();
+    }
+
+    public function tearDown(): void
+    {
+        set_time_limit(0);   // request-path runs set a time limit for the rest of the process
+        $this->resetStatics();
+        $this->rmrf($this->dir);
+        parent::tearDown();
+    }
+
+    /** Changes configuration and forgets values the statistics classes have already read. */
+    protected function setConfig(array $values): void
+    {
+        config($values);
+        Config::reset();
+    }
+
+    protected function resetStatics(): void
+    {
+        Config::reset();
+        StatContext::reset();
+        Recorder::reset();
+        InternalHop::reset();
+        NodeIdentity::reset();
+        TraceId::reset();
+        SegmentWriter::$hooks = null;
+    }
+
+    protected function rmrf(string $path): void
+    {
+        if ($path === '' || !file_exists($path)) {
+            return;
+        }
+        if (is_dir($path) && !is_link($path)) {
+            foreach (scandir($path) as $f) {
+                if ($f !== '.' && $f !== '..') {
+                    $this->rmrf($path . '/' . $f);
+                }
+            }
+            @rmdir($path);
+        } else {
+            @unlink($path);
+        }
+    }
+
+    /** Decodes every line of a lines string. */
+    protected function decodeAll(string $lines): array
+    {
+        $out = [];
+        foreach (explode("\n", rtrim($lines, "\n")) as $l) {
+            if ($l !== '') {
+                $out[] = \DreamFactory\Core\Statistics\LineFormat::decode($l);
+            }
+        }
+
+        return $out;
+    }
+}

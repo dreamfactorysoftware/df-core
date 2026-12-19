@@ -547,6 +547,24 @@ class FlusherTest extends StatsDbTestCase
         $this->assertSame(3, SegmentWriter::droppedCount(file_get_contents($dir . '/' . SegmentWriter::DROPPED_FILE)));
     }
 
+    public function testABufferDirectoryOnAFullFileSystemCountsAsNotWritable()
+    {
+        $dir = $this->nodeDir();
+        @mkdir($dir, 0775, true);
+        $this->assertTrue(Flusher::writableDir($this->dir));
+        Flusher::$freeSpace = fn(string $d) => Flusher::MIN_FREE_BYTES - 1;
+        $this->assertFalse(Flusher::writableDir($this->dir));
+        $this->assertFalse(Flusher::storageOk());
+        $this->rmrf(SegmentWriter::tempRoot());   // also when the temp-dir root does not exist yet
+        $this->assertFalse(Flusher::storageOk());
+        $this->assertSame('none', \DreamFactory\Core\Statistics\Report::storage($this->c, time())['this_node']);
+        // free space that cannot be read does not count as full
+        Flusher::$freeSpace = fn(string $d) => false;
+        $this->assertTrue(Flusher::writableDir($this->dir));
+        Flusher::$freeSpace = fn(string $d) => Flusher::MIN_FREE_BYTES;
+        $this->assertTrue(Flusher::writableDir($this->dir));
+    }
+
     public function testRootRunCreatesNoFiles()
     {
         Flusher::$noNewFiles = true;

@@ -1239,29 +1239,48 @@ final class Flusher
         }
 
         // the private temp-dir root does not exist yet: it can be created where the temp directory can be written
-        return !Recorder::$windows && !@file_exists(SegmentWriter::tempRoot()) && @is_writable(sys_get_temp_dir());
+        return !Recorder::$windows && !@file_exists(SegmentWriter::tempRoot()) && @is_writable(sys_get_temp_dir()) &&
+            self::hasSpace(sys_get_temp_dir());
     }
+
+    /** Free bytes below which a buffer directory counts as not writable (its file system is full). */
+    public const MIN_FREE_BYTES = 65536;
+
+    /** Test hook: replaces disk_free_space() for writableDir(). */
+    public static ?\Closure $freeSpace = null;
 
     /**
      * True when this process can write a node directory under $root: the root itself when it exists, else its nearest
-     * existing parent (the writer creates the rest), and this node's directory when it exists.
+     * existing parent (the writer creates the rest), and this node's directory when it exists; and its file system
+     * has at least MIN_FREE_BYTES free (unknown free space counts as enough).
      */
     public static function writableDir(string $root): bool
     {
         $node = $root . DIRECTORY_SEPARATOR . NodeIdentity::key();
         if (@is_dir($node)) {
-            return is_writable($node);
-        }
-        $d = $root;
-        while (!@is_dir($d)) {
-            $p = dirname($d);
-            if ($p === $d) {
-                break;
+            $d = $node;
+        } else {
+            $d = $root;
+            while (!@is_dir($d)) {
+                $p = dirname($d);
+                if ($p === $d) {
+                    break;
+                }
+                $d = $p;
             }
-            $d = $p;
+            if (!@is_dir($d)) {
+                return false;
+            }
         }
+        return is_writable($d) && self::hasSpace($d);
+    }
 
-        return @is_dir($d) && is_writable($d);
+    /** False when the file system of $dir has less than MIN_FREE_BYTES free; unknown free space counts as enough. */
+    private static function hasSpace(string $dir): bool
+    {
+        $free = self::$freeSpace !== null ? (self::$freeSpace)($dir) : @disk_free_space($dir);
+
+        return !is_numeric($free) || $free >= self::MIN_FREE_BYTES;
     }
 
     // ---- backlog cap and dropped lines ------------------------------------------------------------------------
@@ -1416,5 +1435,6 @@ final class Flusher
         self::$beforeStore = null;
         self::$early = null;
         self::$lock = null;
+        self::$freeSpace = null;
     }
 }

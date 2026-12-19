@@ -296,11 +296,17 @@ final class Rollup
             }
             $caps = [];
             $groups = [];
+            $counts = ['closed' => self::closedDays($c, array_map(fn($r) => Dims::int($r['day']), $rows))];
             foreach ($rows as $r) {
-                $dims = self::cap($c, $caps, Dims::int($r['day']), Dims::normalize($r));
-                self::addGroup($groups, Dims::int($r['day']), Dims::int($r['hour']), $dims, Dims::measures($r));
+                $day = Dims::int($r['day']);
+                $hour = Dims::int($r['hour']);
+                $dims = self::dayCounts($counts, $day, $hour, Dims::int($r['node_id'] ?? 0), Dims::normalize($r),
+                    Dims::int($r['n']));
+                $dims = self::cap($c, $caps, $day, $dims);
+                self::addGroup($groups, $day, $hour, $dims, Dims::measures($r));
             }
             self::saveCaps($c, $caps, $now);
+            self::saveDayCounts($c, $counts, $now);
             self::applyGroups($c, $groups, $now);
             self::mergeIdsIn($c, array_keys($segIds));
             $deleted = Sql::deleteIds($c, 'stat_bucket', $ids);
@@ -310,6 +316,95 @@ final class Rollup
 
             return count($ids);
         }, $now);
+    }
+
+    /** Days among $days that are already closed (day => true). */
+    private static function closedDays(Connection $c, array $days): array
+    {
+        $closed = [];
+        foreach (Sql::inChunks(array_values(array_unique($days))) as $chunk) {
+            foreach ($c->table('stat_chain')->whereIn('day', $chunk)->pluck('day') as $d) {
+                $closed[Dims::int($d)] = true;
+            }
+        }
+
+        return $closed;
+    }
+
+    /**
+     * Counts one row of $n entries into the day counts of an open day and returns its dimensions with the request
+     * classes reduced to what stored rows keep:
+     * - 'node' (state node_n:<day>): entries per node;
+     * - 'cls' (state cls:<day>): external entries per agent, host and client class, with or without an app key and
+     *   admin session (at most 512 keys);
+     * - 'org' (state org:<day>): external entries per UTC hour of organic traffic (agent class not classified,
+     *   browser or other; no admin session).
+     * Stored rows keep only the agent classes of health checks, probes and monitors (2-4); the host and client
+     * classes exist only in the day counts, so they never multiply the rows of a day.
+     */
+    private static function dayCounts(array &$counts, int $day, int $hour, int $nodeId, array $dims, int $n): array
+    {
+        $f = $dims['flags'];
+        if ($dims['kind'] !== 'e') {
+            return $dims;
+        }
+        [$agent, $host, $client] = LineFormat::classes($f);
+        if (!isset($counts['closed'][$day])) {
+            if ($nodeId > 0) {
+                $counts['node'][$day][$nodeId] = ($counts['node'][$day][$nodeId] ?? 0) + $n;
+            }
+            if ($dims['origin'] === 'ext') {
+                $k = 'a' . $agent . 'h' . $host . 'c' . $client . 'k' . ($dims['app_id'] > 0 ? 1 : 0) . 'm' .
+                    ($dims['admin'] > 0 ? 1 : 0);
+                $counts['cls'][$day][$k] = ($counts['cls'][$day][$k] ?? 0) + $n;
+                if (in_array($agent, [0, LineFormat::AGENT_BROWSER, LineFormat::AGENT_OTHER], true) &&
+                    $dims['admin'] === 0) {
+                    $counts['org'][$day][$hour] = ($counts['org'][$day][$hour] ?? 0) + $n;
+                }
+            }
+        }
+        $keep = ($agent >= LineFormat::AGENT_HEALTH_CHECK && $agent <= LineFormat::AGENT_MONITOR) ? $agent : 0;
+        $dims['flags'] = ($f & ~LineFormat::CLASS_MASK) | ($keep << LineFormat::AGENT_SHIFT);
+
+        return $dims;
+    }
+
+    /** Most nodes kept by name in node_n:<day>; the entries of further nodes are added to 'other'. */
+    public const NODE_N_CAP = 500;
+
+    /** Adds the day counts of a batch to their state rows (inside the fold transaction, under the lease). */
+    private static function saveDayCounts(Connection $c, array $counts, int $now): void
+    {
+        foreach ($counts['node'] ?? [] as $day => $add) {
+            $cur = json_decode((string)Sql::state($c, 'node_n:' . $day), true);
+            $cur = is_array($cur) ? $cur : [];
+            foreach ($add as $id => $n) {
+                $k = (string)$id;
+                if (isset($cur[$k]) || count($cur) - (isset($cur['other']) ? 1 : 0) < self::NODE_N_CAP) {
+                    $cur[$k] = Dims::int($cur[$k] ?? 0) + $n;
+                } else {
+                    $cur['other'] = Dims::int($cur['other'] ?? 0) + $n;
+                }
+            }
+            Sql::setState($c, 'node_n:' . $day, Canonical::encode($cur), $now);
+        }
+        foreach ($counts['cls'] ?? [] as $day => $add) {
+            $cur = json_decode((string)Sql::state($c, 'cls:' . $day), true);
+            $cur = is_array($cur) ? $cur : [];
+            foreach ($add as $k => $n) {
+                $cur[$k] = Dims::int($cur[$k] ?? 0) + $n;
+            }
+            Sql::setState($c, 'cls:' . $day, Canonical::encode($cur), $now);
+        }
+        foreach ($counts['org'] ?? [] as $day => $add) {
+            $cur = json_decode((string)Sql::state($c, 'org:' . $day), true);
+            $cur = (is_array($cur) && count($cur) === 24) ? array_map([Dims::class, 'int'], array_values($cur)) :
+                array_fill(0, 24, 0);
+            foreach ($add as $h => $n) {
+                $cur[$h] += $n;
+            }
+            Sql::setState($c, 'org:' . $day, Canonical::encode($cur), $now);
+        }
     }
 
     private static function addGroup(array &$groups, int $day, int $hour, array $dims, array $m): void
@@ -594,6 +689,13 @@ final class Rollup
             }
             $groups = [];
             $ids = [];
+            $days = [];
+            foreach ($byTrace as $rows) {
+                foreach ($rows as $r) {
+                    $days[] = Dims::int($r['day']);
+                }
+            }
+            $counts = ['closed' => self::closedDays($c, $days)];
             foreach ($byTrace as $rows) {
                 $units = 0;
                 $hasEntry = false;
@@ -625,6 +727,7 @@ final class Rollup
                         $o['kind'] = 'e';
                         $o['origin'] = 'ext';
                         $o['flags'] = $o['flags'] | LineFormat::HOP_ORPHAN;
+                        $o = self::dayCounts($counts, $day, $hour, Dims::int($r['node_id'] ?? 0), $o, $n - $keep);
                         self::addGroup($groups, $day, $hour, $o, $mo);
                     }
                 }
@@ -636,6 +739,7 @@ final class Rollup
                     Dims::measures($gr));
             }
             self::saveCaps($c, $caps, $now);
+            self::saveDayCounts($c, $counts, $now);
             self::applyGroups($c, $capped, $now);
             Sql::deleteIds($c, 'stat_hop', $ids);
 
@@ -768,7 +872,8 @@ final class Rollup
         $names = [];
         foreach ($c->table('stat_state')->where(function ($q) {
             $q->where('name', 'like', 'collapse:%')->orWhere('name', 'like', 'backlog:%')
-                ->orWhere('name', 'like', 'overflow_user:%');
+                ->orWhere('name', 'like', 'overflow_user:%')->orWhere('name', 'like', 'node_n:%')
+                ->orWhere('name', 'like', 'cls:%')->orWhere('name', 'like', 'org:%');
         })->pluck('name') as $name) {
             $d = (int)substr((string)$name, strrpos((string)$name, ':') + 1);
             if ($d > 0 && $d < $old) {

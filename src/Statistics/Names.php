@@ -118,6 +118,18 @@ final class Names
         return isset(self::$tools[$serviceId][$tool]) ? $tool : Dims::TOOL_UNKNOWN;
     }
 
+    /**
+     * Environment class of a name by its tokens: 'nonprod', 'prod', 'named' or '' (see Recorder::nameClass(), the one
+     * classifier shared by request host names and node facts). For DNS names ($dns) only the labels left of the
+     * registrable domain count.
+     */
+    public static function envClass(string $name, bool $dns = false): string
+    {
+        $name = strtolower(trim($name));
+
+        return Recorder::nameClass($dns ? Recorder::belowRegistrable(rtrim($name, '.')) : $name);
+    }
+
     /** First $len hex characters of HMAC-SHA256(k_name, $msg). */
     public static function hash(string $nameKey, string $msg, int $len = 16): string
     {

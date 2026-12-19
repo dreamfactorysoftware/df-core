@@ -45,6 +45,60 @@ final class Recorder
     public const FALLBACK_SAMPLED = 64;
     public const UNRESOLVED_SERVICE = 128;
 
+    /**
+     * Request classes of external entry lines, in bits 8-14 of flags (0 = not classified; internal, script and
+     * console lines and lines of older versions carry 0). Bit 15 is never used: flags is a signed smallint on
+     * PostgreSQL and SQL Server.
+     */
+    public const AGENT_SHIFT = 8;
+    public const AGENT_MASK = 0x0700;
+    public const HOST_SHIFT = 11;
+    public const HOST_MASK = 0x1800;
+    public const CLIENT_SHIFT = 13;
+    public const CLIENT_MASK = 0x6000;
+    public const CLASS_MASK = 0x7F00;
+
+    /** Agent classes (User-Agent): none, load balancer or platform health check, orchestrator probe, uptime or
+     *  synthetic monitor, browser, API development or load-test tool, other. */
+    public const AGENT_NONE = 1;
+    public const AGENT_HEALTH_CHECK = 2;
+    public const AGENT_PROBE = 3;
+    public const AGENT_MONITOR = 4;
+    public const AGENT_BROWSER = 5;
+    public const AGENT_DEV_TOOL = 6;
+    public const AGENT_OTHER = 7;
+
+    /** Host classes (the name the client used): address or internal name, non-production-looking name, other. */
+    public const HOST_INTERNAL = 1;
+    public const HOST_NONPROD = 2;
+    public const HOST_NAMED = 3;
+
+    /** Client address classes: loopback, private or reserved, public (direct or the left-most forwarded entry). */
+    public const CLIENT_LOOPBACK = 1;
+    public const CLIENT_PRIVATE = 2;
+    public const CLIENT_PUBLIC = 3;
+
+    /** User agents of load balancer and platform health checks (first match wins: health, probe, monitor). */
+    public const UA_HEALTH_CHECK = '~ELB-HealthChecker/|Amazon-Route53-Health-Check-Service|GoogleHC/|Edge Health Probe|' .
+        'Load[ +]Balancer[ +]Agent|Cloudflare-Traffic-Manager|AlwaysOn|Envoy/HC~i';
+    public const UA_PROBE = '~kube-probe/|kube-lifecycle/|Consul Health Check~i';
+    public const UA_MONITOR = '~GoogleStackdriverMonitoring-UptimeChecks|Datadog/?Synthetics|UptimeRobot/|Pingdom|' .
+        'StatusCake|Site24x7|Blackbox-Exporter/|NewRelicPinger|check_http/|Zabbix|Uptime-Kuma|Checkly~i';
+    public const UA_DEV_TOOL = '~PostmanRuntime/|insomnia/|HTTPie/|Bruno|Thunder Client|RapidAPI|Hoppscotch|' .
+        'Apache-JMeter|Gatling|locust|ApacheBench/|(?:^|[\s(;])(?:k6|hey|Paw)/~i';
+
+    /** Name tokens (whole tokens, optional trailing number) that look like a non-production environment. */
+    public const NONPROD_TOKENS = [
+        'dev' => 1, 'devel' => 1, 'develop' => 1, 'development' => 1, 'test' => 1, 'testing' => 1, 'tst' => 1,
+        'qa' => 1, 'uat' => 1, 'sit' => 1, 'stage' => 1, 'staging' => 1, 'stg' => 1, 'sandbox' => 1, 'sbx' => 1,
+        'demo' => 1, 'poc' => 1, 'preprod' => 1, 'nonprod' => 1, 'preview' => 1, 'perf' => 1, 'loadtest' => 1,
+        'playground' => 1, 'scratch' => 1,
+    ];
+    /** Name tokens that look like production. */
+    public const PROD_TOKENS = ['prod' => 1, 'production' => 1, 'prd' => 1, 'live' => 1];
+    /** Second-level labels under which a registrable domain has three labels (co.uk, com.au, ...). */
+    public const SECOND_LEVEL = ['co' => 1, 'com' => 1, 'net' => 1, 'org' => 1, 'gov' => 1, 'edu' => 1, 'ac' => 1];
+
     /** Position of each string field in a v1 line => maximum length; every other position is an integer. */
     public const LINE_STRINGS = [2 => 1, 3 => 16, 4 => 16, 6 => 64, 7 => 40, 8 => 10, 10 => 8, 18 => 16, 19 => 64,
                                  20 => 8, 26 => 8];
@@ -398,12 +452,14 @@ final class Recorder
                 $trace8In = InternalHop::trace8((string)$headers->get(TraceId::HEADER));
             }
         }
+        $cls = 0;
         if ($hop === null && $requestor !== ServiceRequestorTypes::SCRIPT) {
             $ua = (string)$headers->get('User-Agent');
             if (strncasecmp($ua, 'node', 4) === 0 &&
                 self::looksLikeUnmarkedLoopback($ua, (string)$req->server->get('REMOTE_ADDR'))) {
                 $flags |= self::UNMARKED_LOOPBACK;
             }
+            $cls = self::requestClasses($headers, $req->server);
         }
 
         $durMs = null;
@@ -430,6 +486,7 @@ final class Recorder
             'hop'       => $hop,
             'trace8_in' => $trace8In,
             'flags'     => $flags,
+            'cls'       => $cls,
         ];
     }
 
@@ -530,6 +587,10 @@ final class Recorder
         } elseif ($cap['requestor'] === ServiceRequestorTypes::SCRIPT) {
             $origin = 'script';
             $kind = self::KIND_INNER;
+        }
+
+        if ($kind === self::KIND_ENTRY && $origin === 'ext') {
+            $flags |= ((int)($cap['cls'] ?? 0)) & self::CLASS_MASK;
         }
 
         $storageWithoutService = false;
@@ -679,6 +740,198 @@ final class Recorder
 
         return filter_var($remote, FILTER_VALIDATE_IP) !== false &&
             filter_var($remote, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false;
+    }
+
+    // ---- request classes ---------------------------------------------------------------------------------------
+
+    /**
+     * Agent, host and client address classes of a request, as flag bits 8-14. Only raw header and server values are
+     * read (never Request::getHost() or ip(), which can throw or depend on proxy settings), every input is cut to a
+     * fixed length, nothing is stored or looked up, and each class that cannot be decided is 0.
+     *
+     * @param \Symfony\Component\HttpFoundation\HeaderBag    $headers
+     * @param \Symfony\Component\HttpFoundation\ParameterBag $server
+     */
+    public static function requestClasses($headers, $server): int
+    {
+        $out = 0;
+        try {
+            $out |= self::agentClass((string)$headers->get('User-Agent')) << self::AGENT_SHIFT;
+        } catch (\Throwable $e) {
+        }
+        try {
+            $host = self::hostClass((string)$headers->get('Host'));
+            if ($host === self::HOST_INTERNAL) {
+                // a proxy that rewrites Host to an address or internal name keeps the original here
+                $fwd = (string)$headers->get('X-Forwarded-Host');
+                if ($fwd !== '') {
+                    $c = self::hostClass(explode(',', substr($fwd, 0, 255), 2)[0]);
+                    if ($c > 0) {
+                        $host = $c;
+                    }
+                }
+            }
+            $out |= $host << self::HOST_SHIFT;
+        } catch (\Throwable $e) {
+        }
+        try {
+            $out |= self::clientClass((string)$server->get('REMOTE_ADDR'), (string)$headers->get('X-Forwarded-For'))
+                << self::CLIENT_SHIFT;
+        } catch (\Throwable $e) {
+        }
+
+        return $out;
+    }
+
+    /** Agent class of a User-Agent value (first 256 bytes; see the AGENT_* constants). */
+    public static function agentClass(string $ua): int
+    {
+        $ua = trim(substr($ua, 0, 256));
+        if ($ua === '') {
+            return self::AGENT_NONE;
+        }
+        if (preg_match(self::UA_HEALTH_CHECK, $ua) === 1) {
+            return self::AGENT_HEALTH_CHECK;
+        }
+        if (preg_match(self::UA_PROBE, $ua) === 1) {
+            return self::AGENT_PROBE;
+        }
+        // monitors that start with Mozilla/ are matched before browsers
+        if (preg_match(self::UA_MONITOR, $ua) === 1) {
+            return self::AGENT_MONITOR;
+        }
+        if (strncasecmp($ua, 'Mozilla/', 8) === 0) {
+            return self::AGENT_BROWSER;
+        }
+        if (preg_match(self::UA_DEV_TOOL, $ua) === 1) {
+            return self::AGENT_DEV_TOOL;
+        }
+
+        return self::AGENT_OTHER;
+    }
+
+    /**
+     * Host class of a Host (or X-Forwarded-Host) value: 1 an address, localhost, a single label or an internal domain
+     * (.local, .internal, .lan, .home.arpa, .svc); 2 a reserved test domain or a name with a non-production token left
+     * of its registrable domain; 3 any other name; 0 empty or not a host name. The port is ignored.
+     */
+    public static function hostClass(string $h): int
+    {
+        $h = strtolower(trim(substr($h, 0, 255)));
+        if ($h === '') {
+            return 0;
+        }
+        if ($h[0] === '[') {
+            $end = strpos($h, ']');
+
+            return ($end !== false && filter_var(substr($h, 1, $end - 1), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false)
+                ? self::HOST_INTERNAL : 0;
+        }
+        if (substr_count($h, ':') > 1) {
+            return filter_var($h, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false ? self::HOST_INTERNAL : 0;
+        }
+        if (($p = strpos($h, ':')) !== false) {
+            if (!ctype_digit(substr($h, $p + 1)) && $p + 1 < strlen($h)) {
+                return 0;
+            }
+            $h = substr($h, 0, $p);
+        }
+        $h = rtrim($h, '.');
+        if ($h === '' || strspn($h, 'abcdefghijklmnopqrstuvwxyz0123456789.-_') !== strlen($h)) {
+            return 0;
+        }
+        if (strpos($h, '.') === false || filter_var($h, FILTER_VALIDATE_IP) !== false) {
+            return self::HOST_INTERNAL;
+        }
+        if (preg_match('/\.(?:local|internal|lan|home\.arpa|svc)$/', $h) === 1) {
+            return self::HOST_INTERNAL;
+        }
+        if (preg_match('/\.(?:test|localhost|example|invalid)$/', $h) === 1) {
+            return self::HOST_NONPROD;
+        }
+
+        return self::nameClass(self::belowRegistrable($h)) === 'nonprod' ? self::HOST_NONPROD : self::HOST_NAMED;
+    }
+
+    /**
+     * The labels of a DNS name left of its registrable domain: the last two labels are dropped, or the last three when
+     * the second-last is co, com, net, org, gov, edu or ac (co.uk, com.au, ...). A company or product name in the
+     * registrable domain never decides a class.
+     */
+    public static function belowRegistrable(string $h): string
+    {
+        $labels = explode('.', $h);
+        $n = count($labels);
+        $drop = ($n >= 3 && isset(self::SECOND_LEVEL[$labels[$n - 2]])) ? 3 : 2;
+
+        return implode('.', array_slice($labels, 0, max(0, $n - $drop)));
+    }
+
+    /**
+     * Class of a name by its tokens (split on . - _ / : and whitespace; whole tokens with an optional trailing
+     * number, so dev2 and qa01 match but latest and developer do not; pre or non followed by prod is
+     * non-production): 'nonprod', 'prod', 'named' (other tokens, or both kinds) or '' (no tokens).
+     */
+    public static function nameClass(string $s): string
+    {
+        $tokens = preg_split('~[.\-_/:\s]+~', strtolower(substr($s, 0, 255)), -1, PREG_SPLIT_NO_EMPTY);
+        if (!is_array($tokens) || $tokens === []) {
+            return '';
+        }
+        $np = false;
+        $p = false;
+        $n = count($tokens);
+        for ($i = 0; $i < $n; $i++) {
+            $t = rtrim($tokens[$i], '0123456789');
+            if ($t === '') {
+                continue;
+            }
+            if (($t === 'pre' || $t === 'non') && $i + 1 < $n &&
+                isset(self::PROD_TOKENS[rtrim($tokens[$i + 1], '0123456789')])) {
+                $np = true;
+                $i++;
+                continue;
+            }
+            if (isset(self::NONPROD_TOKENS[$t])) {
+                $np = true;
+            } elseif (isset(self::PROD_TOKENS[$t])) {
+                $p = true;
+            }
+        }
+        if ($np !== $p) {
+            return $np ? 'nonprod' : 'prod';
+        }
+
+        return 'named';
+    }
+
+    /**
+     * Client address class: the connection address (loopback 1, private or reserved 2, public 3); behind a loopback
+     * or private address, a public left-most X-Forwarded-For entry (first 64 bytes) gives 3. 0 when the address is
+     * missing or not an IP address.
+     */
+    public static function clientClass(string $remote, string $forwarded): int
+    {
+        $c = self::ipClass(trim($remote));
+        if ($c === 0 || $c === self::CLIENT_PUBLIC || $forwarded === '') {
+            return $c;
+        }
+
+        return self::ipClass(trim(explode(',', substr($forwarded, 0, 64), 2)[0])) === self::CLIENT_PUBLIC
+            ? self::CLIENT_PUBLIC : $c;
+    }
+
+    private static function ipClass(string $ip): int
+    {
+        if ($ip === '' || filter_var($ip, FILTER_VALIDATE_IP) === false) {
+            return 0;
+        }
+        if (str_starts_with($ip, '127.') || $ip === '::1' || stripos($ip, '::ffff:127.') === 0) {
+            return self::CLIENT_LOOPBACK;
+        }
+
+        return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false
+            ? self::CLIENT_PRIVATE : self::CLIENT_PUBLIC;
     }
 
     private static function write(string $lines, int $now, bool $responseSent = true): void

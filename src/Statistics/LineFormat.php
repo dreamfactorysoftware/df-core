@@ -57,6 +57,35 @@ final class LineFormat
     public const FALLBACK_SAMPLED = Recorder::FALLBACK_SAMPLED;
     public const UNRESOLVED_SERVICE = Recorder::UNRESOLVED_SERVICE;
 
+    // request classes of external entry lines (bits 8-14; see Recorder::requestClasses())
+    public const AGENT_SHIFT = Recorder::AGENT_SHIFT;
+    public const AGENT_MASK = Recorder::AGENT_MASK;
+    public const HOST_SHIFT = Recorder::HOST_SHIFT;
+    public const HOST_MASK = Recorder::HOST_MASK;
+    public const CLIENT_SHIFT = Recorder::CLIENT_SHIFT;
+    public const CLIENT_MASK = Recorder::CLIENT_MASK;
+    public const CLASS_MASK = Recorder::CLASS_MASK;
+    public const AGENT_NONE = Recorder::AGENT_NONE;
+    public const AGENT_HEALTH_CHECK = Recorder::AGENT_HEALTH_CHECK;
+    public const AGENT_PROBE = Recorder::AGENT_PROBE;
+    public const AGENT_MONITOR = Recorder::AGENT_MONITOR;
+    public const AGENT_BROWSER = Recorder::AGENT_BROWSER;
+    public const AGENT_DEV_TOOL = Recorder::AGENT_DEV_TOOL;
+    public const AGENT_OTHER = Recorder::AGENT_OTHER;
+    public const HOST_INTERNAL = Recorder::HOST_INTERNAL;
+    public const HOST_NONPROD = Recorder::HOST_NONPROD;
+    public const HOST_NAMED = Recorder::HOST_NAMED;
+    public const CLIENT_LOOPBACK = Recorder::CLIENT_LOOPBACK;
+    public const CLIENT_PRIVATE = Recorder::CLIENT_PRIVATE;
+    public const CLIENT_PUBLIC = Recorder::CLIENT_PUBLIC;
+
+    /** [agent, host, client] classes of a flags value. */
+    public static function classes(int $flags): array
+    {
+        return [($flags & self::AGENT_MASK) >> self::AGENT_SHIFT, ($flags & self::HOST_MASK) >> self::HOST_SHIFT,
+                ($flags & self::CLIENT_MASK) >> self::CLIENT_SHIFT];
+    }
+
     /** Default values of a record; encode() fills missing fields from here. */
     public const DEFAULTS = [
         'v' => self::VERSION, 'ts' => 0, 'kind' => self::KIND_ENTRY, 'channel' => 'other', 'origin' => 'ext',

@@ -104,7 +104,9 @@ class RecorderTest extends StatsTestCase
         Session::setRequestor(ServiceRequestorTypes::API);
 
         $l = $this->line($mk(null));
-        $this->assertSame(['e', 'ext', 0], [$l['kind'], $l['origin'], $l['flags']]);
+        $this->assertSame(['e', 'ext', 0], [$l['kind'], $l['origin'], $l['flags'] & ~LineFormat::CLASS_MASK]);
+        // Request::create(): User-Agent Symfony (other), Host localhost, REMOTE_ADDR 127.0.0.1
+        $this->assertSame([7, 1, 1], LineFormat::classes($l['flags']));
     }
 
     public function testEntryThatMintedAHopCarriesItsTrace()

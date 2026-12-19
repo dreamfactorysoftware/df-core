@@ -8,6 +8,7 @@ use DreamFactory\Core\Statistics\Backoff;
 use DreamFactory\Core\Statistics\Canonical;
 use DreamFactory\Core\Statistics\Flusher;
 use DreamFactory\Core\Statistics\Journal;
+use DreamFactory\Core\Statistics\Keys;
 use DreamFactory\Core\Statistics\Rollup;
 use DreamFactory\Core\Statistics\Sql;
 use DreamFactory\Core\Statistics\Statistics;
@@ -38,6 +39,16 @@ class StatsCommandTest extends StatsClosedTestCase
         $this->assertMatchesRegularExpression('/day close\s*\|\s*ok/', $out);
         $this->assertSame(['status' => 'ok', 'reason' => null], Statistics::summary()['day_close']);
 
+        // before any day is closed, a missing salt only means that the first rollup has not run yet
+        $this->c->table('stat_state')->where('name', 'name_salt')->delete();
+        [, $out] = $this->stats('status');
+        $this->assertMatchesRegularExpression('/day close\s*\|\s*waiting for the first rollup/', $out);
+        $this->assertSame(['status' => 'pending', 'reason' => 'identity_pending'], Statistics::summary()['day_close']);
+
+        // once a day is closed it is never recreated
+        Keys::ensureIdentity($this->c, time());
+        $this->stageDay(20261201);
+        $this->closeThrough(20261201, 20261201);
         $this->c->table('stat_state')->where('name', 'name_salt')->delete();
         [$code, $out] = $this->stats('status');
         $this->assertSame(0, $code);

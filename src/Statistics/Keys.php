@@ -14,11 +14,20 @@ use Illuminate\Database\Connection;
  * The install signing key (Ed25519, ext-sodium) signs exported reports. Its private part is stored in stat_state
  * wrapped with a key derived from the salt, so APP_KEY rotation does not lose it. The wrap only keeps the key from
  * being read casually from one column; whoever holds the database can unwrap it.
+ *
+ * The installation identity (env_id, name_salt, first_day) is created by the first rollup, not with the tables
+ * (see ensureIdentity()).
  */
 final class Keys
 {
     public const INSTALL_SK = 'install_sk';
     public const INSTALL_PK = 'install_pk';
+
+    /** stat_state rows that make up the installation identity. */
+    public const IDENTITY = ['env_id', 'name_salt', 'first_day'];
+
+    /** Test hook: called inside the identity transaction just before the rows are inserted. */
+    public static ?\Closure $beforeIdentityInsert = null;
 
     private static ?string $stat = null;
 
@@ -94,6 +103,11 @@ final class Keys
         if (!self::sodium()) {
             return null;
         }
+        $salt = Sql::state($c, 'name_salt');
+        if ($salt === null || $salt === '') {
+            // no identity yet (it is created by the first rollup): a key wrapped now could not be opened later
+            return null;
+        }
         $wrapped = Sql::state($c, self::INSTALL_SK);
         if ($wrapped === null || $wrapped === '') {
             $kp = sodium_crypto_sign_keypair();
@@ -120,6 +134,18 @@ final class Keys
         }
 
         return [$sk, $pk];
+    }
+
+    /** [private key, public key] of the stored install key, or null when there is none or it cannot be opened. */
+    private static function storedPair(Connection $c): ?array
+    {
+        $wrapped = Sql::state($c, self::INSTALL_SK);
+        if ($wrapped === null || $wrapped === '') {
+            return null;
+        }
+        $sk = self::unwrap($c, $wrapped);
+
+        return $sk === null ? null : [$sk, sodium_crypto_sign_publickey_from_secretkey($sk)];
     }
 
     private static function wrap(Connection $c, string $sk): string
@@ -154,21 +180,15 @@ final class Keys
      * (stat_state 'install_pk_change': old key, new key, signature), so a recipient that knew the old key can
      * accept the new one.
      *
+     * @param array|null $old [private key, public key] to sign with, when it was read before the salt changed
      * @return array ['public_key' => base64, 'previous' => base64|null, 'cross_signed' => bool]
      */
-    public static function rekey(Connection $c): array
+    public static function rekey(Connection $c, ?array $old = null): array
     {
         if (!self::sodium()) {
             throw new \RuntimeException('ext-sodium is not available.');
         }
-        $old = null;
-        $wrapped = Sql::state($c, self::INSTALL_SK);
-        if ($wrapped !== null && $wrapped !== '') {
-            $sk = self::unwrap($c, $wrapped);
-            if ($sk !== null) {
-                $old = [$sk, sodium_crypto_sign_publickey_from_secretkey($sk)];
-            }
-        }
+        $old ??= self::storedPair($c);
         $kp = sodium_crypto_sign_keypair();
         $sk = sodium_crypto_sign_secretkey($kp);
         $pk = sodium_crypto_sign_publickey($kp);
@@ -197,35 +217,142 @@ final class Keys
     }
 
     /**
-     * Starts a new environment id for a deliberate copy of an instance (for example production copied to staging):
-     * the old id becomes the parent and a new install key pair is made.
+     * Starts a new environment id for a deliberate copy of an instance (for example production copied to staging, or
+     * an instance started from an image whose database already had an identity): the old id becomes the parent and a
+     * new install key pair is made.
      *
-     * @return array ['env_id' => new id, 'parent_env_id' => old id]
+     * While no day has been closed, the name salt is replaced as well (with the inventory snapshots and node facts
+     * computed with the old one), so instances started from one image do not share it. Once a day has been closed the
+     * salt is kept: the closed days' keyed names depend on it.
+     *
+     * Without an identity yet, this creates one.
+     *
+     * @return array ['env_id' => new id, 'parent_env_id' => old id or null, 'name_salt' => 'rotated'|'kept']
      */
-    public static function newEnv(Connection $c): array
+    public static function newEnv(Connection $c, ?int $now = null): array
     {
+        $now ??= time();
         $old = (string)Sql::state($c, 'env_id');
+        $new = self::uuid4();
+        $closed = $c->table('stat_chain')->exists();
+        $rotate = !$closed;
+        // the install key is wrapped with a key derived from the salt: read it before the salt changes
+        $pair = ($rotate && self::sodium()) ? self::storedPair($c) : null;
+        $last = $c->table('stat_chain')->max('day');
+        $first = Dims::int(Sql::state($c, 'first_day'));
+        $since = $last === null ? $first : Sql::nextDay(Dims::int($last));
+        $history = self::envHistory($c);
+        if ($old !== '') {
+            if ($history === []) {
+                $history[] = ['env' => $old, 'from' => 0];
+            }
+            $history[] = ['env' => $new, 'from' => $since];
+        }
+        $c->transaction(function () use ($c, $old, $new, $history, $rotate, $first, $now) {
+            if ($old !== '') {
+                Sql::setState($c, 'parent_env_id', $old, $now);
+                Sql::setState($c, 'env_history', Canonical::encode($history), $now);
+            }
+            Sql::setState($c, 'env_id', $new, $now);
+            if ($first <= 0) {
+                Sql::setState($c, 'first_day', gmdate('Ymd', $now), $now);
+            }
+            if ($rotate) {
+                Sql::setState($c, 'name_salt', base64_encode(random_bytes(32)), $now);
+                // documents keyed with the old salt: the snapshot of today is taken again at the next rollup
+                $c->table('stat_snapshot')->delete();
+            }
+        });
+        if ($rotate) {
+            try {
+                // node facts hold keyed values too; each node computes them again within the hour
+                $c->table('stat_node')->update(['env' => null]);
+            } catch (\Throwable $e) {
+            }
+        }
+        if (self::sodium()) {
+            self::rekey($c, $pair);
+        }
+
+        return ['env_id' => $new, 'parent_env_id' => $old === '' ? null : $old,
+                'name_salt' => $rotate ? 'rotated' : 'kept'];
+    }
+
+    /**
+     * Creates the installation identity rows that are missing: env_id (a random UUID), name_salt (32 random bytes)
+     * and first_day (today). Run by the rollup under its lease, in a short transaction of its own before anything is
+     * folded. Rows that exist are never replaced (the first writer wins), and once a day has been closed nothing is
+     * created any more: a new id or salt would not match the closed days (see Report::dayClose()).
+     *
+     * @return string[] names of the rows created
+     */
+    public static function ensureIdentity(Connection $c, int $now, ?Lease $lease = null): array
+    {
+        $missing = self::missingIdentity($c);
+        if ($missing === [] || $c->table('stat_chain')->exists()) {
+            return [];
+        }
+        $values = [
+            'env_id'    => self::uuid4(),
+            'name_salt' => base64_encode(random_bytes(32)),
+            'first_day' => gmdate('Ymd', $now),
+        ];
+        $write = function (Connection $c) use ($missing, $values, $now) {
+            if (self::$beforeIdentityInsert !== null) {
+                (self::$beforeIdentityInsert)($c);
+            }
+            $rows = [];
+            foreach ($missing as $name) {
+                // an existing row without a value is filled in, never one that has a value
+                $c->table('stat_state')->where('name', $name)->where(function ($q) {
+                    $q->whereNull('value')->orWhere('value', '');
+                })->update(['value' => $values[$name], 'updated_at' => $now]);
+                $rows[] = ['name' => $name, 'value' => $values[$name], 'updated_at' => $now];
+            }
+            Sql::insertIgnore($c, 'stat_state', $rows, ['name']);
+        };
+        if ($lease !== null) {
+            $lease->transaction($write, $now);
+        } else {
+            $c->transaction(fn() => $write($c));
+        }
+        $created = [];
+        foreach ($missing as $name) {
+            if (Sql::state($c, $name) === $values[$name]) {
+                $created[] = $name;
+            }
+        }
+
+        return $created;
+    }
+
+    /** Identity rows that are missing or empty. */
+    public static function missingIdentity(Connection $c): array
+    {
+        $have = [];
+        foreach ($c->table('stat_state')->whereIn('name', self::IDENTITY)->get(['name', 'value']) as $r) {
+            $r = (array)$r;
+            if ($r['value'] !== null && (string)$r['value'] !== '') {
+                $have[(string)$r['name']] = true;
+            }
+        }
+
+        return array_values(array_filter(self::IDENTITY, fn($n) => !isset($have[$n])));
+    }
+
+    /** True once the installation has its id and name salt. */
+    public static function hasIdentity(Connection $c): bool
+    {
+        return array_intersect(self::missingIdentity($c), ['env_id', 'name_salt']) === [];
+    }
+
+    public static function uuid4(): string
+    {
         $b = random_bytes(16);
         $b[6] = chr((ord($b[6]) & 0x0f) | 0x40);
         $b[8] = chr((ord($b[8]) & 0x3f) | 0x80);
-        $new = vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($b), 4));
-        $last = $c->table('stat_chain')->max('day');
-        $since = $last === null ? Dims::int(Sql::state($c, 'first_day')) : Sql::nextDay(Dims::int($last));
-        $history = self::envHistory($c);
-        if ($history === []) {
-            $history[] = ['env' => $old, 'from' => 0];
-        }
-        $history[] = ['env' => $new, 'from' => $since];
-        $c->transaction(function () use ($c, $old, $new, $history) {
-            Sql::setState($c, 'parent_env_id', $old);
-            Sql::setState($c, 'env_id', $new);
-            Sql::setState($c, 'env_history', Canonical::encode($history));
-        });
-        if (self::sodium()) {
-            self::rekey($c);
-        }
 
-        return ['env_id' => $new, 'parent_env_id' => $old];
+        return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($b), 4));
     }
 
     /** Environment ids with the first day each applies to (empty until df:stats new-env was used). */
@@ -253,5 +380,6 @@ final class Keys
     public static function reset(): void
     {
         self::$stat = null;
+        self::$beforeIdentityInsert = null;
     }
 }

@@ -114,8 +114,11 @@ final class Statistics
             $fmt = fn(int $ym) => sprintf('%04d-%02d', intdiv($ym, 100), $ym % 100);
             $exposed = Journal::exposedBy(Journal::dir(), Journal::fileServiceRoots($c));
 
+            $identity = Report::identity($c);
+
             return [
-                'env_id'       => (string)Sql::state($c, 'env_id'),
+                'env_id'       => $identity['env_id'],
+                'identity'     => $identity['status'],
                 'first_day'    => Dims::int(Sql::state($c, 'first_day')),
                 'install_pk'   => Keys::installPublicKey($c),
                 'verify'       => $v,

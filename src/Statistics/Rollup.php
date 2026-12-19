@@ -165,6 +165,18 @@ final class Rollup
             if (self::$beforeRun !== null) {
                 (self::$beforeRun)();
             }
+            // the installation identity is created at the first rollup (in its own short transaction); when that
+            // fails, folding goes on and no day closes until a later run creates it
+            try {
+                $created = Keys::ensureIdentity($c, $now, $lease);
+                if ($created !== []) {
+                    $rep['identity'] = $created;
+                }
+            } catch (LeaseLost $e) {
+                throw $e;
+            } catch (\Throwable $e) {
+                Guard::caught('identity', $e);
+            }
             // read outside the fold transactions: a failed optional read must not abort one (PostgreSQL)
             self::$apps = DayCloser::builtinApps($c);
             while (!$b->spent()) {

@@ -64,6 +64,8 @@ abstract class StatsDbTestCase extends StatsTestCase
         Sql::$fixed = static::CONN;
         $this->c = DB::connection(static::CONN);
         $this->migrate($this->c);
+        // as the first rollup does (the migration leaves the installation identity to it)
+        Keys::ensureIdentity($this->c, time());
         $this->seedSystem($this->c);
         Names::useTypes(static::TYPES);
     }

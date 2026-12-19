@@ -301,9 +301,10 @@ final class Report
     }
 
     /**
-     * Whether days can be closed: 'ok', or 'stopped' with the reason. The name salt row (seeded by the migration) keys
-     * the service and connector names of every closed day; it is never recreated, because a new salt would make the
-     * names of later days unrelated to earlier ones, so without it no day closes until it is restored.
+     * Whether days can be closed: 'ok'; 'pending' (reason identity_pending) before the first rollup has created the
+     * installation identity; or 'stopped' with the reason. The name salt row keys the service and connector names of
+     * every closed day; once a day has been closed it is never recreated, because a new salt would make the names of
+     * later days unrelated to earlier ones, so without it no day closes until it is restored.
      *
      * @return array{status:string,reason:?string}
      */
@@ -311,10 +312,31 @@ final class Report
     {
         $salt = Sql::state($c, 'name_salt');
         if ($salt === null || $salt === '') {
+            if (!$c->table('stat_chain')->exists()) {
+                return ['status' => 'pending', 'reason' => 'identity_pending'];
+            }
+
             return ['status' => 'stopped', 'reason' => 'name_salt_missing'];
         }
 
         return ['status' => 'ok', 'reason' => null];
+    }
+
+    /**
+     * The installation identity: its id (null until the first rollup creates it), the parent id after
+     * df:stats new-env, and the first day.
+     */
+    public static function identity(Connection $c): array
+    {
+        $env = Sql::state($c, 'env_id');
+        $parent = Sql::state($c, 'parent_env_id');
+
+        return [
+            'env_id'        => ($env === null || $env === '') ? null : $env,
+            'parent_env_id' => ($parent === null || $parent === '') ? null : $parent,
+            'first_day'     => Dims::int(Sql::state($c, 'first_day')) ?: null,
+            'status'        => Keys::hasIdentity($c) ? 'ok' : 'pending',
+        ];
     }
 
     /**
@@ -424,7 +446,7 @@ final class Report
         $p = [
             'payload'         => 'df-stat',
             'payload_version' => 1,
-            'env_id'          => (string)Sql::state($c, 'env_id'),
+            'env_id'          => (($v = Sql::state($c, 'env_id')) === null || $v === '') ? null : $v,
             'parent_env_id'   => (($v = Sql::state($c, 'parent_env_id')) === null || $v === '') ? null : $v,
             'install_pk'      => Keys::installPublicKey($c),
             'product'         => [
@@ -449,7 +471,7 @@ final class Report
             'attestation'     => null,
         ];
         if (intdiv($from, 100) === intdiv($to, 100)) {
-            $att = self::attestationFor($p['env_id'], intdiv($to, 100), $days, true, $c, $now);
+            $att = self::attestationFor((string)$p['env_id'], intdiv($to, 100), $days, true, $c, $now);
             $p['attestation'] = $att['line'];
         }
         $sig = Keys::sign($c, self::signedMessage($p));

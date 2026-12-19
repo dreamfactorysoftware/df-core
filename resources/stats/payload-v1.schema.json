@@ -388,7 +388,11 @@
       "const": 1
     },
     "env_id": {
-      "type": "string",
+      "description": "Installation id; null until the first rollup has created it (then there are no closed days).",
+      "type": [
+        "string",
+        "null"
+      ],
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
     },
     "parent_env_id": {

@@ -4,6 +4,7 @@ namespace DreamFactory\Core\Tests\Statistics;
 
 require_once __DIR__ . '/StatsDbTestCase.php';
 
+use DreamFactory\Core\Statistics\Keys;
 use DreamFactory\Core\Statistics\Sql;
 use DreamFactory\Core\Statistics\Tables;
 use Illuminate\Database\Schema\Blueprint;
@@ -13,12 +14,19 @@ class MigrationTest extends StatsDbTestCase
 {
     public function testCreatesEveryTableAndTheStateRows()
     {
+        $this->dropAll();
+        $this->migrate($this->c);
         foreach (Sql::TABLES as $t) {
             $this->assertTrue($this->c->getSchemaBuilder()->hasTable($t), $t);
         }
-        foreach (['lease:rollup', 'rollup:next_at', 'first_day', 'env_id', 'name_salt'] as $name) {
+        foreach (['lease:rollup', 'rollup:next_at'] as $name) {
             $this->assertSame(1, $this->rows('stat_state', ['name' => $name]), $name);
         }
+        // the installation identity is left to the first rollup
+        foreach (['first_day', 'env_id', 'name_salt'] as $name) {
+            $this->assertSame(0, $this->rows('stat_state', ['name' => $name]), $name);
+        }
+        $this->assertSame(['env_id', 'name_salt', 'first_day'], Keys::ensureIdentity($this->c, time()));
         $this->assertSame(gmdate('Ymd'), Sql::state($this->c, 'first_day'));
         $this->assertMatchesRegularExpression('/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/',
             Sql::state($this->c, 'env_id'));

@@ -132,15 +132,16 @@ final class Tables
         return $added;
     }
 
-    /** State rows created with the tables. */
+    /**
+     * State rows created with the tables. The installation identity (env_id, name_salt, first_day) is not among them:
+     * the first rollup creates it (see Keys::ensureIdentity()), so a database migrated when an image is built carries
+     * no identity and every instance started from that image gets its own.
+     */
     private static function stateRows(int $now): array
     {
         return [
             'lease:rollup'   => null,
             'rollup:next_at' => '0',
-            'first_day'      => gmdate('Ymd', $now),
-            'env_id'         => self::uuid4(),
-            'name_salt'      => base64_encode(random_bytes(32)),
         ];
     }
 
@@ -333,14 +334,5 @@ final class Tables
                 $t->primary('name');
             },
         ];
-    }
-
-    private static function uuid4(): string
-    {
-        $b = random_bytes(16);
-        $b[6] = chr((ord($b[6]) & 0x0f) | 0x40);
-        $b[8] = chr((ord($b[8]) & 0x3f) | 0x80);
-
-        return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($b), 4));
     }
 }

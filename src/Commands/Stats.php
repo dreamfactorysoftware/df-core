@@ -149,6 +149,9 @@ class Stats extends Command
         if ($dc['status'] === 'ok') {
             return 'ok';
         }
+        if ($dc['status'] === 'pending') {
+            return 'waiting for the first rollup, which creates the installation identity';
+        }
         if ($dc['reason'] === 'name_salt_missing') {
             return 'stopped: the name_salt row of stat_state is missing; no day closes until it is restored from a ' .
                 'database backup';
@@ -209,6 +212,10 @@ class Stats extends Command
                 $rows[] = ['last rollup', $last > 0 ? gmdate('Y-m-d H:i:s', $last) . 'Z' : 'never'];
                 $rows[] = ['lease', Dims::int($lease['lease_until'] ?? 0) > time() ?
                     'held by ' . ($lease['lease_owner'] ?? '') : 'free'];
+                $id = Report::identity($c);
+                $rows[] = ['identity', $id['env_id'] === null ?
+                    'not created yet (the first rollup creates it; run php artisan df:stats rollup)' :
+                    $id['env_id'] . ($id['parent_env_id'] !== null ? ' (copy of ' . $id['parent_env_id'] . ')' : '')];
                 $rows[] = ['first day', (string)Sql::state($c, 'first_day')];
                 $rows[] = ['last closed day', (string)($c->table('stat_chain')->max('day') ?? 'none')];
                 $rows[] = ['day close', $this->dayCloseLine(Report::dayClose($c))];
@@ -359,6 +366,10 @@ class Stats extends Command
             return 2;
         }
         $p = Statistics::report($from, $to);
+        if ($p['env_id'] === null) {
+            $this->output->getErrorStyle()->writeln('<comment>No installation identity yet: the first rollup creates ' .
+                'it (php artisan df:stats rollup). The report has no closed days.</comment>');
+        }
         $json = Canonical::encode($p);
         if ($this->option('sealed')) {
             $key = Checkin::sealingKey();
@@ -398,7 +409,8 @@ class Stats extends Command
             $this->error(match ($r['error']) {
                 'open_days'      => $month . ' has ' . $r['open'] . ' day(s) not closed yet; use --partial.',
                 'invalid_month'  => 'Use --month=YYYY-MM.',
-                default          => $month . ' has no closed days.',
+                default          => $month . ' has no closed days.' . (Keys::hasIdentity(Sql::connection()) ? '' :
+                    ' No installation identity yet: the first rollup creates it.'),
             });
 
             return 1;

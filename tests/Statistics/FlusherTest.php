@@ -371,6 +371,31 @@ class FlusherTest extends StatsDbTestCase
         $this->assertSame([], $this->files());
     }
 
+    public function testFlusherSkipsAFileAWriterStillHoldsInsteadOfWaiting()
+    {
+        $t = time() - 3600;
+        $path = $this->segment($t, $this->line(['ts' => $t]));
+        // a writer that opened the file before the claim and has not finished
+        $fh = fopen($path, 'ab');
+        $this->assertTrue(flock($fh, LOCK_SH | LOCK_NB));
+        try {
+            $start = microtime(true);
+            $rep = Flusher::run();
+            $this->assertLessThan(1.0, microtime(true) - $start);
+            $this->assertSame(1, $rep['locked']);
+            $this->assertSame(0, $rep['segments']);
+            $this->assertSame(0, $this->rows('stat_segment'));
+            $this->assertCount(1, glob($this->nodeDir() . '/*.ing'));
+        } finally {
+            flock($fh, LOCK_UN);
+            fclose($fh);
+        }
+        // taken again once the claim is old enough
+        $rep = Flusher::run(null, ['now' => time() + Flusher::ING_RECOVER_AFTER + 1]);
+        $this->assertSame(1, $rep['segments']);
+        $this->assertSame([], $this->files());
+    }
+
     public function testRecoveredClaimIsClaimedAgainAndAConcurrentStoreCountsAsStored()
     {
         $t = time() - 3600;

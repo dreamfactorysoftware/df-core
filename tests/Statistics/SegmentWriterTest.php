@@ -6,6 +6,7 @@ require_once __DIR__ . '/StatsTestCase.php';
 
 use DreamFactory\Core\Statistics\LineFormat;
 use DreamFactory\Core\Statistics\NodeIdentity;
+use DreamFactory\Core\Statistics\Recorder;
 use DreamFactory\Core\Statistics\SegmentWriter;
 
 class SegmentWriterTest extends StatsTestCase
@@ -33,8 +34,32 @@ class SegmentWriterTest extends StatsTestCase
         $this->assertLessThan(60, NodeIdentity::offset());
     }
 
-    public function testAShortWriteIsCutOffAndReportedAsFailed()
+    public function testAShortWriteIsEndedAndReportedAsFailed()
     {
+        $now = time();
+        [, $dir, $file] = SegmentWriter::append($this->line(), $now);
+        SegmentWriter::$hooks = ['write' => fn($fh, string $lines) => fwrite($fh, substr($lines, 0, 10))];
+        try {
+            [$s] = SegmentWriter::append($this->line(), $now);
+        } finally {
+            SegmentWriter::$hooks = null;
+            $this->rmrf(SegmentWriter::tempRoot());   // the line was tried there too
+        }
+        $this->assertSame(SegmentWriter::FAILED, $s);
+        [$s] = SegmentWriter::append($this->line(), $now);
+        $this->assertSame(SegmentWriter::APPENDED, $s);
+        // other writers may share the file, so the partial line is ended rather than cut off: it stays one bad line
+        // and never merges with the next request's line
+        $lines = array_values(array_filter(explode("\n", file_get_contents($dir . '/' . $file))));
+        $this->assertCount(3, $lines);
+        $this->assertSame(rtrim($this->line(), "\n"), $lines[0]);
+        $this->assertSame(substr($this->line(), 0, 10), $lines[1]);
+        $this->assertSame(rtrim($this->line(), "\n"), $lines[2]);
+    }
+
+    public function testAShortWriteIsCutOffWhereWritersLockExclusively()
+    {
+        Recorder::$windows = true;
         $now = time();
         [, $dir, $file] = SegmentWriter::append($this->line(), $now);
         $size = filesize($dir . '/' . $file);
@@ -43,13 +68,53 @@ class SegmentWriterTest extends StatsTestCase
             [$s] = SegmentWriter::append($this->line(), $now);
         } finally {
             SegmentWriter::$hooks = null;
+            $this->rmrf(SegmentWriter::tempRoot());   // the line was tried there too
         }
         $this->assertSame(SegmentWriter::FAILED, $s);
         clearstatcache();
         $this->assertSame($size, filesize($dir . '/' . $file));
-        [$s] = SegmentWriter::append($this->line(), $now);
-        $this->assertSame(SegmentWriter::APPENDED, $s);
-        $this->assertCount(2, array_filter(explode("\n", file_get_contents($dir . '/' . $file))));
+    }
+
+    public function testWriterNeverWaitsForAFileTheFlusherHolds()
+    {
+        $now = time();
+        [, $dir, $file] = SegmentWriter::append($this->line(), $now);
+        // the flusher holds the file exclusively (a second open file description conflicts like another process)
+        $fh = fopen($dir . '/' . $file, 'rb');
+        $this->assertTrue(flock($fh, LOCK_EX | LOCK_NB));
+        try {
+            $t = microtime(true);
+            [$s, , $file2] = SegmentWriter::append($this->line(), $now);
+            $this->assertLessThan(0.05, microtime(true) - $t);
+            $this->assertSame(SegmentWriter::CREATED, $s);
+            $this->assertSame(substr($file, 0, 12) . '-1.seg', $file2);
+
+            // Windows rules: writers lock exclusively and a busy file sends the line to the next part at once
+            Recorder::reset();
+            Recorder::$windows = true;
+            $t = microtime(true);
+            [$s, , $file3] = SegmentWriter::append($this->line(), $now);
+            $this->assertLessThan(0.05, microtime(true) - $t);
+            $this->assertSame(substr($file, 0, 12) . '-1.seg', $file3);
+            $this->assertSame(SegmentWriter::APPENDED, $s);
+        } finally {
+            flock($fh, LOCK_UN);
+            fclose($fh);
+        }
+        $this->assertSame($this->line(), file_get_contents($dir . '/' . $file));
+    }
+
+    public function testWriterOpensTheNameAgainWhenTheFileIsBusyOnce()
+    {
+        $now = time();
+        $calls = 0;
+        SegmentWriter::$hooks = ['lock' => function ($fh) use (&$calls) {
+            return ++$calls === 1 ? 'busy' : true;
+        }];
+        [$s, , $file] = SegmentWriter::append($this->line(), $now);
+        $this->assertSame(2, $calls);
+        $this->assertSame(SegmentWriter::CREATED, $s);
+        $this->assertStringEndsNotWith('-1.seg', $file);
     }
 
     public function testFirstAppendCreatesTheSegmentLaterAppendsDoNot()
@@ -65,7 +130,7 @@ class SegmentWriterTest extends StatsTestCase
         $this->assertSame(2 * strlen($this->line()), filesize($dir . '/' . $file));
     }
 
-    public function testOnlyOneOfConcurrentWritersSeesTheNewSegment()
+    public function testConcurrentWritersAllAppendToTheNewSegment()
     {
         if (!function_exists('pcntl_fork')) {
             $this->markTestSkipped('pcntl not available');
@@ -87,8 +152,10 @@ class SegmentWriterTest extends StatsTestCase
             pcntl_waitpid($pid, $status);
         }
         $got = array_count_values(array_filter(explode("\n", (string)file_get_contents($results))));
-        $this->assertSame(1, $got[SegmentWriter::CREATED] ?? 0, json_encode($got));
-        $this->assertSame(7, $got[SegmentWriter::APPENDED] ?? 0, json_encode($got));
+        // writers share the file: more than one may see it empty (each then only asks for flush work)
+        $this->assertGreaterThanOrEqual(1, $got[SegmentWriter::CREATED] ?? 0, json_encode($got));
+        $this->assertSame(8, ($got[SegmentWriter::CREATED] ?? 0) + ($got[SegmentWriter::APPENDED] ?? 0),
+            json_encode($got));
         $file = $this->nodeDir() . '/' . SegmentWriter::segmentName($now, NodeIdentity::offset(), SegmentWriter::period()) . '.seg';
         $this->assertSame(8, substr_count(file_get_contents($file), "\n"));
     }

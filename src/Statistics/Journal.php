@@ -146,7 +146,10 @@ final class Journal
         $lease->transaction(fn(Connection $c) => Sql::setState($c, self::STATUS, $status, $now), $now);
     }
 
-    /** Appends one line; returns on, pending (may not create the file) or unwritable. */
+    /**
+     * Appends one line; returns on, pending (may not create the file, or another process holds it: the day is
+     * appended by a later run) or unwritable. Never waits for a lock.
+     */
     public static function append(int $day, string $line): string
     {
         $file = self::file($day);
@@ -165,7 +168,12 @@ final class Journal
         if ($h === false) {
             return 'unwritable';
         }
-        @flock($h, LOCK_EX);
+        $wouldBlock = 0;
+        if (!@flock($h, LOCK_EX | LOCK_NB, $wouldBlock) && $wouldBlock) {
+            @fclose($h);
+
+            return 'pending';
+        }
         $ok = @fwrite($h, $line . "\n") === strlen($line) + 1;
         @fflush($h);
         @flock($h, LOCK_UN);

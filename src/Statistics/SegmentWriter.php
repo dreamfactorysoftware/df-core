@@ -5,7 +5,8 @@ namespace DreamFactory\Core\Statistics;
 /**
  * Appends recorded lines to the node's current segment file: <root>/<node_key>/<name>.seg.
  *
- * One fopen('ab') + flock + fstat + fwrite + fclose per request. No database, cache store or network.
+ * One fopen('ab') + non-blocking flock + fstat + fwrite + fclose per request. No database, cache store or network,
+ * and no waiting.
  * Segment names are gmdate('YmdHi') of the time shifted by the node offset and floored to the segment period
  * (60 s where the SAPI finishes the response early, 300 s otherwise). A segment that reaches 4 MB continues in
  * <name>-1.seg ... <name>-15.seg. When the configured root cannot be written, a directory under the system temp
@@ -43,8 +44,9 @@ final class SegmentWriter
     public const DROPPED_WEIGHT = 1024;
 
     /**
-     * Test hooks: 'after_open' => fn(string $file) called between fopen and flock; 'lock' => fn($fh): bool replaces
-     * flock(LOCK_EX); 'write' => fn($fh, string $lines): int|false replaces fwrite. Null in production.
+     * Test hooks: 'after_open' => fn(string $file) called between fopen and flock; 'lock' => fn($fh): bool|'busy'
+     * replaces the non-blocking flock ('busy': another process holds the file); 'write' => fn($fh, string $lines):
+     * int|false replaces fwrite. Null in production.
      *
      * @var array<string,\Closure>|null
      */
@@ -158,7 +160,7 @@ final class SegmentWriter
     public static function dropInstead($fh, string $dir, string $path, string $file, $locked = false): array
     {
         @unlink($path);
-        if ($locked && PHP_OS_FAMILY === 'Windows') {
+        if ($locked && Recorder::$windows) {
             @flock($fh, LOCK_UN);
         }
         @fclose($fh);

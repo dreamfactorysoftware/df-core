@@ -119,6 +119,9 @@ final class Recorder
     /** Errors swallowed at shutdown (for tests and diagnostics). */
     public static int $errors = 0;
 
+    /** Windows file locking rules apply (see appendIn()); a property so that tests can use either. */
+    public static bool $windows = PHP_OS_FAMILY === 'Windows';
+
     /**
      * Test hook: when set, receives (string $lines, int $now) instead of the segment writer.
      *
@@ -951,9 +954,12 @@ final class Recorder
     }
 
     /**
-     * One fopen('ab') + flock + fstat + fwrite + fclose. On Linux and macOS closing the handle releases the lock; on
-     * Windows the lock is released explicitly first, because the system may release a lock left on a closed handle
-     * only some time later, and the next request's flock would wait for it.
+     * One fopen('ab') + flock + fstat + fwrite + fclose, never waiting. On Linux and macOS writers share the file (a
+     * shared lock; each line is one append) and only the flusher locks it exclusively, after claiming it by renaming:
+     * a writer that finds it locked opens the name again (a new file) once, then uses the next part. On Windows a
+     * shared lock would deny the owner's own write, so writers lock exclusively and a busy file sends the line to the
+     * next part. On Linux and macOS closing the handle releases the lock; on Windows the lock is released explicitly
+     * first, because the system may release a lock left on a closed handle only some time later.
      *
      * @return array{0:int,1:string,2:string}
      */
@@ -979,8 +985,27 @@ final class Recorder
             if ($hooks !== null && isset($hooks['after_open'])) {
                 ($hooks['after_open'])($path);
             }
-            // A false return (some network file systems) is tolerated: a single fwrite below 4 KB stays contiguous.
-            $locked = ($hooks !== null && isset($hooks['lock'])) ? ($hooks['lock'])($fh) : @flock($fh, LOCK_EX);
+            // A false return without "would block" (some network file systems) is tolerated: a single fwrite below
+            // 4 KB stays contiguous.
+            $wouldBlock = 0;
+            if ($hooks !== null && isset($hooks['lock'])) {
+                $locked = ($hooks['lock'])($fh);
+                if ($locked === 'busy') {
+                    $locked = false;
+                    $wouldBlock = 1;
+                }
+            } else {
+                $locked = @flock($fh, (self::$windows ? LOCK_EX : LOCK_SH) | LOCK_NB, $wouldBlock);
+            }
+            if (!$locked && $wouldBlock) {
+                @fclose($fh);
+                if (!$reopened && !self::$windows) {
+                    // claimed by the flusher since it was opened: the name now starts a new file
+                    $reopened = true;
+                    $part--;
+                }
+                continue;
+            }
             $st = @fstat($fh);
             if ($st === false) {
                 self::close($fh, $locked);
@@ -1009,9 +1034,14 @@ final class Recorder
             }
             $w = ($hooks !== null && isset($hooks['write'])) ? ($hooks['write'])($fh, $lines) : @fwrite($fh, $lines);
             if ($w !== strlen($lines)) {
-                // a partial line would merge with the next request's line: cut it off and use the fallback path
-                if (is_int($w) && $w > 0 && $locked) {
-                    @ftruncate($fh, $size);
+                // a partial line would merge with the next request's line: end it (the flusher counts it as a bad
+                // line); with the only lock on the file (Windows) it is cut off instead
+                if (is_int($w) && $w > 0) {
+                    if ($locked && self::$windows) {
+                        @ftruncate($fh, $size);
+                    } else {
+                        @fwrite($fh, "\n");
+                    }
                 }
                 self::close($fh, $locked);
 
@@ -1031,7 +1061,7 @@ final class Recorder
     /** Closes a segment handle; on Windows a held lock is released first (see appendIn()). */
     private static function close($fh, $locked): void
     {
-        if ($locked && PHP_OS_FAMILY === 'Windows') {
+        if ($locked && self::$windows) {
             @flock($fh, LOCK_UN);
         }
         @fclose($fh);
@@ -1062,5 +1092,6 @@ final class Recorder
         self::$sink = null;
         self::$lastWrite = [];
         self::$parts = [];
+        self::$windows = PHP_OS_FAMILY === 'Windows';
     }
 }

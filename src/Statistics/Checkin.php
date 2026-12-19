@@ -267,7 +267,7 @@ final class Checkin
         if (!is_file($path) && !Journal::mayCreate()) {
             return null;
         }
-        if (@file_put_contents($path, $json, LOCK_EX) !== strlen($json)) {
+        if (!NodeFiles::put($path, $json)) {
             return null;
         }
         self::pruneSent();

@@ -45,6 +45,13 @@ final class Flusher
     /** Test hook: overrides whether the SAPI finishes responses early (php-fpm). */
     public static ?bool $early = null;
 
+    /** Test hook: replaces the flusher's non-blocking flock on a claimed file; returns bool or 'busy'. */
+    public static ?\Closure $lock = null;
+
+    /** Attempts to lock a claimed file that a writer still holds, and the pause between them (not on a client's wait). */
+    public const LOCK_TRIES = 5;
+    public const LOCK_PAUSE_US = 20000;
+
     /** @var array<string,int> node_key => stat_node.id */
     private static array $nodeIds = [];
     private static ?array $services = null;
@@ -607,6 +614,10 @@ final class Flusher
                 if ($meta === null) {
                     continue;   // vanished
                 }
+                if ($meta === false) {
+                    $rep['locked']++;
+                    continue;   // a writer holds it: taken again after ING_RECOVER_AFTER
+                }
                 $b->bytes += $meta['bytes'];
                 $parts[] = [$path, $base, $agg, $meta];
             }
@@ -702,17 +713,34 @@ final class Flusher
 
     /**
      * Streams one file into $agg (1 MB reads) under an exclusive lock, which stays held (in $held) until the file is
-     * removed or released. Returns [sha1, lines, bytes, bad_lines] or null when it is gone.
+     * removed or released. Returns [sha1, lines, bytes, bad_lines], null when it is gone, or false when a writer still
+     * holds it after a few short attempts (it stays claimed and is taken again later; writers never wait for it).
      */
-    private static function readFile(Connection $c, string $path, array &$agg, array &$held = []): ?array
+    private static function readFile(Connection $c, string $path, array &$agg, array &$held = []): array|null|false
     {
         $fh = @fopen($path, 'rb');
         if ($fh === false) {
             return null;
         }
-        // waits for a writer that opened the file before the claim to finish its line; a false return (some network
-        // file systems) is tolerated
-        @flock($fh, LOCK_EX);
+        // a writer that opened the file before the claim finishes its line within microseconds; a false return
+        // without "would block" (some network file systems) is tolerated
+        for ($try = 0; ; $try++) {
+            $wouldBlock = 0;
+            $ok = self::$lock !== null ? (self::$lock)($fh) : @flock($fh, LOCK_EX | LOCK_NB, $wouldBlock);
+            if ($ok === 'busy') {
+                $ok = false;
+                $wouldBlock = 1;
+            }
+            if ($ok || !$wouldBlock) {
+                break;
+            }
+            if ($try >= self::LOCK_TRIES) {
+                @fclose($fh);
+
+                return false;
+            }
+            usleep(self::LOCK_PAUSE_US);
+        }
         $h = hash_init('sha1');
         $lines = 0;
         $bad = 0;
@@ -1339,5 +1367,6 @@ final class Flusher
         self::$afterClaim = null;
         self::$beforeStore = null;
         self::$early = null;
+        self::$lock = null;
     }
 }

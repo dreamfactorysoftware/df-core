@@ -218,4 +218,22 @@ class JournalVerifierTest extends StatsClosedTestCase
         $this->assertSame('stored_day_verifies', $rep['skipped'][20261201]);
         $this->assertSame('ok', Verifier::verify($this->c, ['journal' => false])['status']);
     }
+
+    public function testAppendNeverWaitsForTheJournalFile()
+    {
+        $file = Journal::file(20261201);
+        @mkdir(dirname($file), 0775, true);
+        touch($file);
+        $fh = fopen($file, 'rb');
+        $this->assertTrue(flock($fh, LOCK_EX | LOCK_NB));
+        try {
+            $t = microtime(true);
+            $this->assertSame('pending', Journal::append(20261201, '{"day":20261201}'));
+            $this->assertLessThan(0.05, microtime(true) - $t);
+        } finally {
+            flock($fh, LOCK_UN);
+            fclose($fh);
+        }
+        $this->assertSame('on', Journal::append(20261201, '{"day":20261201}'));
+    }
 }

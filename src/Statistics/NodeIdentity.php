@@ -53,6 +53,12 @@ final class NodeIdentity
         return Recorder::finishesEarly();
     }
 
+    /** Prefix of the files read for the install type and the CPU quota (tests use a directory of fake files). */
+    public static string $root = '';
+
+    /** Kubernetes service account directory (only its existence and the namespace file are ever read). */
+    public const K8S_DIR = '/var/run/secrets/kubernetes.io/serviceaccount';
+
     /** Facts stored per node with its statistics. Not on the request path. */
     public static function facts(): array
     {
@@ -62,16 +68,30 @@ final class NodeIdentity
             'php'     => PHP_VERSION,
             'install' => self::installType(),
             'cpus'    => self::cpuCount(),
+            'quota'   => self::cpuQuota(),
             'mem_mb'  => self::memoryLimitMb(),
         ];
     }
 
-    public static function installType(): string
+    /**
+     * kubernetes, docker, windows or the operating system family. Kubernetes is recognised by its service account
+     * directory (also visible to php-fpm, which does not see the container's environment variables) and, with $deep
+     * (the hourly node facts), by kubelet pod volumes in /proc/self/mountinfo for pods without that directory; both
+     * before Docker's marker files, which some container runtimes also create in pods.
+     */
+    public static function installType(bool $deep = false): string
     {
-        if (getenv('KUBERNETES_SERVICE_HOST') !== false) {
+        $r = self::$root;
+        if (@is_dir($r . self::K8S_DIR)) {
             return 'kubernetes';
         }
-        if (@is_file('/.dockerenv') || @is_file('/run/.containerenv')) {
+        if ($r === '' && getenv('KUBERNETES_SERVICE_HOST') !== false) {
+            return 'kubernetes';
+        }
+        if ($deep && self::kubeletMounts()) {
+            return 'kubernetes';
+        }
+        if (@is_file($r . '/.dockerenv') || @is_file($r . '/run/.containerenv')) {
             return 'docker';
         }
         if (PHP_OS_FAMILY === 'Windows') {
@@ -81,14 +101,49 @@ final class NodeIdentity
         return strtolower(PHP_OS_FAMILY);
     }
 
+    /** True when the mount table shows kubelet pod volumes (first 64 KB read; false on any error). */
+    private static function kubeletMounts(): bool
+    {
+        try {
+            $m = @file_get_contents(self::$root . '/proc/self/mountinfo', false, null, 0, 65536);
+
+            return is_string($m) && str_contains($m, '/kubelet/pods/');
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * CPU limit of the node's control group (cgroup v2 cpu.max, else v1 cfs quota/period), or null when there is
+     * none: a container without a limit sees every processor of its host.
+     */
+    public static function cpuQuota(): ?float
+    {
+        $r = self::$root;
+        $max = @file_get_contents($r . '/sys/fs/cgroup/cpu.max');
+        if (is_string($max)) {
+            return preg_match('/^(\d+)\s+(\d+)/', trim($max), $m) && (int)$m[2] > 0 && (int)$m[1] > 0
+                ? round((int)$m[1] / (int)$m[2], 2) : null;
+        }
+        foreach (['/sys/fs/cgroup/cpu', '/sys/fs/cgroup/cpu,cpuacct'] as $d) {
+            $q = @file_get_contents($r . $d . '/cpu.cfs_quota_us');
+            $p = @file_get_contents($r . $d . '/cpu.cfs_period_us');
+            if (is_string($q) && is_string($p)) {
+                return ((int)trim($q) > 0 && (int)trim($p) > 0) ? round((int)trim($q) / (int)trim($p), 2) : null;
+            }
+        }
+
+        return null;
+    }
+
     /** CPUs available to this node: the cgroup quota when set, else the processor count; 0 when unknown. */
     public static function cpuCount(): float
     {
-        $max = @file_get_contents('/sys/fs/cgroup/cpu.max');
-        if (is_string($max) && preg_match('/^(\d+)\s+(\d+)/', trim($max), $m) && (int)$m[2] > 0) {
-            return round((int)$m[1] / (int)$m[2], 2);
+        $quota = self::cpuQuota();
+        if ($quota !== null) {
+            return $quota;
         }
-        $info = @file_get_contents('/proc/cpuinfo');
+        $info = @file_get_contents(self::$root . '/proc/cpuinfo');
         if (is_string($info)) {
             return (float)preg_match_all('/^processor\s*:/m', $info);
         }
@@ -116,5 +171,6 @@ final class NodeIdentity
     public static function reset(): void
     {
         Recorder::forgetNode();
+        self::$root = '';
     }
 }

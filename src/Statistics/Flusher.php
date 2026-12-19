@@ -1147,7 +1147,7 @@ final class Flusher
                 'php'          => substr((string)$f['php'], 0, 16),
                 'db_driver'    => substr(Sql::driver($c), 0, 16),
                 'cpu_count'    => min(32767, (int)ceil((float)$f['cpus'])),
-                'cpu_quota'    => (float)$f['cpus'] > 0 ? round((float)$f['cpus'], 2) : null,
+                'cpu_quota'    => $f['quota'],
                 'mem_limit_mb' => (int)$f['mem_mb'] > 0 ? (int)$f['mem_mb'] : null,
                 'storage_ok'   => self::storageOk() ? 1 : 0,
                 'skew_s'       => (int)max(-2147483647, min(2147483647, (int)$skew)),
@@ -1168,8 +1168,9 @@ final class Flusher
             }
         } elseif ($facts !== []) {
             if (PHP_SAPI === 'cli') {
-                // a console run (df:stats, the scheduler) keeps the server API and memory limit the web server reported
-                unset($facts['sapi'], $facts['mem_limit_mb']);
+                // a console run (df:stats, the scheduler) keeps the server API, memory limit and install type the web
+                // server reported
+                unset($facts['sapi'], $facts['mem_limit_mb'], $facts['install']);
             }
             $c->table('stat_node')->where('id', $id)->update($facts);
         }

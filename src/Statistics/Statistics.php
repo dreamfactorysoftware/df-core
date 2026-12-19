@@ -11,9 +11,13 @@ final class Statistics
     public const VIEWS = Report::VIEWS;
     public const GROUP_BY = Report::GROUP_BY;
 
+    /** Statement timeout (seconds) of administrator reads. */
+    public const READ_TIMEOUT = 20;
+
     /**
      * Brings the numbers up to date before a read: stores this node's buffered requests (including the segment being
-     * written) and runs the rollup (including day close and the inventory snapshot) within the budget.
+     * written) and runs the rollup (including day close and the inventory snapshot) within the budget. Skipped while
+     * the node's backoff after a database failure is active.
      */
     public static function refresh(int $budgetMs = 2000): void
     {
@@ -24,10 +28,14 @@ final class Statistics
         try {
             Checkin::$timeout = 5;
             $half = max(200, intdiv($budgetMs, 2));
-            Flusher::run(new Budget($half), ['current' => true]);
-            Rollup::maybeRun(new Budget(max(200, $budgetMs - $half)), ['force' => true]);
+            $rep = Flusher::run(new Budget($half), ['current' => true]);
+            if (!in_array($rep['stopped'], ['disabled', 'backoff', 'db_unavailable', 'tables_missing', 'db_busy',
+                'error'], true)) {
+                Rollup::maybeRun(new Budget(max(200, $budgetMs - $half)), ['force' => true]);
+            }
         } catch (\Throwable $e) {
             // a read shows what is stored
+            Guard::caught('refresh', $e);
         } finally {
             Checkin::$timeout = $timeout;
             Sql::purge();
@@ -36,7 +44,20 @@ final class Statistics
 
     public static function summary(?int $now = null): array
     {
-        return self::with(fn() => Report::summary(Sql::connection(), $now ?? time()));
+        $s = self::with(fn() => Report::summary(Sql::connection(), $now ?? time()));
+        $s['health'] = self::health();
+
+        return $s;
+    }
+
+    /** This node's statistics health: database work paused after failures (see Backoff), by channel. */
+    public static function health(): array
+    {
+        try {
+            return ['paused' => Backoff::status()];
+        } catch (\Throwable $e) {
+            return ['paused' => []];
+        }
     }
 
     public static function daily(int $from, int $to, string $view, array $groupBy): array
@@ -138,7 +159,7 @@ final class Statistics
     private static function with(callable $fn): mixed
     {
         try {
-            return $fn();
+            return Sql::withTimeout(PHP_SAPI === 'cli' ? Sql::TIMEOUT_CONSOLE : self::READ_TIMEOUT, $fn);
         } finally {
             Sql::purge();
         }

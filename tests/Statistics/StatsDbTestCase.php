@@ -87,6 +87,7 @@ abstract class StatsDbTestCase extends StatsTestCase
         Keys::reset();
         ConsoleSink::reset();
         Rollup::$dbNow = null;
+        Rollup::$beforeRun = null;
         Sql::reset();
     }
 

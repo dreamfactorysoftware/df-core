@@ -166,10 +166,15 @@ final class Recorder
         return filter_var($v, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? $default;
     }
 
-    /** Request statistics are recorded (df.stats.enabled, default true). */
+    /**
+     * Request statistics are recorded (df.stats.enabled, default true). Any value other than a recognised "true"
+     * (true, 1, "true", "on", "yes") turns them off, so a misspelt "disabled" does not leave them on.
+     */
     public static function enabled(): bool
     {
-        return self::toBool(self::cfg()['enabled'] ?? null, true);
+        $v = self::cfg()['enabled'] ?? null;
+
+        return ($v === null || $v === '') ? true : self::toBool($v, false);
     }
 
     /** Segment buffer root, without the node directory (df.stats.path, default storage/framework/stats). */
@@ -267,18 +272,23 @@ final class Recorder
      * Laravel produced a response: keep the request and response objects and the time; they are read at shutdown,
      * which on php-fpm runs after the response has been sent.
      */
-    public static function onRequestHandled(RequestHandled $e): void
+    public static function onRequestHandled($e): void
     {
-        if (!self::$armed) {
-            return;
+        try {
+            if (!self::$armed || !($e instanceof RequestHandled)) {
+                return;
+            }
+            self::$req = $e->request;
+            self::$res = $e->response;
+            self::$handledAt = microtime(true);
+        } catch (\Throwable $x) {
+            self::$errors++;
         }
-        self::$req = $e->request;
-        self::$res = $e->response;
-        self::$handledAt = microtime(true);
     }
 
     /**
-     * Shutdown: decide the final status and append the lines. Never throws and never writes output.
+     * Shutdown: decide the final status and append the lines. Never throws, never writes output and leaves the PHP
+     * settings of the request as they were (display_errors is off only while this runs).
      */
     public static function onShutdown(): void
     {
@@ -286,9 +296,9 @@ final class Recorder
             return;
         }
         self::$armed = false;
+        $display = @ini_get('display_errors');
         try {
             @ini_set('display_errors', '0');
-            @ignore_user_abort(true);
             if (connection_status() & CONNECTION_TIMEOUT) {
                 return;
             }
@@ -306,9 +316,15 @@ final class Recorder
                 return;
             }
             $cap = self::finalise($cap, http_response_code(), function_exists('headers_list') ? headers_list() : []);
-            self::write(self::buildLines($cap, StatContext::snapshot(), $now), $now);
+            // Laravel sends the response (and on php-fpm finishes it) right after RequestHandled; a request that never
+            // got there (exit, fatal error) may still have the client waiting
+            self::write(self::buildLines($cap, StatContext::snapshot(), $now), $now, $req !== null);
         } catch (\Throwable $e) {
             self::$errors++;
+        } finally {
+            if (is_string($display)) {
+                @ini_set('display_errors', $display);
+            }
         }
     }
 
@@ -662,7 +678,7 @@ final class Recorder
             filter_var($remote, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false;
     }
 
-    private static function write(string $lines, int $now): void
+    private static function write(string $lines, int $now, bool $responseSent = true): void
     {
         if (self::$sink !== null) {
             (self::$sink)($lines, $now);
@@ -673,9 +689,10 @@ final class Recorder
         if (self::$lastWrite[0] === self::CREATED || self::$lastWrite[0] === self::DROPPED_FLUSH) {
             // the first write of a new segment (or, while the backlog marker exists, one dropped request a minute)
             // moves closed segments into the database and re-checks the backlog cap (see Flusher)
-            Flusher::onSegmentCreated(self::$lastWrite[1], self::$lastWrite[2], $now);
+            Flusher::onSegmentCreated(self::$lastWrite[1], self::$lastWrite[2], $now, $responseSent);
         } elseif (self::$lastWrite[0] === self::FAILED) {
-            Flusher::ingestFallback($lines, $now);
+            // no buffer directory took the line: it is dropped and counted where possible (never stored inline)
+            SegmentWriter::countFailed();
         }
     }
 

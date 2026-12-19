@@ -161,19 +161,26 @@ class LaravelServiceProvider extends ServiceProvider
             if ($this->app->runningInConsole()) {
                 // queue:work runs many jobs in one process; each job starts with empty request statistics state
                 $reset = function () {
-                    if (StatContext::snapshot()['depth'] === 0) {
-                        ConsoleSink::flush();
-                        StatContext::reset();
+                    try {
+                        if (StatContext::snapshot()['depth'] === 0) {
+                            ConsoleSink::flush();
+                            StatContext::reset();
+                        }
+                    } catch (\Throwable $e) {
+                        \DreamFactory\Core\Statistics\Guard::caught('job', $e);
                     }
                 };
                 Event::listen(JobProcessing::class, $reset);
                 Event::listen(JobProcessed::class, $reset);
                 Event::listen(JobFailed::class, $reset);
-                // where cron runs schedule:run; no overlap lock (it would need the cache store; the rollup has its
-                // own lease in the database)
+                // where cron runs schedule:run. In the background, so the other scheduled tasks never wait for it; no
+                // overlap lock (it would need the cache store; the run lock and the rollup lease prevent overlaps)
                 $this->callAfterResolving(Schedule::class, function (Schedule $schedule) {
-                    if (StatsConfig::enabled()) {
-                        $schedule->command('df:stats rollup --scheduled')->everyFiveMinutes();
+                    try {
+                        if (StatsConfig::enabled()) {
+                            $schedule->command('df:stats rollup --scheduled')->everyFiveMinutes()->runInBackground();
+                        }
+                    } catch (\Throwable $e) {
                     }
                 });
             } else {

@@ -296,7 +296,7 @@ final class Report
 
     /**
      * Buffer storage health: nodes seen in the last day whose last flush found no writable buffer directory (their
-     * requests are then sampled into the database), and whether this node writes to its configured directory.
+     * requests are then counted as dropped), and whether this node writes to its configured directory.
      */
     public static function storage(Connection $c, int $now): array
     {

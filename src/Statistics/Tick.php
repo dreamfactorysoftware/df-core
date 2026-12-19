@@ -12,7 +12,8 @@ use Illuminate\Http\Response;
  * The request that starts a new segment opens a non-blocking connection to its own server address (50 ms connect
  * cap), sends POST /_internal/stats/tick with X-DF-Stat-Tick: <segment name>.<HMAC> and closes the socket without
  * reading. The tick request then stores closed segments and runs the rollup, so no client waits for that work.
- * HTTPS-only bindings cannot be reached this way; the recorder's fallback covers them.
+ * Only IP addresses are used (no name lookups). Servers that cannot be reached this way (HTTPS-only bindings) keep the
+ * requests in the buffer until the scheduled task, df:stats or an administrator's read stores them.
  */
 final class Tick
 {
@@ -20,8 +21,6 @@ final class Tick
     public const PATH = '/_internal/stats/tick';
     /** A tick header is accepted only for a segment name within this many seconds of now. */
     public const WINDOW = 900;
-    /** The request-path fallback starts when no tick succeeded for this long. */
-    public const STALE_AFTER = 900;
     public const CONNECT_TIMEOUT = 0.05;
 
     /** Test hook: receives (string $address, string $request) instead of a socket. */
@@ -53,9 +52,25 @@ final class Tick
      */
     public static function spawn(string $segmentName): bool
     {
+        try {
+            return self::send($segmentName);
+        } catch (\Throwable $e) {
+            Guard::caught('tick', $e);
+
+            return false;
+        }
+    }
+
+    private static function send(string $segmentName): bool
+    {
+        if (Backoff::active('db') !== null) {
+            // the tick would find the database paused too: keep the worker free
+            return false;
+        }
         [$addr, $port] = self::target($_SERVER);
         $https = strtolower((string)($_SERVER['HTTPS'] ?? ''));
-        if ($addr === '' || $port <= 0 || ($https !== '' && $https !== 'off')) {
+        if ($addr === '' || $port <= 0 || ($https !== '' && $https !== 'off') ||
+            filter_var($addr, FILTER_VALIDATE_IP) === false) {
             return false;
         }
         if (str_contains($addr, ':') && $addr[0] !== '[') {
@@ -95,7 +110,8 @@ final class Tick
 
     /**
      * Address and port of this server: SERVER_ADDR, else LOCAL_ADDR (IIS), else the host of the configured internal
-     * base URL when it uses plain HTTP, else 127.0.0.1 (the PHP built-in server sets neither address).
+     * base URL when it uses plain HTTP and is an IP address, else 127.0.0.1 (the PHP built-in server sets neither
+     * address). A host name is never looked up: that could wait on DNS.
      *
      * @return array{0:string,1:int}
      */
@@ -112,7 +128,10 @@ final class Tick
         if ($base !== '') {
             $u = parse_url($base);
             if (is_array($u) && strtolower((string)($u['scheme'] ?? '')) === 'http' && !empty($u['host'])) {
-                return [trim((string)$u['host'], '[]'), (int)($u['port'] ?? 80)];
+                $h = trim((string)$u['host'], '[]');
+                if (filter_var($h, FILTER_VALIDATE_IP) !== false) {
+                    return [$h, (int)($u['port'] ?? 80)];
+                }
             }
         }
 
@@ -131,24 +150,28 @@ final class Tick
     /** Route handler for POST /_internal/stats/tick. */
     public static function handle(Request $request): Response
     {
-        if (!Config::enabled() || !self::valid((string)$request->header(self::HEADER, ''))) {
-            return new Response('', 404);
-        }
-        @ignore_user_abort(true);
-        @set_time_limit(30);
         try {
-            foreach (Flusher::roots() as $root) {
-                $dir = $root . DIRECTORY_SEPARATOR . NodeIdentity::key();
-                if (is_dir($dir)) {
-                    @touch($dir . DIRECTORY_SEPARATOR . Flusher::TICK_FILE);
-                }
-            }
-            $rep = Flusher::run(new Budget(500, 2097152));
-            if (!in_array($rep['stopped'], ['db_unavailable', 'tables_missing'], true)) {
-                Rollup::maybeRun(new Budget(2000));
+            if (!Config::enabled() || !self::valid((string)$request->header(self::HEADER, ''))) {
+                return new Response('', 404);
             }
         } catch (\Throwable $e) {
-            // nothing to report to the caller, which does not read the answer
+            Guard::caught('tick', $e);
+
+            return new Response('', 404);
+        }
+        // this request is the statistics' own: it goes on after the sender closed the connection without reading
+        @ignore_user_abort(true);
+        try {
+            $f = NodeFiles::path(Flusher::TICK_FILE);
+            if ($f !== null) {
+                NodeFiles::touch($f);
+            }
+            $rep = Flusher::run(new Budget(500, 2097152));
+            if ($rep['stopped'] === null || $rep['stopped'] === 'budget' || $rep['stopped'] === 'staging_full') {
+                Rollup::maybeRun(new Budget(2000), ['inline' => true]);
+            }
+        } catch (\Throwable $e) {
+            Guard::caught('tick', $e);
         } finally {
             Sql::purge();
         }

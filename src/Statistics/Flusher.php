@@ -27,7 +27,6 @@ final class Flusher
     public const ADOPT_RETRY = 3600;
     public const MAX_TRIES = 3;
     public const ING_RECOVER_AFTER = 120;
-    public const FALLBACK_RATE = 20;
     public const CLAIM_FILE = '.claim';
     public const TICK_FILE = '.tick';
 
@@ -56,24 +55,66 @@ final class Flusher
      * Options: 'current' => also claim the segment still being written (admin reads, preStop), 'all' => also drain
      * every other node directory, 'force' => ignore the "enough closed segments" threshold, 'now' => clock (tests),
      * 'wait_ms' => pause after claiming an open segment so writers that already opened it finish (default 200,
-     * 1000 with 'all').
+     * 1000 with 'all'), 'ignore_backoff' => run although the node's database backoff is active (administrator
+     * commands), 'lock_required' => skip when the node's run lock cannot be used (default: true in web workers, false
+     * in the console), 'lock_wait' => console only: seconds to wait for the run lock.
      *
-     * @return array report: segments, lines, bad_lines, duplicates, bad, stale, adopted, dropped, stopped
+     * Nothing is done when statistics are turned off. A run that cannot reach the database, finds the tables missing
+     * or fails starts or extends the node's backoff (see Backoff); a run that works ends it.
+     *
+     * @return array report: segments, lines, bad_lines, duplicates, bad, stale, adopted, dropped, locked, stopped
+     *               (null, budget, disabled, backoff, busy, db_unavailable, tables_missing, staging_full, db_busy,
+     *               error, ...)
      */
     public static function run(?Budget $b = null, array $opts = []): array
     {
         $b ??= Budget::unlimited();
         $now = (int)($opts['now'] ?? time());
+        $rep = [
+            'segments' => 0, 'lines' => 0, 'bad_lines' => 0, 'duplicates' => 0, 'bad' => 0, 'stale' => 0,
+            'adopted' => 0, 'dropped' => 0, 'locked' => 0, 'stopped' => null,
+        ];
+        if (!Config::enabled()) {
+            $rep['stopped'] = 'disabled';
+
+            return $rep;
+        }
+        $myKey = NodeIdentity::key();
+        $noFiles = self::noNewFiles();
+        // the backlog cap needs no database, so it holds while the database is unavailable
+        self::enforceCap($myKey, $noFiles);
+        if (empty($opts['ignore_backoff']) && Backoff::active('db', $now) !== null) {
+            $rep['stopped'] = 'backoff';
+
+            return $rep;
+        }
+        if (!RunLock::acquire((bool)($opts['lock_required'] ?? PHP_SAPI !== 'cli'), (float)($opts['lock_wait'] ?? 0))) {
+            $rep['stopped'] = 'busy';
+
+            return $rep;
+        }
+        try {
+            $rep = self::runLocked($b, $opts, $now, $myKey, $noFiles, $rep);
+        } finally {
+            RunLock::release();
+        }
+        match ($rep['stopped']) {
+            'db_unavailable', 'tables_missing', 'db_busy', 'error' => Backoff::failed('db', $rep['stopped'],
+                $rep['exception'] ?? null, $now),
+            default => isset($rep['db']) ? Backoff::succeeded('db') : null,
+        };
+        unset($rep['exception'], $rep['db']);
+
+        return $rep;
+    }
+
+    /** run() while holding the node's run lock. */
+    private static function runLocked(Budget $b, array $opts, int $now, string $myKey, bool $noFiles, array $rep): array
+    {
         $all = !empty($opts['all']);
         $current = $all || !empty($opts['current']);
         $force = $all || $current || !empty($opts['force']);
-        $rep = [
-            'segments' => 0, 'lines' => 0, 'bad_lines' => 0, 'duplicates' => 0, 'bad' => 0, 'stale' => 0,
-            'adopted' => 0, 'dropped' => 0, 'stopped' => null,
-        ];
         self::$services = null;
-        $myKey = NodeIdentity::key();
-        $noFiles = self::noNewFiles();
 
         // 1. work lists, file housekeeping only (no database)
         $groups = [];   // list of [node_key, dir, items[], adoptDir|null]
@@ -112,20 +153,35 @@ final class Flusher
         // 2. database
         try {
             $c = Sql::connection();
-            if (!Sql::ready($c)) {
+        } catch (\Throwable $e) {
+            $rep['stopped'] = 'db_unavailable';
+            $rep['exception'] = $e;
+
+            return $rep;
+        }
+        try {
+            if (Sql::check($c) !== 'ok') {
                 $rep['stopped'] = 'tables_missing';
-                self::enforceCap($myKey, $noFiles);
+
+                return $rep;
+            }
+            if (Sql::stagedEstimate($c) > Sql::$stagingCap) {
+                // the rollup is behind (or failing): the files stay, up to the backlog cap, instead of the database
+                $rep['stopped'] = 'staging_full';
+                Guard::log('staging-full', 'Request statistics: more than ' . Sql::$stagingCap . ' rows wait to be ' .
+                    'folded; buffered requests stay in files until the rollup catches up.', $now);
 
                 return $rep;
             }
             $skew = $now - Sql::dbEpoch($c);
             $myId = self::nodeId($c, $myKey, $now, true, $skew);
         } catch (\Throwable $e) {
-            $rep['stopped'] = 'db_unavailable';
-            self::enforceCap($myKey, $noFiles);
+            $rep['stopped'] = Sql::isTransient($e) ? 'db_busy' : 'error';
+            $rep['exception'] = $e;
 
             return $rep;
         }
+        $rep['db'] = true;
 
         try {
             foreach ($groups as [$key, $dir, $items, $adopted]) {
@@ -154,6 +210,7 @@ final class Flusher
             }
         } catch (\Throwable $e) {
             $rep['stopped'] = Sql::isTransient($e) ? 'db_busy' : 'error';
+            $rep['exception'] = $e;
         }
         self::enforceCap($myKey, $noFiles);
         self::touchClaim($myKey, $noFiles);
@@ -388,7 +445,7 @@ final class Flusher
                 continue;
             }
             if ($f === SegmentWriter::DROPPED_FILE) {
-                $n = (int)@filesize($dir . DIRECTORY_SEPARATOR . $f);
+                $n = SegmentWriter::droppedCount((string)@file_get_contents($dir . DIRECTORY_SEPARATOR . $f));
                 if ($n > 0) {
                     self::bumpNode($c, $nodeId, ['dropped_lines' => $n]);
                 }
@@ -1162,8 +1219,7 @@ final class Flusher
             }
             $tmp = $f . '.' . bin2hex(random_bytes(3));
             if (@rename($f, $tmp)) {
-                clearstatcache(true, $tmp);
-                $n += (int)@filesize($tmp);
+                $n += SegmentWriter::droppedCount((string)@file_get_contents($tmp));
                 @unlink($tmp);
             }
         }
@@ -1233,99 +1289,42 @@ final class Flusher
     // ---- request-path triggers --------------------------------------------------------------------------------
 
     /**
-     * Called by the recorder after a write that started a new segment: on php-fpm and LiteSpeed
-     * (after the response was sent) store closed segments and run the rollup; elsewhere ask for a loopback tick,
-     * and only if no tick has succeeded for 15 minutes store at most two segments and fold at most 200 rows.
+     * Called by the recorder after a write that started a new segment.
+     *
+     * On php-fpm and LiteSpeed, once the response has been sent: store closed segments and run the rollup, each with a
+     * small budget, behind the node's run lock and backoff, with bounded database waits (see Sql). Elsewhere (IIS
+     * php-cgi, Apache mod_php, the PHP built-in server) the client would wait for that work, so only a loopback tick
+     * is sent; the tick request, the scheduled task, df:stats and administrator reads store the segments. A request
+     * whose response was not sent the usual way (it ended with exit) does nothing.
      */
-    public static function onSegmentCreated(string $dir, string $file, int $now): void
+    public static function onSegmentCreated(string $dir, string $file, int $now, bool $responseSent = true): void
     {
-        $mode = Config::inlineFlush();
-        if ($mode === 'never') {
-            return;
-        }
         try {
-            if ($mode === 'always' || (self::$early ?? NodeIdentity::finishesEarly())) {
-                try {
-                    if (DB::connection()->transactionLevel() > 0) {
-                        return;
-                    }
-                } catch (\Throwable $e) {
-                }
-                @set_time_limit(10);
-                $rep = self::run(new Budget(500, 2097152), ['now' => $now]);
-                if (!in_array($rep['stopped'], ['db_unavailable', 'tables_missing'], true)) {
-                    // the node directory keeps the next due time, so most minutes need no database connection
-                    Rollup::maybeRun(new Budget(2000), ['now' => $now, 'hint_dir' => $dir]);
-                }
+            $mode = Config::inlineFlush();
+            if ($mode === 'never') {
+                return;
+            }
+            if (!(self::$early ?? NodeIdentity::finishesEarly()) && $mode !== 'always') {
+                Tick::spawn(substr($file, 0, 12));
 
                 return;
             }
-            Tick::spawn(substr($file, 0, 12));
-            $tick = $dir . DIRECTORY_SEPARATOR . self::TICK_FILE;
-            $mt = @filemtime($tick);
-            if ($mt === false) {
-                @touch($tick);   // start the clock: the fallback begins only if ticks never succeed
-
+            if (!$responseSent) {
                 return;
             }
-            if ($mt < $now - Tick::STALE_AFTER) {
-                $rep = self::run(new Budget(1000, 1572864, 2), ['now' => $now, 'force' => true]);
-                if (!in_array($rep['stopped'], ['db_unavailable', 'tables_missing'], true)) {
-                    Rollup::maybeRun(new Budget(1000, 0, 0, 200), ['now' => $now, 'fold_only' => true]);
+            try {
+                if (DB::connection()->transactionLevel() > 0) {
+                    return;
                 }
+            } catch (\Throwable $e) {
+            }
+            $rep = self::run(new Budget(500, 2097152), ['now' => $now]);
+            if ($rep['stopped'] === null || $rep['stopped'] === 'budget' || $rep['stopped'] === 'staging_full') {
+                // the node directory keeps the next due time, so most minutes need no database connection
+                Rollup::maybeRun(new Budget(2000), ['now' => $now, 'hint_dir' => $dir, 'inline' => true]);
             }
         } catch (\Throwable $e) {
-            // never affects the request
-        } finally {
-            Sql::purge();
-        }
-    }
-
-    /**
-     * No file root is writable: on php-fpm (after the response) store one request in 20 directly, with counts
-     * multiplied by 20 and FALLBACK_SAMPLED set; elsewhere the lines are dropped.
-     */
-    public static function ingestFallback(string $lines, int $now): bool
-    {
-        if (!(self::$early ?? NodeIdentity::finishesEarly()) || mt_rand(1, self::FALLBACK_RATE) !== 1) {
-            return false;
-        }
-        try {
-            $c = Sql::connection();
-            if (!Sql::ready($c)) {
-                return false;
-            }
-            $nodeId = self::nodeId($c, NodeIdentity::key(), $now, true, null);
-            $agg = self::newAggregate($nodeId);
-            $services = self::services($c);
-            foreach (explode("\n", $lines) as $line) {
-                $l = $line === '' ? null : LineFormat::decode($line);
-                if ($l === null) {
-                    continue;
-                }
-                foreach (['n', 'units', 'bytes', 'dur_ms'] as $f) {
-                    $l[$f] = (int)$l[$f] * self::FALLBACK_RATE;
-                }
-                $l['flags'] = (int)$l['flags'] | LineFormat::FALLBACK_SAMPLED;
-                self::addLine($agg, self::resolve($l, $services));
-            }
-            $c->transaction(function () use ($c, $nodeId, $agg, $now, $lines) {
-                $id = (int)$c->table('stat_segment')->insertGetId([
-                    'node_id'     => $nodeId,
-                    'name'        => substr('fallback-' . $now . '-' . bin2hex(random_bytes(4)), 0, 32),
-                    'sha1'        => sha1($lines . random_bytes(8)),
-                    'lines'       => substr_count($lines, "\n"),
-                    'bytes'       => strlen($lines),
-                    'ingested_at' => $now,
-                ]);
-                $c->table('stat_segment')->where('id', $id)->update(['batch_id' => $id]);
-                self::writeAggregate($c, $id, $agg);
-                $c->table('stat_node')->where('id', $nodeId)->update(['storage_ok' => 0]);
-            });
-
-            return true;
-        } catch (\Throwable $e) {
-            return false;
+            Guard::caught('inline', $e);
         } finally {
             Sql::purge();
         }

@@ -31,6 +31,8 @@ final class Rollup
     public const NEXT_BUSY = 15;
     public const NEXT_IDLE = 300;
     public const NEXT_ERROR = 60;
+    /** Staged rows up to which backlog() counts exactly. */
+    public const BACKLOG_EXACT = 100000;
 
     /** Retention in days (stat_day and the chain-related tables use Config::retentionDays()). */
     public const KEEP_HOUR_DAYS = 35;
@@ -42,62 +44,107 @@ final class Rollup
     /** Test hook: closes are allowed whatever the database clock says (sqlite in-memory tests shift PHP time). */
     public static ?int $dbNow = null;
 
+    /** Test hook: called at the start of each run under the lease (may throw). */
+    public static ?\Closure $beforeRun = null;
+
     /** File in a node directory that holds the time the next rollup is due, as last read by that node. */
     public const NEXT_FILE = '.next';
 
     /**
      * Runs the rollup if it is due (non-blocking check) and the lease is free. Options: 'force' (ignore the schedule),
-     * 'fold_only' (request-path fallback: fold at most 'max_rows' rows, no close/snapshot/prune), 'now' (clock),
-     * 'hint_dir' (a node directory: the due time read from the database is kept in its NEXT_FILE, and until that
-     * time, at most NEXT_IDLE seconds ahead, the check returns without connecting to the database).
+     * 'fold_only' (fold at most 'max_rows' rows, no close/snapshot/prune), 'now' (clock), 'hint_dir' (a node
+     * directory: the due time read from the database is kept in its NEXT_FILE, and until that time, at most NEXT_IDLE
+     * seconds ahead, the check returns without connecting to the database), 'inline' (run by a web worker after the
+     * response or by the tick: no pruning, which the scheduled task, df:stats and administrator reads do),
+     * 'ignore_backoff' (an administrator's command), 'lock_required' (skip when the node's run lock cannot be used;
+     * default: true in web workers, false in the console), 'lock_wait' (console only: seconds to wait for the run lock).
+     *
+     * Returns null when nothing ran.
      */
     public static function maybeRun(?Budget $b = null, array $opts = []): ?array
     {
         $b ??= Budget::unlimited();
         $now = (int)($opts['now'] ?? time());
+        if (!Config::enabled()) {
+            return null;
+        }
         $hint = isset($opts['hint_dir']) ? $opts['hint_dir'] . DIRECTORY_SEPARATOR . self::NEXT_FILE : null;
         $force = !empty($opts['force']);
+        if (empty($opts['ignore_backoff']) &&
+            (Backoff::active('db', $now) !== null || Backoff::active('rollup', $now) !== null)) {
+            return null;
+        }
         if ($hint !== null && !$force) {
             $at = @file_get_contents($hint);
             if (is_string($at) && ctype_digit($at) && (int)$at > $now && (int)$at <= $now + self::NEXT_IDLE) {
                 return null;
             }
         }
+        if (!RunLock::acquire((bool)($opts['lock_required'] ?? PHP_SAPI !== 'cli'), (float)($opts['lock_wait'] ?? 0))) {
+            return null;
+        }
         try {
-            $c = Sql::connection();
-            if (!Sql::ready($c)) {
+            try {
+                $c = Sql::connection();
+            } catch (\Throwable $e) {
+                Backoff::failed('db', 'db_unavailable', $e, $now);
+
                 return null;
             }
-            if (!$force) {
-                $next = Dims::int(Sql::state($c, Lease::NEXT_AT));
-                if (!Lease::dueAt($next, $now)) {
-                    self::keepNext($hint, $next, $now);
+            try {
+                if (Sql::check($c) !== 'ok') {
+                    Backoff::failed('db', 'tables_missing', null, $now);
 
                     return null;
                 }
-            }
-            $lease = Lease::acquire($c, $now);
-            if ($lease === null) {
+                if (!$force) {
+                    $next = Dims::int(Sql::state($c, Lease::NEXT_AT));
+                    if (!Lease::dueAt($next, $now)) {
+                        self::keepNext($hint, $next, $now);
+
+                        return null;
+                    }
+                }
+                $lease = Lease::acquire($c, $now);
+                if ($lease === null) {
+                    return null;
+                }
+            } catch (\Throwable $e) {
+                Backoff::failed('db', Sql::isTransient($e) ? 'db_busy' : 'error', $e, $now);
+
                 return null;
             }
-        } catch (\Throwable $e) {
-            return null;
+
+            $rep = self::run($lease, $b, $opts);
+            self::keepNext($hint, (int)($rep['next_at'] ?? 0), $now);
+            if (($rep['stopped'] ?? null) === 'db_busy') {
+                Backoff::failed('db', 'db_busy', null, $now);
+            } elseif (($rep['stopped'] ?? null) === 'error') {
+                Backoff::failed('rollup', 'error', null, $now);
+                Guard::log('rollup-error', 'Request statistics: the rollup stopped: ' . ($rep['error'] ?? '') .
+                    '. Buffered requests are kept.', $now);
+            } else {
+                Backoff::succeeded('db');
+                Backoff::succeeded('rollup');
+            }
+
+            return $rep;
+        } finally {
+            RunLock::release();
         }
-
-        $rep = self::run($lease, $b, $opts);
-        self::keepNext($hint, (int)($rep['next_at'] ?? 0), $now);
-
-        return $rep;
     }
 
-    /** Writes the due time to the hint file (capped at NEXT_IDLE ahead); nothing when it is not in the future. */
+    /**
+     * Writes the due time to the hint file (capped at NEXT_IDLE ahead); nothing when it is not in the future. The file
+     * is replaced in one step, so no lock is needed.
+     */
     private static function keepNext(?string $hint, int $next, int $now): void
     {
         if ($hint === null) {
             return;
         }
         if ($next > $now) {
-            @file_put_contents($hint, (string)min($next, $now + self::NEXT_IDLE), LOCK_EX);
+            NodeFiles::put($hint, (string)min($next, $now + self::NEXT_IDLE));
         } elseif (is_file($hint)) {
             @unlink($hint);
         }
@@ -112,6 +159,9 @@ final class Rollup
         $rep = ['folded' => 0, 'hops' => 0, 'ids' => 0, 'closed' => [], 'pruned' => 0, 'stopped' => null];
         $next = $now + self::NEXT_IDLE;
         try {
+            if (self::$beforeRun !== null) {
+                (self::$beforeRun)();
+            }
             while (!$b->spent()) {
                 $limit = $maxRows > 0 ? $maxRows - $rep['folded'] : 0;
                 if ($maxRows > 0 && $limit <= 0) {
@@ -148,8 +198,8 @@ final class Rollup
                     // also catches up days a run that could not create the journal file left pending
                     $rep['journal'] = Journal::appendClosed($lease, $rep['closed'], $now);
                 }
-                if (!$b->spent()) {
-                    $rep['pruned'] = self::prune($lease, $now);
+                if (!$b->spent() && empty($opts['inline'])) {
+                    $rep['pruned'] = self::prune($lease, $now, $b);
                 }
                 if (!$b->spent() && class_exists(Checkin::class) && method_exists(Checkin::class, 'maybeSend')) {
                     Checkin::maybeSend($lease, $now);
@@ -184,9 +234,17 @@ final class Rollup
         return $rep;
     }
 
-    /** Staged bucket and hop rows not yet folded. */
+    /**
+     * Staged bucket and hop rows not yet folded: counted exactly while there are few, estimated from the id range
+     * (never below the real number) when there are many, so the check stays two index lookups per table.
+     */
     public static function backlog(Connection $c): int
     {
+        $est = Sql::stagedEstimate($c);
+        if ($est === 0 || $est > self::BACKLOG_EXACT) {
+            return $est;
+        }
+
         return Dims::int($c->table('stat_bucket')->count()) + Dims::int($c->table('stat_hop')->count());
     }
 
@@ -627,8 +685,9 @@ final class Rollup
     // ---- prune ------------------------------------------------------------------------------------------------
 
     /** Deletes rows past their retention (only data covered by closed days). Returns the number of rows deleted. */
-    public static function prune(Lease $lease, int $now): int
+    public static function prune(Lease $lease, int $now, ?Budget $b = null): int
     {
+        $b ??= Budget::unlimited();
         $c = $lease->connection();
         $lastClosed = Dims::int($c->table('stat_chain')->max('day'));
         $cut = fn(int $days) => Sql::day($now - $days * 86400);
@@ -643,7 +702,7 @@ final class Rollup
         ];
         $size = Sql::batchSize(Sql::driver($c));
         foreach ($byId as [$table, $where]) {
-            while (true) {
+            while (!$b->spent()) {
                 $ids = $where($c->table($table))->orderBy('id')->limit($size)->pluck('id')->all();
                 if ($ids === []) {
                     break;
@@ -661,6 +720,9 @@ final class Rollup
         foreach ($byDay as [$table, $before]) {
             foreach ($c->table($table)->where('day', '<', $before)->distinct()->orderBy('day')->limit(31)
                          ->pluck('day') as $d) {
+                if ($b->spent()) {
+                    break;
+                }
                 $n += $lease->transaction(fn(Connection $c) => $c->table($table)->where('day', Dims::int($d))->delete(),
                     $now);
             }

@@ -13,6 +13,7 @@ use DreamFactory\Core\Statistics\Recorder;
 use DreamFactory\Core\Statistics\SegmentWriter;
 use DreamFactory\Core\Statistics\Sql;
 use Illuminate\Foundation\Http\Events\RequestHandled;
+use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 
 class FlusherTest extends StatsDbTestCase
@@ -21,7 +22,8 @@ class FlusherTest extends StatsDbTestCase
     {
         $dir = $this->nodeDir($key);
 
-        return is_dir($dir) ? array_values(array_diff(scandir($dir), ['.', '..', Flusher::CLAIM_FILE])) : [];
+        // dot files are the node's control files (claim time, run lock, backoff state, log throttle)
+        return is_dir($dir) ? array_values(array_filter(scandir($dir), fn($f) => $f[0] !== '.')) : [];
     }
 
     public function testClosedSegmentIsClaimedStoredAndRemoved()
@@ -341,7 +343,8 @@ class FlusherTest extends StatsDbTestCase
 
         $this->migrate($this->c);
         file_put_contents($this->nodeDir() . '/' . SegmentWriter::DROPPED_FILE, "\0\0\0");
-        $rep = Flusher::run();
+        $this->assertSame('backoff', Flusher::run()['stopped']);     // the node waits after the failure
+        $rep = Flusher::run(null, ['ignore_backoff' => true]);         // an administrator's command does not
         $this->assertSame(3, $rep['dropped']);
         $this->assertSame(20000, $this->sum('stat_bucket', 'n'));
         $this->assertSame(3, (int)$this->c->table('stat_node')->value('dropped_lines'));
@@ -429,29 +432,27 @@ class FlusherTest extends StatsDbTestCase
         $this->assertContains(Recorder::$lastWrite[0], [SegmentWriter::CREATED, SegmentWriter::APPENDED]);
     }
 
-    public function testDatabaseFallbackStoresOneInTwentyScaled()
+    public function testUnwritableBufferDropsAndCountsWithoutUsingTheDatabase()
     {
         Flusher::$early = true;
-        $seed = null;
-        for ($s = 1; $s < 1000; $s++) {
-            mt_srand($s);
-            if (mt_rand(1, Flusher::FALLBACK_RATE) === 1) {
-                $seed = $s;
-                break;
-            }
+        $queries = 0;
+        $this->c->listen(function () use (&$queries) {
+            $queries++;
+        });
+        $dir = $this->nodeDir();
+        @mkdir($dir, 0775, true);
+        $req = Request::create('/api/v2/db/_table/t', 'GET');
+        // no segment can be written (every write fails), but the node directory can hold the counter
+        SegmentWriter::$hooks = ['write' => fn() => false];
+        for ($i = 0; $i < 3; $i++) {
+            Recorder::armForTest();
+            Recorder::onRequestHandled(new RequestHandled($req, new Response('x', 200)));
+            Recorder::onShutdown();
+            $this->assertSame(SegmentWriter::FAILED, Recorder::$lastWrite[0]);
         }
-        $t = time();
-        mt_srand($seed);
-        $this->assertTrue(Flusher::ingestFallback($this->line(['ts' => $t, 'dur_ms' => 5]), $t));
-        $b = (array)$this->c->table('stat_bucket')->first();
-        $this->assertSame(20, (int)$b['n']);
-        $this->assertSame(20, (int)$b['units']);
-        $this->assertSame(LineFormat::FALLBACK_SAMPLED, (int)$b['flags']);
-        $this->assertSame(0, (int)$this->c->table('stat_node')->value('storage_ok'));
-        $this->assertStringStartsWith('fallback-', $this->c->table('stat_segment')->value('name'));
-
-        Flusher::$early = false;
-        $this->assertFalse(Flusher::ingestFallback($this->line(['ts' => $t]), $t));
+        $this->assertSame(0, $queries);
+        $this->assertSame(0, $this->rows('stat_segment'));
+        $this->assertSame(3, SegmentWriter::droppedCount(file_get_contents($dir . '/' . SegmentWriter::DROPPED_FILE)));
     }
 
     public function testRootRunCreatesNoFiles()

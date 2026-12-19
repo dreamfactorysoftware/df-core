@@ -227,21 +227,36 @@ class RecorderTest extends StatsTestCase
         $this->assertSame([], $this->written);
     }
 
-    public function testShutdownForcesDisplayErrorsOffAndNeverThrows()
+    public function testShutdownNeverThrowsAndLeavesTheRequestSettingsAsTheyWere()
     {
         $old = ini_get('display_errors');
+        $abort = ignore_user_abort();
         ini_set('display_errors', '1');
+        ignore_user_abort(false);
         try {
-            Recorder::$sink = function () {
+            $seen = null;
+            Recorder::$sink = function () use (&$seen) {
+                $seen = ini_get('display_errors');
                 throw new \RuntimeException('disk gone');
             };
             $this->app->instance('request', $this->routed('/api/v2/db/_table/t'));
             Recorder::onShutdown();
-            $this->assertSame('0', ini_get('display_errors'));
+            $this->assertSame('0', $seen);                          // off while statistics code runs
+            $this->assertSame('1', ini_get('display_errors'));      // restored for later shutdown work
+            $this->assertSame(0, ignore_user_abort());
             $this->assertSame(1, Recorder::$errors);
         } finally {
             ini_set('display_errors', $old);
+            ignore_user_abort((bool)$abort);
         }
+    }
+
+    public function testRequestHandledListenerNeverThrows()
+    {
+        Recorder::armForTest();
+        Recorder::onRequestHandled(null);
+        Recorder::onRequestHandled(new \stdClass());
+        $this->assertSame(0, Recorder::$errors);
     }
 
     public function testBootSkipWithoutRequestUriLeavesTheDecisionToTheRoute()

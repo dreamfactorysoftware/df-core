@@ -4,6 +4,7 @@ namespace DreamFactory\Core\Tests\Statistics;
 
 require_once __DIR__ . '/StatsClosedTestCase.php';
 
+use DreamFactory\Core\Statistics\Backoff;
 use DreamFactory\Core\Statistics\Canonical;
 use DreamFactory\Core\Statistics\Flusher;
 use DreamFactory\Core\Statistics\Journal;
@@ -165,6 +166,60 @@ class StatsCommandTest extends StatsClosedTestCase
             fn($e) => is_string($e->command) && str_contains($e->command, 'df:stats')))[0];
         $this->assertSame('*/5 * * * *', $e->expression);
         $this->assertFalse($e->withoutOverlapping);
+        // other scheduled tasks never wait for it
+        $this->assertTrue($e->runInBackground);
+    }
+
+    public function testTurnedOffEveryActionExceptStatusDoesNothing()
+    {
+        $t = time() - 3600;
+        $this->segment($t, $this->line(['ts' => $t]) . "\n");
+        $this->setConfig(['df.stats.enabled' => 'disabled']);    // any value other than a "true" turns them off
+        $queries = 0;
+        $this->c->listen(function () use (&$queries) {
+            $queries++;
+        });
+        foreach (['flush', 'rollup', 'verify', 'checkin', 'rekey', 'new-env', 'purge', 'show', 'export'] as $a) {
+            [$code, $out] = $this->stats($a, $a === 'purge' ? ['--confirm' => true] : []);
+            $this->assertSame(0, $code, $a);
+            $this->assertStringContainsString('turned off', $out, $a);
+        }
+        [$code, $out] = $this->stats('rollup', ['--scheduled' => true]);
+        $this->assertSame(0, $code);
+        $this->assertSame(0, $queries);
+        $this->assertSame(0, $this->rows('stat_segment'));
+        $this->assertTrue($this->c->getSchemaBuilder()->hasTable('stat_chain'));
+        [$code, $out] = $this->stats('status');
+        $this->assertSame(0, $code);
+        $this->assertMatchesRegularExpression('/enabled\s*\|\s*no/', $out);
+    }
+
+    public function testScheduledRunRespectsThePauseAndCommandsEndIt()
+    {
+        $t = time() - 3600;
+        $this->segment($t, $this->line(['ts' => $t]) . "\n");
+        Backoff::failed('db', 'db_unavailable');
+        [$code, $out] = $this->stats('status');
+        $this->assertMatchesRegularExpression('/paused \(db\)\s*\|\s*until/', $out);
+        [$code] = $this->stats('rollup', ['--scheduled' => true]);
+        $this->assertSame(0, $code);
+        $this->assertSame(0, $this->rows('stat_segment'));
+        // an administrator's command runs anyway and ends the pause when it works
+        [$code, $out] = $this->stats('rollup');
+        $this->assertSame(0, $code, $out);
+        $this->assertSame(1, $this->rows('stat_segment'));
+        $this->assertNull(Backoff::active('db'));
+    }
+
+    public function testScheduledRunNeverFails()
+    {
+        Flusher::$beforeStore = function () {
+            throw new \Error('broken');
+        };
+        $t = time() - 3600;
+        $this->segment($t, $this->line(['ts' => $t]) . "\n");
+        [$code] = $this->stats('rollup', ['--scheduled' => true]);
+        $this->assertSame(0, $code);
     }
 
     public function testFacadeReadsIncludeTheCurrentSegment()

@@ -2,12 +2,14 @@
 
 namespace DreamFactory\Core\Commands;
 
+use DreamFactory\Core\Statistics\Backoff;
 use DreamFactory\Core\Statistics\Budget;
 use DreamFactory\Core\Statistics\Canonical;
 use DreamFactory\Core\Statistics\Checkin;
 use DreamFactory\Core\Statistics\Config;
 use DreamFactory\Core\Statistics\Dims;
 use DreamFactory\Core\Statistics\Flusher;
+use DreamFactory\Core\Statistics\Guard;
 use DreamFactory\Core\Statistics\Journal;
 use DreamFactory\Core\Statistics\Keys;
 use DreamFactory\Core\Statistics\Lease;
@@ -23,8 +25,12 @@ use Illuminate\Console\Command;
 /**
  * php artisan df:stats {action}: request statistics for administrators and licence reports.
  *
- * Run as root on a storage tree owned by the web server user, the command logs to stderr and creates no files, so it
- * never leaves files the web server cannot open later.
+ * Run as root on a storage tree owned by the web server user, the command logs to stderr and creates no new
+ * directories, so it never leaves files the web server cannot open later.
+ *
+ * With DF_STATS_ENABLED=false every action except status returns at once and does nothing. The scheduler entry
+ * (--scheduled) works within fixed time limits, respects the node's backoff after failures and always exits 0; the
+ * actions an administrator runs ignore the backoff and clear it when they work.
  */
 class Stats extends Command
 {
@@ -55,6 +61,12 @@ class Stats extends Command
 
     protected $description = 'Request statistics for administrators and licence reports';
 
+    /** Seconds after which a --scheduled run ends itself (the scheduler starts the next one 5 minutes later). */
+    public const SCHEDULED_LIMIT = 240;
+    /** Budgets of a --scheduled run, in milliseconds. */
+    public const SCHEDULED_FLUSH_MS = 20000;
+    public const SCHEDULED_ROLLUP_MS = 60000;
+
     public function handle()
     {
         $action = (string)$this->argument('action');
@@ -63,13 +75,53 @@ class Stats extends Command
 
             return 2;
         }
-        $this->guardRoot();
+        $scheduled = (bool)$this->option('scheduled');
         try {
+            if ($action !== 'status' && !Config::enabled()) {
+                $this->line('Request statistics are turned off (DF_STATS_ENABLED=false); nothing was done.');
+
+                return 0;
+            }
+            $this->guardRoot();
+            if (in_array(trim((string)@ini_get('memory_limit')), ['-1', ''], true)) {
+                @ini_set('memory_limit', '1G');
+            }
+            if ($scheduled) {
+                $this->limitRunTime();
+            }
             $method = 'do' . str_replace(' ', '', ucwords(str_replace('-', ' ', $action)));
 
             return (int)$this->$method();
+        } catch (\Throwable $e) {
+            if ($scheduled) {
+                Guard::caught('scheduled', $e);
+
+                return 0;
+            }
+            $this->error('Stopped: ' . $this->short($e));
+
+            return 1;
         } finally {
             Sql::purge();
+        }
+    }
+
+    /** A scheduled run ends itself after SCHEDULED_LIMIT seconds, whatever it waits on (where pcntl is available). */
+    private function limitRunTime(): void
+    {
+        if (!function_exists('pcntl_alarm') || !function_exists('pcntl_signal') ||
+            !function_exists('pcntl_async_signals') || !defined('SIGALRM')) {
+            return;
+        }
+        try {
+            pcntl_async_signals(true);
+            pcntl_signal(SIGALRM, function () {
+                Guard::log('scheduled-limit', 'Request statistics: the scheduled run reached its ' .
+                    self::SCHEDULED_LIMIT . ' s limit and ended; it continues with the next run.');
+                exit(0);
+            });
+            pcntl_alarm(self::SCHEDULED_LIMIT);
+        } catch (\Throwable $e) {
         }
     }
 
@@ -83,8 +135,8 @@ class Stats extends Command
             $parts[] = 'this node cannot write ' . $st['path'] . ' or the temp directory';
         }
         if ($st['unwritable_nodes'] > 0) {
-            $parts[] = $st['unwritable_nodes'] . ' node(s) without a writable buffer directory, requests sampled' .
-                ' into the database';
+            $parts[] = $st['unwritable_nodes'] . ' node(s) without a writable buffer directory (requests there are' .
+                ' counted as dropped)';
         }
 
         return $parts === [] ? 'ok' : implode('; ', $parts);
@@ -139,10 +191,15 @@ class Stats extends Command
                     ($tick ? ', last tick ' . gmdate('Y-m-d H:i:s', $tick) . 'Z' : '')];
             }
         }
+        foreach (Backoff::status() as $ch => $b) {
+            $rows[] = ['paused (' . $ch . ')', $b['active'] ?
+                'until ' . $b['until'] . ' after ' . $b['failures'] . ' failure(s), last: ' . $b['reason'] :
+                'no; last failure ' . $b['reason'] . ', retried after ' . $b['until']];
+        }
         try {
             $c = Sql::connection();
-            if (!Sql::ready($c)) {
-                $rows[] = ['database', 'tables missing (run php artisan migrate)'];
+            if (Sql::check($c) !== 'ok') {
+                $rows[] = ['database', 'tables missing (run php artisan df:stats install)'];
             } else {
                 $lease = (array)$c->table('stat_state')->where('name', Lease::NAME)->first();
                 $last = Dims::int(Sql::state($c, 'rollup:last_ok_at'));
@@ -227,7 +284,8 @@ class Stats extends Command
 
     protected function doFlush(): int
     {
-        $rep = Flusher::run(Budget::unlimited(), ['all' => (bool)$this->option('all'), 'force' => true]);
+        $rep = Flusher::run(Budget::unlimited(), ['all' => (bool)$this->option('all'), 'force' => true,
+            'ignore_backoff' => true, 'lock_required' => false, 'lock_wait' => 10]);
         $this->printReport($rep);
         if ($rep['stopped'] !== null) {
             $this->warn('Stopped: ' . $rep['stopped'] . ' (the buffered requests stay for the next run).');
@@ -238,10 +296,13 @@ class Stats extends Command
 
     protected function doRollup(): int
     {
-        $flush = Flusher::run(Budget::unlimited(), ['force' => true]);
-        $rep = Rollup::maybeRun(Budget::unlimited(), ['force' => (bool)$this->option('force') ||
-            !$this->option('scheduled')]);
-        if ($this->option('scheduled')) {
+        $scheduled = (bool)$this->option('scheduled');
+        $manual = ['ignore_backoff' => !$scheduled, 'lock_required' => false, 'lock_wait' => $scheduled ? 0 : 10];
+        $flush = Flusher::run($scheduled ? new Budget(self::SCHEDULED_FLUSH_MS) : Budget::unlimited(),
+            ['force' => true] + $manual);
+        $rep = Rollup::maybeRun($scheduled ? new Budget(self::SCHEDULED_ROLLUP_MS) : Budget::unlimited(),
+            ['force' => (bool)$this->option('force') || !$scheduled] + $manual);
+        if ($scheduled && $rep !== null && Backoff::active('db') === null) {
             try {
                 Sql::setState(Sql::connection(), 'schedule:last_at', (string)time());
             } catch (\Throwable $e) {
@@ -250,7 +311,8 @@ class Stats extends Command
         $this->printReport(['flush' => $flush['segments'] . ' segment(s), ' . $flush['lines'] . ' line(s)' .
             ($flush['stopped'] ? ' (' . $flush['stopped'] . ')' : '')]);
         if ($rep === null) {
-            $this->line('Rollup not run: another runner holds the lease, it is not due, or the tables are missing.');
+            $this->line('Rollup not run: another runner holds the lease, it is not due, the tables are missing or the ' .
+                'database is paused after failures (see df:stats status).');
 
             return 0;
         }

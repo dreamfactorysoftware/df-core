@@ -2,11 +2,16 @@
 
 namespace DreamFactory\Core\Tests\Statistics;
 
+use DreamFactory\Core\Statistics\Backoff;
 use DreamFactory\Core\Statistics\Config;
+use DreamFactory\Core\Statistics\Guard;
 use DreamFactory\Core\Statistics\InternalHop;
+use DreamFactory\Core\Statistics\NodeFiles;
 use DreamFactory\Core\Statistics\NodeIdentity;
 use DreamFactory\Core\Statistics\Recorder;
+use DreamFactory\Core\Statistics\RunLock;
 use DreamFactory\Core\Statistics\SegmentWriter;
+use DreamFactory\Core\Statistics\Sql;
 use DreamFactory\Core\Statistics\StatContext;
 use DreamFactory\Core\Testing\TestCase;
 use DreamFactory\Core\Utility\TraceId;
@@ -34,7 +39,6 @@ abstract class StatsTestCase extends TestCase
 
     public function tearDown(): void
     {
-        set_time_limit(0);   // request-path runs set a time limit for the rest of the process
         $this->resetStatics();
         $this->rmrf($this->dir);
         parent::tearDown();
@@ -56,6 +60,11 @@ abstract class StatsTestCase extends TestCase
         NodeIdentity::reset();
         TraceId::reset();
         SegmentWriter::$hooks = null;
+        RunLock::reset();
+        Sql::reset();
+        NodeFiles::reset();
+        Backoff::reset();
+        Guard::reset();
     }
 
     protected function rmrf(string $path): void

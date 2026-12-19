@@ -4,6 +4,7 @@ namespace DreamFactory\Core\Tests\Statistics;
 
 require_once __DIR__ . '/StatsDbTestCase.php';
 
+use DreamFactory\Core\Statistics\Backoff;
 use DreamFactory\Core\Statistics\Flusher;
 use DreamFactory\Core\Statistics\SegmentWriter;
 use DreamFactory\Core\Statistics\Tick;
@@ -76,10 +77,31 @@ class TickTest extends StatsDbTestCase
         // IIS FastCGI
         $this->assertSame(['10.0.0.6', 8080], Tick::target(['LOCAL_ADDR' => '10.0.0.6', 'SERVER_PORT' => '8080']));
         $this->assertSame(['127.0.0.1', 8080], Tick::target(['SERVER_PORT' => '8080']));
-        $this->setConfig(['df.stats.internal_base_url' => 'http://df-internal:8081']);
-        $this->assertSame(['df-internal', 8081], Tick::target(['SERVER_PORT' => '8080']));
-        $this->setConfig(['df.stats.internal_base_url' => 'https://df-internal']);
+        $this->setConfig(['df.stats.internal_base_url' => 'http://10.1.2.3:8081']);
+        $this->assertSame(['10.1.2.3', 8081], Tick::target(['SERVER_PORT' => '8080']));
+        $this->setConfig(['df.stats.internal_base_url' => 'http://[fd00::5]:8081']);
+        $this->assertSame(['fd00::5', 8081], Tick::target(['SERVER_PORT' => '8080']));
+        $this->setConfig(['df.stats.internal_base_url' => 'https://10.1.2.3']);
         $this->assertSame(['127.0.0.1', 8080], Tick::target(['SERVER_PORT' => '8080']));
+    }
+
+    public function testTickNeverLooksUpAHostName()
+    {
+        // a host name could wait on DNS while the client waits: only IP addresses are used
+        $this->setConfig(['df.stats.internal_base_url' => 'http://df-internal:8081']);
+        $this->assertSame(['127.0.0.1', 8080], Tick::target(['SERVER_PORT' => '8080']));
+        $sent = [];
+        Tick::$sender = function (string $address) use (&$sent) {
+            $sent[] = $address;
+        };
+        $_SERVER['SERVER_ADDR'] = 'web-1.internal';
+        $_SERVER['SERVER_PORT'] = '80';
+        try {
+            $this->assertFalse(Tick::spawn('202612191200'));
+            $this->assertSame([], $sent);
+        } finally {
+            unset($_SERVER['SERVER_ADDR'], $_SERVER['SERVER_PORT']);
+        }
     }
 
     public function testHandlerRejectsBadHeadersAndRunsTheFlushOtherwise()
@@ -104,7 +126,7 @@ class TickTest extends StatsDbTestCase
         $this->assertSame([Tick::class, 'handle'], [$route->getControllerClass(), $route->getActionMethod()]);
     }
 
-    public function testNonEarlyFinishSapiSpawnsATickAndFallsBackWhenTicksFail()
+    public function testNonEarlyFinishSapiOnlySpawnsATickEvenWhenTicksFail()
     {
         Flusher::$early = false;
         $sent = 0;
@@ -113,16 +135,35 @@ class TickTest extends StatsDbTestCase
         Tick::$sender = function () use (&$sent) {
             $sent++;
         };
+        $queries = 0;
+        $this->c->listen(function () use (&$queries) {
+            $queries++;
+        });
         $t = time() - 3600;
         $this->segment($t, $this->line(['ts' => $t]));
         $dir = $this->nodeDir();
         Flusher::onSegmentCreated($dir, gmdate('YmdHi') . '.seg', time());
         $this->assertSame(1, $sent);
-        $this->assertSame(0, $this->rows('stat_bucket'));          // ticks are trusted for 15 minutes
-        touch($dir . '/' . Flusher::TICK_FILE, time() - Tick::STALE_AFTER - 1);
+        // no tick has worked for a long time: the client's request still does no database work
+        touch($dir . '/' . Flusher::TICK_FILE, time() - 86400);
         Flusher::onSegmentCreated($dir, gmdate('YmdHi') . '.seg', time());
-        $this->assertSame(1, $this->rows('stat_hour'));            // stored and folded on the request
-        $this->assertSame(0, $this->rows('stat_bucket'));
+        $this->assertSame(2, $sent);
+        $this->assertSame(0, $queries);
+        $this->assertSame(0, $this->rows('stat_segment'));
+    }
+
+    public function testNoTickWhileTheDatabaseIsPaused()
+    {
+        Flusher::$early = false;
+        $sent = 0;
+        $_SERVER['SERVER_ADDR'] = '127.0.0.1';
+        $_SERVER['SERVER_PORT'] = '80';
+        Tick::$sender = function () use (&$sent) {
+            $sent++;
+        };
+        Backoff::failed('db', 'db_unavailable');
+        Flusher::onSegmentCreated($this->nodeDir(), gmdate('YmdHi') . '.seg', time());
+        $this->assertSame(0, $sent);
     }
 
     public function testEarlyFinishSapiStoresAndRollsUpOnTheRequest()

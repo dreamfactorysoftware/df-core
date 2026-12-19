@@ -10,8 +10,9 @@ namespace DreamFactory\Core\Statistics;
  * (60 s where the SAPI finishes the response early, 300 s otherwise). A segment that reaches 4 MB continues in
  * <name>-1.seg ... <name>-15.seg. When the configured root cannot be written, a directory under the system temp
  * directory is used instead. While the flusher's backlog marker (.full) exists, no new segment is started and each
- * request adds one byte to the "dropped" file instead; at most once a minute such a request also asks the caller to
- * start flush work (DROPPED_FLUSH), which is what removes the marker once the backlog is back under the cap.
+ * request is counted in the "dropped" file instead (bounded, see countDrop()); at most once a minute such a request
+ * also asks the caller to start flush work (DROPPED_FLUSH), which is what removes the marker once the backlog is back
+ * under the cap.
  *
  * The append itself is Recorder::append() (the request path loads only the Recorder); this class holds the parts
  * used elsewhere and on rare paths.
@@ -32,8 +33,14 @@ final class SegmentWriter
 
     /** Name of the marker file the flusher writes when the node directory exceeds the backlog cap. */
     public const FULL_MARKER = Recorder::FULL_MARKER;
-    /** File that receives one byte per request not recorded while the marker exists. */
+    /** File that counts requests not recorded (while the marker exists, or when nothing could be written). */
     public const DROPPED_FILE = Recorder::DROPPED_FILE;
+    /** Size of the "dropped" file up to which every request adds one byte. */
+    public const DROPPED_EXACT = 1048576;
+    /** Size of the "dropped" file from which nothing more is added. */
+    public const DROPPED_SATURATED = 2097152;
+    /** Requests one byte "\1" stands for. */
+    public const DROPPED_WEIGHT = 1024;
 
     /**
      * Test hooks: 'after_open' => fn(string $file) called between fopen and flock; 'lock' => fn($fh): bool replaces
@@ -74,6 +81,72 @@ final class SegmentWriter
             substr(sha1(Recorder::basePath()), 0, 8);
     }
 
+    /** Roots that may hold this node's files, in order of preference. */
+    public static function usableRoots(): array
+    {
+        return self::roots();
+    }
+
+    /**
+     * A request's lines could not be written anywhere: count one dropped request in the first node directory that
+     * takes it (none when the file system refuses everything).
+     */
+    public static function countFailed(): void
+    {
+        try {
+            $key = Recorder::nodeKey();
+            foreach (self::usableRoots() as $root) {
+                $dir = $root . DIRECTORY_SEPARATOR . $key;
+                if (@is_dir($dir) && self::countDrop($dir, 1)) {
+                    return;
+                }
+            }
+        } catch (\Throwable $e) {
+        }
+    }
+
+    /**
+     * Adds $n dropped requests to the node directory's "dropped" file, which stays small: each byte "\0" counts one
+     * request until the file reaches 1 MB, then one request in 1024 adds a byte "\1" that counts 1024, and from 2 MB
+     * on nothing is added (the count is then a lower bound). Returns false when the file cannot be written.
+     */
+    public static function countDrop(string $dir, int $n = 1): bool
+    {
+        $file = $dir . DIRECTORY_SEPARATOR . self::DROPPED_FILE;
+        clearstatcache(true, $file);
+        $size = @filesize($file);
+        $size = $size === false ? 0 : $size;
+        if ($size >= self::DROPPED_SATURATED) {
+            return true;
+        }
+        if ($size < self::DROPPED_EXACT) {
+            $bytes = str_repeat("\0", min($n, self::DROPPED_EXACT - $size));
+        } else {
+            $bytes = '';
+            for ($i = 0; $i < $n; $i++) {
+                if (mt_rand(1, self::DROPPED_WEIGHT) === 1) {
+                    $bytes .= "\1";
+                }
+            }
+            if ($bytes === '') {
+                return true;
+            }
+        }
+        $existed = $size > 0 || @is_file($file);
+        $ok = @file_put_contents($file, $bytes, FILE_APPEND) !== false;
+        if ($ok && !$existed) {
+            NodeFiles::giveToDirOwner($file);
+        }
+
+        return $ok;
+    }
+
+    /** Requests counted by the content of a "dropped" file (see countDrop()). */
+    public static function droppedCount(string $content): int
+    {
+        return substr_count($content, "\0") + self::DROPPED_WEIGHT * substr_count($content, "\1");
+    }
+
     /**
      * A new segment would start while the backlog marker exists: remove the empty file just opened (handle $fh,
      * locked or not) and count the request in the "dropped" file instead.
@@ -89,8 +162,7 @@ final class SegmentWriter
             @flock($fh, LOCK_UN);
         }
         @fclose($fh);
-        $ok = @file_put_contents($dir . DIRECTORY_SEPARATOR . self::DROPPED_FILE, "\0", FILE_APPEND);
-        if ($ok === false) {
+        if (!self::countDrop($dir, 1)) {
             return [self::FAILED, $dir, ''];
         }
 

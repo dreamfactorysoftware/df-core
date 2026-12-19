@@ -11,15 +11,27 @@ use Illuminate\Support\Facades\DB;
  *
  * All statistics work uses its own connection, 'df_stats', cloned at runtime from the default connection's
  * configuration. An open transaction on the default connection (left by the request) therefore never turns this work
- * into a savepoint that is later rolled back. The connection waits at most two seconds for a lock and is closed again
- * after each run (purge()).
+ * into a savepoint that is later rolled back. The connection is opened once per run (no automatic reconnect), always
+ * on the write server of a read/write split, and is closed again after the run (purge()). Every wait is bounded:
+ * - connecting: CONNECT_TIMEOUT seconds (MySQL/MariaDB and PostgreSQL connect timeout, SQL Server login timeout);
+ * - answers from the server: timeout() seconds (MySQL/MariaDB: client read timeout, including the handshake;
+ *   MySQL: max_execution_time for reads; MariaDB: max_statement_time; PostgreSQL: statement_timeout; SQL Server:
+ *   query timeout);
+ * - locks: LOCK_WAIT_MS (row locks, and on MySQL/MariaDB also table, metadata and global read locks; SQLite: busy
+ *   timeout of this connection only).
  */
 final class Sql
 {
     public const CONNECTION = 'df_stats';
     public const LOCK_WAIT_MS = 2000;
     /** Seconds to wait for a connection on the dedicated statistics connection. */
-    public const CONNECT_TIMEOUT = 5;
+    public const CONNECT_TIMEOUT = 3;
+    /** Seconds a statement may take in a web worker (after the response, the tick, an administrator's read refresh). */
+    public const TIMEOUT_WEB = 5;
+    /** Seconds a statement may take in a console process (df:stats, the scheduler entry). */
+    public const TIMEOUT_CONSOLE = 30;
+    /** Statistics rows waiting to be folded above which the flusher stops moving files into the database. */
+    public static int $stagingCap = 500000;
     /** Largest IN list and id list per statement. */
     public const IN_MAX = 1000;
 
@@ -31,6 +43,9 @@ final class Sql
     /** Testing hook: use this existing connection as it is and never purge it. */
     public static ?string $fixed = null;
 
+    /** Statement timeout in seconds for connections opened from now on (0: by context, see timeout()). */
+    public static int $timeout = 0;
+
     private static bool $configured = false;
 
     public static function name(): string
@@ -38,26 +53,86 @@ final class Sql
         return self::$fixed ?? self::CONNECTION;
     }
 
+    /**
+     * The dedicated statistics connection, connected. Throws when the database cannot be reached; the next call
+     * tries again from scratch.
+     */
     public static function connection(): Connection
     {
         if (self::$fixed !== null) {
             return DB::connection(self::$fixed);
         }
-        if (!self::$configured) {
-            $default = (string)config('database.default');
-            $cfg = config('database.connections.' . $default);
-            if (!is_array($cfg)) {
-                throw new \RuntimeException('No default database connection is configured.');
-            }
-            config(['database.connections.' . self::CONNECTION => self::withConnectTimeout($cfg)]);
-            self::$configured = true;
+        if (self::$configured) {
+            return DB::connection(self::CONNECTION);
+        }
+        $default = (string)config('database.default');
+        $cfg = config('database.connections.' . $default);
+        if (!is_array($cfg)) {
+            throw new \RuntimeException('No default database connection is configured.');
+        }
+        try {
+            DB::purge(self::CONNECTION);
+        } catch (\Throwable $e) {
+        }
+        config(['database.connections.' . self::CONNECTION => self::prepare($cfg)]);
+        self::$configured = true;
+        try {
             $c = DB::connection(self::CONNECTION);
-            self::setLockTimeout($c);
+            // one connection per run: a lost connection ends the run instead of being re-established
+            $c->setReconnector(function () {
+                throw new \RuntimeException('Lost connection to the statistics database; it is not re-established ' .
+                    'within a run.');
+            });
+            self::open($c);
+            self::setLimits($c);
 
             return $c;
+        } catch (\Throwable $e) {
+            self::purge();
+            throw $e;
+        }
+    }
+
+    /** Statement timeout in seconds: $timeout when set, else TIMEOUT_CONSOLE in the console and TIMEOUT_WEB otherwise. */
+    public static function timeout(): int
+    {
+        if (self::$timeout > 0) {
+            return self::$timeout;
         }
 
-        return DB::connection(self::CONNECTION);
+        return PHP_SAPI === 'cli' ? self::TIMEOUT_CONSOLE : self::TIMEOUT_WEB;
+    }
+
+    /** Runs $fn with connections opened inside it using a statement timeout of $seconds. */
+    public static function withTimeout(int $seconds, callable $fn): mixed
+    {
+        $prev = self::$timeout;
+        self::$timeout = $seconds;
+        try {
+            return $fn();
+        } finally {
+            self::$timeout = $prev;
+        }
+    }
+
+    /**
+     * Configuration of the dedicated connection: the write server of a read/write split (reads right after writes
+     * must see them), a short connect timeout unless one is configured.
+     */
+    public static function prepare(array $cfg): array
+    {
+        if (array_key_exists('read', $cfg) || array_key_exists('write', $cfg)) {
+            $w = $cfg['write'] ?? [];
+            if (is_array($w) && isset($w[0]) && is_array($w[0])) {
+                $w = $w[0];
+            }
+            unset($cfg['read'], $cfg['write'], $cfg['sticky']);
+            if (is_array($w)) {
+                $cfg = array_merge($cfg, $w);
+            }
+        }
+
+        return self::withConnectTimeout($cfg);
     }
 
     /**
@@ -80,6 +155,29 @@ final class Sql
         return $cfg;
     }
 
+    /**
+     * Connects now. On MySQL/MariaDB the client read timeout (mysqlnd.net_read_timeout, read when connecting) is set to
+     * timeout() for this connection only and restored right after, so neither the handshake nor a later answer can
+     * hold the process longer.
+     */
+    private static function open(Connection $c): void
+    {
+        $prev = false;
+        if (in_array($c->getDriverName(), ['mysql', 'mariadb'], true) && function_exists('ini_get')) {
+            $prev = @ini_get('mysqlnd.net_read_timeout');
+            if ($prev !== false) {
+                @ini_set('mysqlnd.net_read_timeout', (string)self::timeout());
+            }
+        }
+        try {
+            $c->getPdo();
+        } finally {
+            if ($prev !== false) {
+                @ini_set('mysqlnd.net_read_timeout', (string)$prev);
+            }
+        }
+    }
+
     /** Closes the dedicated connection (one connect per run). */
     public static function purge(): void
     {
@@ -95,28 +193,60 @@ final class Sql
         self::$configured = false;
     }
 
-    public static function setLockTimeout(Connection $c): void
+    /** Session limits of the dedicated connection (see the class description). A refused setting keeps the default. */
+    public static function setLimits(Connection $c): void
     {
         $ms = self::LOCK_WAIT_MS;
-        try {
-            switch ($c->getDriverName()) {
-                case 'mysql':
-                case 'mariadb':
-                    $c->statement('SET SESSION innodb_lock_wait_timeout = ' . max(1, intdiv($ms, 1000)));
-                    break;
-                case 'pgsql':
-                    $c->statement("SET lock_timeout = '" . $ms . "ms'");
-                    break;
-                case 'sqlsrv':
-                    $c->statement('SET LOCK_TIMEOUT ' . $ms);
-                    break;
-                case 'sqlite':
-                    $c->statement('PRAGMA busy_timeout = ' . $ms);
-                    break;
+        $sec = max(1, intdiv($ms, 1000));
+        $stmt = self::timeout();
+        $try = function (string $sql) use ($c): bool {
+            try {
+                $c->statement($sql);
+
+                return true;
+            } catch (\Throwable $e) {
+                return false;
             }
-        } catch (\Throwable $e) {
-            // a server that refuses the setting keeps its own default
+        };
+        switch ($c->getDriverName()) {
+            case 'mysql':
+            case 'mariadb':
+                if (!$try('SET SESSION innodb_lock_wait_timeout = ' . $sec . ', lock_wait_timeout = ' . $sec)) {
+                    $try('SET SESSION innodb_lock_wait_timeout = ' . $sec);
+                }
+                $maria = false;
+                try {
+                    $maria = stripos((string)$c->getPdo()->getAttribute(\PDO::ATTR_SERVER_VERSION), 'mariadb') !== false;
+                } catch (\Throwable $e) {
+                }
+                $try($maria ? 'SET SESSION max_statement_time = ' . $stmt :
+                    'SET SESSION max_execution_time = ' . ($stmt * 1000));
+                break;
+            case 'pgsql':
+                $try("SET lock_timeout = '" . $ms . "ms'");
+                $try("SET statement_timeout = '" . ($stmt * 1000) . "ms'");
+                break;
+            case 'sqlsrv':
+                $try('SET LOCK_TIMEOUT ' . $ms);
+                if (defined('PDO::SQLSRV_ATTR_QUERY_TIMEOUT')) {
+                    try {
+                        $c->getPdo()->setAttribute(constant('PDO::SQLSRV_ATTR_QUERY_TIMEOUT'), $stmt);
+                    } catch (\Throwable $e) {
+                    }
+                }
+                break;
+            case 'sqlite':
+                $try('PRAGMA busy_timeout = ' . $ms);
+                // large enough that a statistics transaction does not spill to an exclusive lock early
+                $try('PRAGMA cache_size = -16384');
+                break;
         }
+    }
+
+    /** Lock timeout only (kept for callers that set up a connection themselves). */
+    public static function setLockTimeout(Connection $c): void
+    {
+        self::setLimits($c);
     }
 
     public static function driver(?Connection $c = null): string
@@ -126,15 +256,56 @@ final class Sql
         return $d === 'mariadb' ? 'mysql' : $d;
     }
 
-    /** True when every statistics table exists (one schema query). */
-    public static function ready(?Connection $c = null): bool
+    /**
+     * 'ok' when the statistics tables exist, 'missing' when they do not. Throws when the database cannot be asked.
+     */
+    public static function check(?Connection $c = null): string
     {
         $c ??= self::connection();
+        $schema = $c->getSchemaBuilder();
+
+        return ($schema->hasTable('stat_state') && $schema->hasTable('stat_bucket')) ? 'ok' : 'missing';
+    }
+
+    /** True when the statistics tables exist; false also when the database cannot be asked. */
+    public static function ready(?Connection $c = null): bool
+    {
         try {
-            return $c->getSchemaBuilder()->hasTable('stat_state') && $c->getSchemaBuilder()->hasTable('stat_bucket');
+            return self::check($c) === 'ok';
         } catch (\Throwable $e) {
             return false;
         }
+    }
+
+    /** True for "this table does not exist" on any driver. */
+    public static function isMissingTable(\Throwable $e): bool
+    {
+        $info = ($e instanceof \PDOException) ? ($e->errorInfo ?? null) : null;
+        $state = is_array($info) ? (string)($info[0] ?? '') : (string)$e->getCode();
+        if (in_array($state, ['42S02', '42P01'], true)) {
+            return true;
+        }
+        $m = strtolower($e->getMessage());
+
+        return str_contains($m, 'no such table') || str_contains($m, 'invalid object name') ||
+            str_contains($m, "doesn't exist") || str_contains($m, 'does not exist');
+    }
+
+    /**
+     * Rows waiting to be folded, estimated from the id range of the staging tables (two index lookups each, no
+     * count): never below the real number.
+     */
+    public static function stagedEstimate(Connection $c): int
+    {
+        $n = 0;
+        foreach (['stat_bucket', 'stat_hop'] as $t) {
+            $max = $c->table($t)->max('id');
+            if ($max !== null) {
+                $n += Dims::int($max) - Dims::int($c->table($t)->min('id')) + 1;
+            }
+        }
+
+        return $n;
     }
 
     /** Rows per multi-row statement for $cols columns: below every driver's bound-parameter limit. */
@@ -384,5 +555,7 @@ final class Sql
     {
         self::purge();
         self::$fixed = null;
+        self::$timeout = 0;
+        self::$stagingCap = 500000;
     }
 }

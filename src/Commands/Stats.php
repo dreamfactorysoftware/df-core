@@ -19,6 +19,7 @@ use DreamFactory\Core\Statistics\Rollup;
 use DreamFactory\Core\Statistics\SegmentWriter;
 use DreamFactory\Core\Statistics\Sql;
 use DreamFactory\Core\Statistics\Statistics;
+use DreamFactory\Core\Statistics\Tables;
 use DreamFactory\Core\Statistics\Verifier;
 use Illuminate\Console\Command;
 
@@ -36,11 +37,11 @@ class Stats extends Command
 {
     public const ACTIONS = [
         'show', 'status', 'flush', 'rollup', 'export', 'attest', 'ack', 'verify', 'rebuild', 'checkin', 'rekey',
-        'new-env', 'purge',
+        'new-env', 'purge', 'install', 'repair',
     ];
 
     protected $signature = 'df:stats
-                            {action=status : show, status, flush, rollup, export, attest, ack, verify, rebuild, checkin, rekey, new-env or purge}
+                            {action=status : show, status, flush, rollup, export, attest, ack, verify, rebuild, checkin, rekey, new-env, purge, install or repair}
                             {--from= : First day (YYYY-MM-DD)}
                             {--to= : Last day (YYYY-MM-DD)}
                             {--month= : Month (YYYY-MM)}
@@ -221,6 +222,36 @@ class Stats extends Command
         $this->table(['', ''], $rows);
 
         return 0;
+    }
+
+    /** Creates the statistics tables that are missing and adds missing keys (also: repair). */
+    protected function doInstall(): int
+    {
+        $rep = Tables::install(Sql::connection());
+        $rows = [];
+        foreach ($rep['tables'] as $t => $what) {
+            $rows[] = [$t, $what . (isset($rep['errors'][$t]) ? ': ' . $rep['errors'][$t] : '')];
+        }
+        foreach ($rep['errors'] as $what => $msg) {
+            if (!isset($rep['tables'][$what])) {
+                $rows[] = [$what, 'failed: ' . $msg];
+            }
+        }
+        $this->table(['', ''], $rows);
+        if (!$rep['complete']) {
+            $this->error('The statistics tables are not complete; requests stay in the buffer files meanwhile.');
+
+            return 1;
+        }
+        Backoff::succeeded('db');
+        $this->info('The statistics tables are complete.');
+
+        return 0;
+    }
+
+    protected function doRepair(): int
+    {
+        return $this->doInstall();
     }
 
     protected function doShow(): int
@@ -556,7 +587,7 @@ class Stats extends Command
     {
         $c = Sql::connection();
         if (!Sql::ready($c)) {
-            $this->error('The statistics tables are missing (run php artisan migrate).');
+            $this->error('The statistics tables are missing (run php artisan df:stats install).');
 
             return null;
         }

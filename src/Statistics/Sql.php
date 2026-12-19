@@ -30,6 +30,8 @@ final class Sql
     public const TIMEOUT_WEB = 5;
     /** Seconds a statement may take in a console process (df:stats, the scheduler entry). */
     public const TIMEOUT_CONSOLE = 30;
+    /** stat_state row that says the tables are complete (written by Tables::install()). */
+    public const SCHEMA_STATE = 'schema:version';
     /** Statistics rows waiting to be folded above which the flusher stops moving files into the database. */
     public static int $stagingCap = 500000;
     /** Largest IN list and id list per statement. */
@@ -257,17 +259,25 @@ final class Sql
     }
 
     /**
-     * 'ok' when the statistics tables exist, 'missing' when they do not. Throws when the database cannot be asked.
+     * 'ok' when the statistics tables are installed completely, 'missing' when they are not (or not completely: see
+     * Tables::install()). Throws when the database cannot be asked. One query.
      */
     public static function check(?Connection $c = null): string
     {
         $c ??= self::connection();
-        $schema = $c->getSchemaBuilder();
+        try {
+            $v = $c->table('stat_state')->where('name', self::SCHEMA_STATE)->value('value');
+        } catch (QueryException $e) {
+            if (self::isMissingTable($e)) {
+                return 'missing';
+            }
+            throw $e;
+        }
 
-        return ($schema->hasTable('stat_state') && $schema->hasTable('stat_bucket')) ? 'ok' : 'missing';
+        return ((string)$v) === Tables::VERSION ? 'ok' : 'missing';
     }
 
-    /** True when the statistics tables exist; false also when the database cannot be asked. */
+    /** True when the statistics tables are installed completely; false also when the database cannot be asked. */
     public static function ready(?Connection $c = null): bool
     {
         try {

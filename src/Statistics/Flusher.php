@@ -115,6 +115,16 @@ final class Flusher
         return $rep;
     }
 
+    /** Why a run stopped on $e: tables_missing, db_busy (lock waits, timeouts, lost connections) or error. */
+    private static function stopReason(\Throwable $e): string
+    {
+        if (Sql::isMissingTable($e)) {
+            return 'tables_missing';
+        }
+
+        return Sql::isTransient($e) ? 'db_busy' : 'error';
+    }
+
     /** run() while holding the node's run lock. */
     private static function runLocked(Budget $b, array $opts, int $now, string $myKey, bool $noFiles, array $rep): array
     {
@@ -183,7 +193,7 @@ final class Flusher
             $skew = $now - Sql::dbEpoch($c);
             $myId = self::nodeId($c, $myKey, $now, true, $skew);
         } catch (\Throwable $e) {
-            $rep['stopped'] = Sql::isTransient($e) ? 'db_busy' : 'error';
+            $rep['stopped'] = self::stopReason($e);
             $rep['exception'] = $e;
 
             return $rep;
@@ -216,7 +226,7 @@ final class Flusher
                 self::bumpNode($c, $myId, $counters);
             }
         } catch (\Throwable $e) {
-            $rep['stopped'] = Sql::isTransient($e) ? 'db_busy' : 'error';
+            $rep['stopped'] = self::stopReason($e);
             $rep['exception'] = $e;
         }
         self::enforceCap($myKey, $noFiles);
@@ -631,7 +641,7 @@ final class Flusher
                 }
             } catch (\Throwable $e) {
                 if (Sql::isTransient($e)) {
-                    $rep['stopped'] = 'db_busy';
+                    $rep['stopped'] = self::stopReason($e);
 
                     return;
                 }
@@ -642,7 +652,7 @@ final class Flusher
                             self::done($p[0], $dir, $p[1], $held);
                         } catch (\Throwable $e2) {
                             if (Sql::isTransient($e2)) {
-                                $rep['stopped'] = 'db_busy';
+                                $rep['stopped'] = self::stopReason($e2);
 
                                 return;
                             }

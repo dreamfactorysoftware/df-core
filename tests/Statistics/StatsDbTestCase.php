@@ -5,6 +5,7 @@ namespace DreamFactory\Core\Tests\Statistics;
 require_once __DIR__ . '/StatsTestCase.php';
 
 use DreamFactory\Core\Statistics\ConsoleSink;
+use DreamFactory\Core\Statistics\DayFacts;
 use DreamFactory\Core\Statistics\Flusher;
 use DreamFactory\Core\Statistics\Keys;
 use DreamFactory\Core\Statistics\Lease;
@@ -90,6 +91,7 @@ abstract class StatsDbTestCase extends StatsTestCase
         ConsoleSink::reset();
         Rollup::$dbNow = null;
         Rollup::$beforeRun = null;
+        DayFacts::$beforePart = null;
         Sql::reset();
     }
 

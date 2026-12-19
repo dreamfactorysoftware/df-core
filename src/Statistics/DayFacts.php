@@ -136,8 +136,9 @@ final class DayFacts
             }
         }
         $distinct = self::distinctCounts($c, $day, $day);
-        [$peak, $maxNodesHour] = self::hourly($c, $day);
+        [$peak, $maxNodesHour, $hours] = self::hourly($c, $day);
         $connectors = self::activeConnectors($c, $rows);
+        $node = self::safe(fn() => self::nodeFacts($c, $day));
         $facts = [
             'sum'                => $sum,
             'unique_apis'        => count($apis),
@@ -148,7 +149,12 @@ final class DayFacts
             'active_agents'      => $distinct['agent'],
             'active_connectors'  => $connectors === null ? null : $connectors['active'],
             'connectors'         => $connectors,
-            'environment'        => Config::environment(),
+            'environment'        => $node['environment'] ?? Config::environment(),
+            'env'                => $node['env'] ?? null,
+            'nodes'              => $node['nodes'] ?? null,
+            'traffic'            => self::safe(fn() => self::traffic($c, $day)),
+            'capacity'           => $node['capacity'] ?? null,
+            'hours'              => $hours,
             'ai'                 => self::ai($c, $day),
             'peak_hour_n'        => $peak,
             'max_nodes_per_hour' => $maxNodesHour,
@@ -176,15 +182,28 @@ final class DayFacts
                 $ids[$sid] = ['id' => $sid, 'type' => (string)($r['service_type'] ?? ''), 'active' => 1];
             }
         }
+        $classes = [];
         try {
             // the recorded type is used for services deleted since (their target is then unknown)
             $keys = Snapshot::connectorKeys($c, array_keys($ids), DayCloser::nameKey($c),
-                Snapshot::services($c) + $ids);
+                Snapshot::services($c) + $ids, $classes);
         } catch (\Throwable $e) {
             return null;
         }
+        // classes of the distinct connectors (a target used by two services counts once), unknown per service
+        $env = array_fill_keys(['sample', 'nonprod', 'loopback', 'other', 'unknown'], 0);
+        $seen = [];
+        foreach ($keys as $id => $k) {
+            if ($k === null) {
+                $env['unknown']++;
+            } elseif ($k !== 'builtin' && !isset($seen[$k])) {
+                $seen[$k] = true;
+                $cls = $classes[$id] ?? 'unknown';
+                $env[$cls] = ($env[$cls] ?? 0) + 1;
+            }
+        }
         $distinct = [];
-        $out = ['active' => 0, 'builtin' => 0, 'unresolved' => 0];
+        $out = ['active' => 0, 'builtin' => 0, 'unresolved' => 0, 'env' => $env];
         foreach ($keys as $k) {
             if ($k === null) {
                 $out['unresolved']++;
@@ -278,14 +297,18 @@ final class DayFacts
         return $out;
     }
 
-    /** [busiest hour's entry count, most nodes seen in one hour]. */
+    /** [busiest hour's entry count, most nodes seen in one hour, entries per UTC hour (24 integers)]. */
     private static function hourly(Connection $c, int $day): array
     {
         $g = $c->getQueryGrammar();
-        $peak = 0;
+        $hours = array_fill(0, 24, 0);
         foreach ($c->table('stat_hour')->where('day', $day)->where('kind', 'e')->groupBy('hour')
                      ->selectRaw($g->wrap('hour') . ', SUM(' . $g->wrap('n') . ') AS s')->get() as $r) {
-            $peak = max($peak, Dims::int(((array)$r)['s']));
+            $r = (array)$r;
+            $h = Dims::int($r['hour']);
+            if ($h >= 0 && $h < 24) {
+                $hours[$h] += Dims::int($r['s']);
+            }
         }
         $perHour = [];
         foreach ($c->table('stat_distinct')->where('day', $day)->where('kind', 'node_h')->pluck('ref_id') as $ref) {
@@ -293,7 +316,118 @@ final class DayFacts
             $perHour[$h] = ($perHour[$h] ?? 0) + 1;
         }
 
-        return [$peak, $perHour === [] ? 0 : max($perHour)];
+        return [max($hours), $perHour === [] ? 0 : max($perHour), $hours];
+    }
+
+    /** $fn(), or null when it throws (a part of the facts that fails is null and the day still closes). */
+    private static function safe(callable $fn): mixed
+    {
+        try {
+            return $fn();
+        } catch (\Throwable $e) {
+            Guard::caught('day-facts', $e);
+
+            return null;
+        }
+    }
+
+    /** Test hook: called with the part name before each node part is computed (may throw). */
+    public static ?\Closure $beforePart = null;
+
+    /**
+     * Facts from the day's nodes: the combined environment, facts.env, facts.nodes and facts.capacity. Each part is
+     * null when it fails.
+     */
+    public static function nodeFacts(Connection $c, int $day): array
+    {
+        // active nodes: those with a recorded line on the day (stat_distinct node), with entries or with node-hours
+        $active = [];
+        foreach ($c->table('stat_distinct')->where('day', $day)->where('kind', 'node')->pluck('ref_id') as $id) {
+            $active[Dims::int($id)] = true;
+        }
+        $nodeN = json_decode((string)Sql::state($c, 'node_n:' . $day), true);
+        $nodeN = is_array($nodeN) ? $nodeN : [];
+        foreach (array_keys($nodeN) as $k) {
+            if ((string)$k !== 'other') {
+                $active[(int)$k] = true;
+            }
+        }
+        $nodeHours = array_map('intval',
+            $c->table('stat_distinct')->where('day', $day)->where('kind', 'node_h')->pluck('ref_id')->all());
+        foreach ($nodeHours as $ref) {
+            $active[intdiv($ref, 100)] = true;
+        }
+        unset($active[0]);
+        $nodes = EnvFacts::nodeRows($c, array_keys($active));
+        $part = function (string $name, callable $fn) {
+            return self::safe(function () use ($name, $fn) {
+                if (self::$beforePart !== null) {
+                    (self::$beforePart)($name);
+                }
+
+                return $fn();
+            });
+        };
+
+        return [
+            'environment' => $part('environment', fn() => EnvFacts::combined($nodes, $nodeN, Config::environment())),
+            'env'         => $part('env', fn() => EnvFacts::dayEnv($nodes, $nodeN, self::previousSites($c, $day),
+                self::recentNodes($c, $day), $day)),
+            'nodes'       => $part('nodes', fn() => EnvFacts::keyedNodes($nodes, $nodeN, DayCloser::nameKey($c))),
+            'capacity'    => $part('capacity', fn() => EnvFacts::capacity($nodeHours, $nodes)),
+        ];
+    }
+
+    /** Sites of the latest closed day before $day (null when there is none or it has no site facts). */
+    private static function previousSites(Connection $c, int $day): ?array
+    {
+        $json = $c->table('stat_chain')->where('day', '<', $day)->orderBy('day', 'desc')->value('day_facts');
+        $f = json_decode((string)$json, true);
+        $sites = $f['env']['sites'] ?? null;
+        if (!is_array($sites)) {
+            return null;
+        }
+        $out = [];
+        foreach ($sites as $s) {
+            if (is_array($s) && ($s['site'] ?? '') !== '') {
+                $out[] = (string)$s['site'];
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * The 1,000 nodes seen last up to the end of $day, for the gap of a site switch (a copy restored from an old
+     * backup has old nodes last seen long before).
+     */
+    private static function recentNodes(Connection $c, int $day): array
+    {
+        $ids = $c->table('stat_node')->where('last_seen', '<', Sql::dayStart($day) + 86400)
+            ->orderBy('last_seen', 'desc')->limit(1000)->pluck('id')->all();
+
+        return EnvFacts::nodeRows($c, $ids);
+    }
+
+    /** facts.traffic: the request class histogram and the organic entries per hour of the day (from the fold). */
+    public static function traffic(Connection $c, int $day): ?array
+    {
+        $cls = json_decode((string)Sql::state($c, 'cls:' . $day), true);
+        $org = json_decode((string)Sql::state($c, 'org:' . $day), true);
+        if (!is_array($cls) && !is_array($org)) {
+            return null;
+        }
+        $classes = [];
+        foreach (is_array($cls) ? $cls : [] as $k => $n) {
+            if (preg_match('/^a[0-7]h[0-3]c[0-3]k[01]m[01]$/', (string)$k) === 1) {
+                $classes[(string)$k] = Dims::int($n);
+            }
+        }
+        ksort($classes, SORT_STRING);
+        $hours = (is_array($org) && count($org) === 24) ? array_map([Dims::class, 'int'], array_values($org)) :
+            array_fill(0, 24, 0);
+
+        return ['classes' => $classes, 'organic_hours' => $hours];
     }
 
     /** Month figures, on the close of the month's last day. */

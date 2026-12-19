@@ -22,8 +22,8 @@ use Illuminate\Database\Connection;
  *   url, url_h  APP_URL host class: default (unset or localhost), address, internal, nonprod, prod, named; keyed hash
  *   host        host name class: opaque (container id), nonprod, prod, named
  *   ns, ns_h    Kubernetes namespace class (none, nonprod, prod, named) and keyed hash
- *   db, dbhost  system database name class; system database host class (loopback, address, internal, nonprod, prod,
- *               named)
+ *   db_name     system database name class (nonprod, prod, named)
+ *   db_host     system database host class (loopback, address, internal, nonprod, prod, named; '' for SQLite)
  *   platform    kubernetes, docker, windows or the operating system family
  *   site        keyed id of the system database the node writes to (see Names::siteIdentity()); never '' once known
  *   site_prev   the site this node wrote to before, site_at when it changed
@@ -130,8 +130,8 @@ final class EnvFacts
             'host'     => $part(fn() => self::hostNameClass(NodeIdentity::hostname())),
             'ns'       => $ns,
             'ns_h'     => $nsH,
-            'db'       => $part(fn() => self::dbNameClass($c)),
-            'dbhost'   => $part(fn() => self::dbHostClass($c)),
+            'db_name'  => $part(fn() => self::dbNameClass($c)),
+            'db_host'  => $part(fn() => self::dbHostClass($c)),
             'platform' => $part(fn() => NodeIdentity::installType(true)),
         ];
         $site = $part(fn() => Names::siteIdentity($c, $nameKey));
@@ -275,6 +275,369 @@ final class EnvFacts
         }
 
         return self::dnsClass($host);
+    }
+
+    // ---- day and installation views (read at day close and by the status report; never on the request side) ----
+
+    /** Keys of the per-node classes counted in the day facts (facts.env.classes). */
+    public const CLASS_KEYS = ['app_env', 'url', 'host', 'ns', 'db_name', 'db_host', 'platform', 'debug'];
+    /** Most distinct URL and namespace hashes and sites listed per day. */
+    public const MAX_HASHES = 4;
+    /** Keyed node ids listed per day in facts.nodes (the rest is 'other'). */
+    public const MAX_DAY_NODES = 200;
+    /** Share of entries above which a second declared value makes the combined environment 'mixed'. */
+    public const MIXED_SHARE = 0.10;
+    /** Gap between the last write under the old site and the first under the new one above which a copy is noted. */
+    public const COPY_GAP = 3600;
+
+    /**
+     * Rows of $nodeIds from stat_node (id => row), with 'env' decoded (null when the node has no facts or the column
+     * is missing).
+     */
+    public static function nodeRows(Connection $c, array $nodeIds): array
+    {
+        $out = [];
+        foreach (Sql::inChunks(array_values(array_unique(array_map('intval', $nodeIds)))) as $chunk) {
+            foreach ($c->table('stat_node')->whereIn('id', $chunk)->get() as $n) {
+                $n = (array)$n;
+                $env = array_key_exists('env', $n) ? json_decode((string)$n['env'], true) : null;
+                $n['env'] = is_array($env) ? $env : null;
+                $out[Dims::int($n['id'])] = $n;
+            }
+        }
+        ksort($out);
+
+        return $out;
+    }
+
+    /** Canonical declaration of a node ('unknown' when it has no facts yet). */
+    public static function declared(array $node): string
+    {
+        $d = $node['env']['declared'] ?? null;
+
+        return is_string($d) && in_array($d, Config::ENVIRONMENTS, true) ? $d : 'unknown';
+    }
+
+    /**
+     * Combined environment of a set of nodes: the declared value covering the most entries ($weights: node id =>
+     * entries; nodes without entries count once), or 'mixed' when production and non-production each cover more than
+     * MIXED_SHARE of them. Nodes without facts count as unspecified. $fallback when there are no nodes.
+     */
+    public static function combined(array $nodes, array $weights, string $fallback): string
+    {
+        $by = [];
+        $total = 0;
+        foreach ($nodes as $id => $n) {
+            $d = self::declared($n);
+            $d = $d === 'unknown' ? Config::DEFAULT_ENVIRONMENT : $d;
+            $w = max(1, Dims::int($weights[$id] ?? $weights[(string)$id] ?? 0));
+            $by[$d] = ($by[$d] ?? 0) + $w;
+            $total += $w;
+        }
+        if ($total === 0) {
+            return $fallback;
+        }
+        if (($by['production'] ?? 0) > $total * self::MIXED_SHARE &&
+            ($by['non-production'] ?? 0) > $total * self::MIXED_SHARE) {
+            return 'mixed';
+        }
+        arsort($by);
+        $top = array_key_first($by);
+        // a declared value wins over unspecified at equal weight
+        foreach ($by as $v => $w) {
+            if ($w === $by[$top] && $v !== Config::DEFAULT_ENVIRONMENT) {
+                return $v;
+            }
+        }
+
+        return (string)$top;
+    }
+
+    /**
+     * Sites a node wrote to on [$start, $end): its current site, the previous one instead when it changed after the
+     * day, both when it changed during the day. '' is never a site.
+     */
+    public static function nodeSites(array $node, int $start, int $end): array
+    {
+        $e = $node['env'] ?? null;
+        if (!is_array($e)) {
+            return [];
+        }
+        $site = (string)($e['site'] ?? '');
+        $prev = (string)($e['site_prev'] ?? '');
+        $at = Dims::int($e['site_at'] ?? 0);
+        if ($prev !== '' && $at >= $end) {
+            $out = [$prev];
+        } elseif ($prev !== '' && $at >= $start) {
+            $out = [$prev, $site];
+        } else {
+            $out = [$site];
+        }
+
+        return array_values(array_unique(array_filter($out, fn($s) => $s !== '')));
+    }
+
+    /**
+     * facts.env of a day. $nodes: the day's active nodes (nodeRows()), $nodeN: entries per node id (node_n:<day>),
+     * $prevSites: sites of the previous closed day (null when unknown), $recent: stat_node rows of the last days for
+     * the gap of a site switch.
+     */
+    public static function dayEnv(array $nodes, array $nodeN, ?array $prevSites, array $recent, int $day): array
+    {
+        $start = Sql::dayStart($day);
+        $end = $start + 86400;
+        $declared = [];
+        $aliases = [];
+        $classes = array_fill_keys(self::CLASS_KEYS, []);
+        $urlH = [];
+        $nsH = [];
+        $sites = [];
+        foreach ($nodes as $id => $n) {
+            $d = self::declared($n);
+            $declared[$d] ??= ['nodes' => 0, 'entries' => 0];
+            $declared[$d]['nodes']++;
+            $declared[$d]['entries'] += Dims::int($nodeN[(string)$id] ?? 0);
+            $e = $n['env'];
+            if (!is_array($e)) {
+                continue;
+            }
+            $alias = (string)($e['alias'] ?? '');
+            if ($alias !== '') {
+                $aliases[$alias] = ($aliases[$alias] ?? 0) + 1;
+            }
+            foreach (self::CLASS_KEYS as $k) {
+                $v = (string)($e[$k] ?? '');
+                $v = $v === '' ? 'unknown' : $v;
+                $classes[$k][$v] = ($classes[$k][$v] ?? 0) + 1;
+            }
+            foreach ([['url_h', &$urlH], ['ns_h', &$nsH]] as [$k, &$set]) {
+                $h = (string)($e[$k] ?? '');
+                if (preg_match('/^[0-9a-f]{16}$/', $h) === 1) {
+                    $set[$h] = true;
+                }
+            }
+            unset($set);
+            foreach (self::nodeSites($n, $start, $end) as $site) {
+                $sites[$site] = ($sites[$site] ?? 0) + 1;
+            }
+        }
+        $canon = array_diff(array_keys($declared), [Config::DEFAULT_ENVIRONMENT, 'unknown']);
+        $withFacts = array_diff(array_keys($declared), ['unknown']);
+        ksort($declared);
+        ksort($aliases);
+        foreach ($classes as &$cl) {
+            ksort($cl);
+        }
+        unset($cl);
+        $urlH = array_keys($urlH);
+        $nsH = array_keys($nsH);
+        sort($urlH);
+        sort($nsH);
+        arsort($sites);
+        $siteList = [];
+        foreach (array_slice($sites, 0, self::MAX_HASHES, true) as $site => $count) {
+            $siteList[] = ['site' => (string)$site, 'nodes' => $count];
+        }
+        [$switch, $continuity, $gap] = self::siteChange($nodes, array_map('strval', array_keys($sites)), $prevSites,
+            $recent, $start, $end);
+
+        return [
+            'declared'        => $declared,
+            'aliases'         => $aliases,
+            'mixed'           => count($canon) > 1 ? 1 : 0,
+            'partial'         => (in_array(Config::DEFAULT_ENVIRONMENT, $withFacts, true) && count($canon) > 0) ? 1 : 0,
+            'classes'         => $classes,
+            'url_h'           => array_slice($urlH, 0, self::MAX_HASHES),
+            'ns_h'            => array_slice($nsH, 0, self::MAX_HASHES),
+            'sites'           => $siteList,
+            'site_switch'     => $switch,
+            'site_continuity' => $continuity,
+            'site_gap_s'      => $gap,
+        ];
+    }
+
+    /**
+     * [site_switch, site_continuity, site_gap_s] of a day: a switch is a site of the day not among the previous
+     * closed day's sites; continuity means a node that wrote to an old site writes to a new one (a failover of the
+     * database under running nodes); the gap is the time between the last write under an old site and the first
+     * under a new one (null when it cannot be told).
+     */
+    public static function siteChange(array $nodes, array $sites, ?array $prevSites, array $recent, int $start,
+                                      int $end): array
+    {
+        if ($prevSites === null || $prevSites === [] || $sites === []) {
+            return [0, 0, null];
+        }
+        $new = array_values(array_diff($sites, $prevSites));
+        if ($new === []) {
+            return [0, 0, null];
+        }
+        $continuity = 0;
+        $newStart = null;
+        foreach ($nodes as $n) {
+            $e = $n['env'] ?? null;
+            if (!is_array($e) || !in_array((string)($e['site'] ?? ''), $new, true)) {
+                continue;
+            }
+            $moved = in_array((string)($e['site_prev'] ?? ''), $prevSites, true);
+            if ($moved) {
+                $continuity = 1;
+            }
+            $t = $moved ? Dims::int($e['site_at'] ?? 0) : Dims::int($n['first_seen'] ?? 0);
+            if ($t > 0) {
+                $newStart = $newStart === null ? $t : min($newStart, $t);
+            }
+        }
+        $oldEnd = null;
+        foreach ($recent as $n) {
+            $e = $n['env'] ?? null;
+            if (!is_array($e)) {
+                continue;
+            }
+            $site = (string)($e['site'] ?? '');
+            $t = null;
+            if (in_array($site, $prevSites, true) && !in_array($site, $new, true)) {
+                $t = Dims::int($n['last_seen'] ?? 0);
+            } elseif (in_array($site, $new, true) && in_array((string)($e['site_prev'] ?? ''), $prevSites, true)) {
+                $t = Dims::int($e['site_at'] ?? 0);
+            }
+            if ($t !== null && $t > 0) {
+                $oldEnd = $oldEnd === null ? $t : max($oldEnd, $t);
+            }
+        }
+        $gap = ($newStart === null || $oldEnd === null) ? null : max(0, $newStart - $oldEnd);
+
+        return [1, $continuity, $gap];
+    }
+
+    /** True when a day's facts.env says the system database was restored, moved or copied (see COPY_GAP). */
+    public static function copyNotice(?array $env): bool
+    {
+        return is_array($env) && Dims::int($env['site_switch'] ?? 0) === 1 &&
+            Dims::int($env['site_continuity'] ?? 0) === 0 && Dims::int($env['site_gap_s'] ?? 0) > self::COPY_GAP;
+    }
+
+    /**
+     * facts.nodes: entries per keyed node id (first 12 hex characters of HMAC(k_name, 'node|' . node key)), the
+     * MAX_DAY_NODES nodes with the most entries plus 'other'. Copies of one installation share the key, so the same
+     * node has the same id in both.
+     */
+    public static function keyedNodes(array $nodes, array $nodeN, string $nameKey): array
+    {
+        $out = [];
+        $other = Dims::int($nodeN['other'] ?? 0);
+        foreach ($nodeN as $id => $n) {
+            if ((string)$id === 'other') {
+                continue;
+            }
+            $key = (string)($nodes[(int)$id]['node_key'] ?? '');
+            if ($key === '') {
+                $other += Dims::int($n);
+                continue;
+            }
+            $nh = Names::hash($nameKey, 'node|' . $key, 12);
+            $out[$nh] = ($out[$nh] ?? 0) + Dims::int($n);
+        }
+        uksort($out, fn($a, $b) => [$out[$b], $a] <=> [$out[$a], $b]);
+        foreach (array_slice($out, self::MAX_DAY_NODES, null, true) as $nh => $n) {
+            $other += $n;
+            unset($out[$nh]);
+        }
+        ksort($out, SORT_STRING);
+        if ($other > 0) {
+            $out['other'] = $other;
+        }
+
+        return $out;
+    }
+
+    /**
+     * facts.capacity from the node-hours with a recorded line (stat_distinct node_h): active node-hours, CPU hours of
+     * the nodes that have a CPU quota (a string with two decimals), node-hours of nodes without a quota by their
+     * cpu_count (a pod without a limit sees every core of its host, so those are never multiplied), and the most
+     * nodes in one hour.
+     */
+    public static function capacity(array $nodeHours, array $nodes): array
+    {
+        $active = 0;
+        $cpu = 0.0;
+        $noQuota = 0;
+        $byCount = [];
+        $perHour = [];
+        foreach ($nodeHours as $ref) {
+            $ref = Dims::int($ref);
+            $id = intdiv($ref, 100);
+            $h = $ref % 100;
+            $perHour[$h] = ($perHour[$h] ?? 0) + 1;
+            $active++;
+            $q = $nodes[$id]['cpu_quota'] ?? null;
+            $q = ($q === null || $q === '') ? 0.0 : (float)$q;
+            if ($q > 0) {
+                $cpu += $q;
+            } else {
+                $noQuota++;
+                $k = (string)Dims::int($nodes[$id]['cpu_count'] ?? 0);
+                $byCount[$k] = ($byCount[$k] ?? 0) + 1;
+            }
+        }
+        ksort($byCount, SORT_NATURAL);
+
+        return [
+            'active_node_hours'          => $active,
+            'cpu_hours'                  => number_format($cpu, 2, '.', ''),
+            'node_hours_no_quota'        => $noQuota,
+            'no_quota_by_cpu_count'      => $byCount,
+            'max_nodes_per_hour'         => $perHour === [] ? 0 : max($perHour),
+        ];
+    }
+
+    /** Sample databases named in connector settings (matched on the database or file name, trailing digits ignored). */
+    public const SAMPLE_DATABASES = ['sakila', 'world', 'northwind', 'adventureworks', 'adventureworkslt',
+        'adventureworksdw', 'dellstore', 'pagila', 'chinook', 'classicmodels', 'employees', 'sportsdb'];
+
+    /**
+     * Class of a connector target (Names::connectorCanonical()): sample (a sample database), nonprod (a host or
+     * database name with a non-production token), loopback (a database on the same host), other; unknown when the
+     * target cannot be determined.
+     */
+    public static function connectorClass(?string $canon): string
+    {
+        if ($canon === null || $canon === '') {
+            return 'unknown';
+        }
+        $parts = explode('|', strtolower($canon));
+        array_shift($parts);
+        $loopback = false;
+        $nonprod = false;
+        foreach ($parts as $part) {
+            foreach (explode(',', $part) as $p) {
+                $p = trim($p);
+                if ($p === '') {
+                    continue;
+                }
+                // host:port, host\instance, service:name, sid:name, db:name, /path/file.ext
+                if (preg_match('/^(service|sid|db):(.*)$/', $p, $m)) {
+                    $p = $m[2];
+                }
+                $host = preg_replace('/(:\d+|\\\\.*)$/', '', $p);
+                if ($host === 'loopback') {
+                    $loopback = true;
+                    continue;
+                }
+                $base = rtrim((string)preg_replace('/\.[a-z0-9]{1,8}$/', '', basename(str_replace('\\', '/', $p))),
+                    '0123456789');
+                if (in_array($base, self::SAMPLE_DATABASES, true)) {
+                    return 'sample';
+                }
+                $cls = str_contains($host, '.') && !str_contains($p, '/') ? Names::envClass($host, true) :
+                    Names::envClass($p);
+                if ($cls === 'nonprod') {
+                    $nonprod = true;
+                }
+            }
+        }
+
+        return $nonprod ? 'nonprod' : ($loopback ? 'loopback' : 'other');
     }
 
     /** Testing / long-running worker hook. */

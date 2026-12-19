@@ -135,7 +135,8 @@ class SnapshotTest extends StatsDbTestCase
         Rollup::maybeRun(Budget::unlimited(), ['now' => $t, 'force' => true]);
         $facts = json_decode((string)$this->c->table('stat_chain')->where('day', $day)->value('day_facts'), true);
         $this->assertSame(2, $facts['active_connectors']);
-        $this->assertSame(['active' => 2, 'builtin' => 1, 'unresolved' => 2], $facts['connectors']);
+        $this->assertSame(['active' => 2, 'builtin' => 1, 'env' => ['loopback' => 0, 'nonprod' => 0, 'other' => 2,
+            'sample' => 0, 'unknown' => 2], 'unresolved' => 2], $facts['connectors']);
         $this->assertSame('unspecified', $facts['environment']);
         $ai = $facts['ai'];
         $this->assertCount(3, $ai);

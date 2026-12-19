@@ -302,9 +302,12 @@ final class Snapshot
      * out.
      *
      * @param array|null $services id => ['type' => ...] (read from the service table when null)
+     * @param array|null $classes   filled with id => class of the target (EnvFacts::connectorClass()) when given
      */
-    public static function connectorKeys(Connection $c, array $ids, string $nameKey, ?array $services = null): array
+    public static function connectorKeys(Connection $c, array $ids, string $nameKey, ?array $services = null,
+                                         ?array &$classes = null): array
     {
+        $want = $classes !== null;
         $services ??= self::services($c);
         $lookups = self::lookups($c);
         $out = [];
@@ -319,7 +322,15 @@ final class Snapshot
                 $cfg = self::$configs !== null ? (self::$configs)($id) : self::serviceConfig($id);
             } catch (\Throwable $e) {
             }
-            $out[$id] = is_array($cfg) ? Names::connectorKey($type, $cfg, $nameKey, $lookups) : null;
+            $canon = is_array($cfg) ? Names::connectorCanonical($type, $cfg, $lookups) : null;
+            $out[$id] = ($canon === null || $canon === 'builtin') ? $canon : Names::hash($nameKey, 'conn:' . $canon);
+            if ($want && $canon !== 'builtin') {
+                try {
+                    $classes[$id] = EnvFacts::connectorClass($canon);
+                } catch (\Throwable $e) {
+                    $classes[$id] = 'unknown';
+                }
+            }
         }
 
         return $out;

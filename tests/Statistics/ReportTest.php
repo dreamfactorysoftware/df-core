@@ -177,10 +177,15 @@ class ReportTest extends StatsClosedTestCase
         $r = Report::attestation($this->c, '2026-12', true, $now);
         $env = substr(str_replace('-', '', (string)Sql::state($this->c, 'env_id')), 0, 12);
         $head = substr((string)$this->c->table('stat_chain')->where('day', self::DAY)->value('head'), 0, 16);
-        $this->assertMatchesRegularExpression('/^DF-STAT v1 ' . $env . ' 2026-12 rv=' . DayFacts::VIEW_VERSION .
-            ' days=1\/31 requests=15 calls=20 head=' . $head . ' open=30 chk=[0-9a-f]{4}$/', $r['line']);
+        $this->assertMatchesRegularExpression('/^DF-STAT v2 ' . $env . ' 2026-12 rv=' . DayFacts::VIEW_VERSION .
+            ' days=1\/31 requests=15 calls=20 env=u site=- head=' . $head . ' open=30 chk=[0-9a-f]{4}$/', $r['line']);
         $this->assertTrue(Report::attestationLineValid($r['line']));
         $this->assertFalse(Report::attestationLineValid(str_replace('requests=15', 'requests=16', $r['line'])));
+        $this->assertFalse(Report::attestationLineValid(str_replace('env=u', 'env=p', $r['line'])));
+        // lines of version 1 still validate
+        $v1 = 'DF-STAT v1 ' . $env . ' 2026-12 rv=1 days=1/31 requests=15 calls=20 head=' . $head . ' open=30';
+        $this->assertTrue(Report::attestationLineValid($v1 . ' chk=' . substr(hash('sha256', $v1), 0, 4)));
+        $this->assertFalse(Report::attestationLineValid($v1 . ' chk=0000'));
         // days before the first day are not open: a month that starts with the first day and is fully closed
         Sql::setState($this->c, 'first_day', '20261230');
         $this->c->table('stat_chain')->delete();
@@ -190,7 +195,62 @@ class ReportTest extends StatsClosedTestCase
         $this->closeThrough(20261230, 20261231);
         $r = Report::attestation($this->c, '2026-12', false, $now);
         $this->assertNull($r['error']);
-        $this->assertMatchesRegularExpression('/ days=2\/31 requests=30 calls=40 head=[0-9a-f]{16} chk=/', $r['line']);
+        $this->assertMatchesRegularExpression('/ days=2\/31 requests=30 calls=40 env=u site=- head=[0-9a-f]{16} chk=/',
+            $r['line']);
+    }
+
+    public function testAttestationEnvAndSiteOfTheMonth()
+    {
+        $day = fn(array $declared, array $sites = [], ?string $environment = null) => ['facts' => ['env' => [
+            'declared' => $declared, 'sites' => $sites]] + ($environment === null ? [] : ['environment' => $environment])];
+        $p = fn(int $entries) => ['production' => ['nodes' => 1, 'entries' => $entries]];
+        $n = fn(int $entries) => ['non-production' => ['nodes' => 1, 'entries' => $entries]];
+        $this->assertSame('production', Report::periodEnvironment([$day($p(900)), $day($n(100))]));
+        $this->assertSame('mixed', Report::periodEnvironment([$day($p(800)), $day($n(200))]));
+        $this->assertSame('non-production', Report::periodEnvironment([$day($n(10) + $p(1))]));
+        $this->assertSame('unspecified', Report::periodEnvironment([$day(['unknown' => ['nodes' => 2,
+            'entries' => 50]])]));
+        // days closed before env facts existed count with their environment
+        $this->assertSame('production', Report::periodEnvironment([['facts' => ['environment' => 'production',
+            'sum' => ['requests' => 5]]]]));
+        $this->assertNull(Report::periodEnvironment([]));
+        $a = 'abcdef0123456789';
+        $b = '0123456789abcdef';
+        $this->assertSame($b, Report::periodSite([$day([], [['site' => $a, 'nodes' => 1]]),
+            $day([], [['site' => $b, 'nodes' => 2], ['site' => '', 'nodes' => 9]])]));
+        $this->assertSame('', Report::periodSite([$day([])]));
+
+        // in the line
+        $this->fixtureDay();
+        $facts = json_decode((string)$this->c->table('stat_chain')->where('day', self::DAY)->value('day_facts'), true);
+        $this->assertSame('unspecified', $facts['environment']);
+        $days = [['head' => str_repeat('c', 64), 'facts' => ['env' => ['declared' => $p(10) + $n(10),
+            'sites' => [['site' => $a, 'nodes' => 3]]]]]];
+        $m = new \ReflectionMethod(Report::class, 'attestationFor');
+        $r = $m->invoke(null, (string)Sql::state($this->c, 'env_id'), 202612, $days, true, $this->c,
+            Sql::dayStart(self::DAY) + 5 * 86400);
+        $this->assertMatchesRegularExpression('/ env=m site=abcdef head=c{16} open=30 chk=[0-9a-f]{4}$/', $r['line']);
+        $this->assertTrue(Report::attestationLineValid($r['line']));
+    }
+
+    public function testAKeptVersionOneLineIsComputedAgain()
+    {
+        $this->setConfig(['df.stats.environment' => 'production']);
+        Sql::setState($this->c, 'first_day', '20261230');
+        $this->stageDay(20261230);
+        $this->stageDay(20261231);
+        $this->closeThrough(20261230, 20261231);
+        $now = Sql::dayStart(20261231) + 5 * 86400;
+        $head = (string)$this->c->table('stat_chain')->where('day', 20261231)->value('head');
+        Sql::setState($this->c, 'attest:last', json_encode(['month' => '2026-12', 'head' => $head,
+            'line' => 'DF-STAT v1 000000000000 2026-12 rv=1 days=2/31 requests=30 calls=40 head=x chk=0000']));
+        $r = Report::attestation($this->c, '2026-12', false, $now);
+        $this->assertStringStartsWith('DF-STAT v2 ', $r['line']);
+        // closed days without node facts fall back to the declaration of the node that closed them
+        $this->assertStringContainsString(' env=p ', $r['line']);
+        $this->assertStringStartsWith('DF-STAT v2 ',
+            json_decode((string)Sql::state($this->c, 'attest:last'), true)['line']);
+        $this->assertSame($r['line'], Report::attestation($this->c, '2026-12', false, $now)['line']);
     }
 
     public function testAcknowledgementLineAndFile()

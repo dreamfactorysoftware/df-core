@@ -663,10 +663,12 @@
       }
     },
     "environment": {
+      "description": "Declared environment covering the most entries of the period's closed days, or mixed when production and non-production each cover more than 10 % of them; the declaration of the node that wrote the report when no closed day says.",
       "enum": [
         "production",
         "non-production",
-        "unspecified"
+        "unspecified",
+        "mixed"
       ]
     },
     "generated_at": {
@@ -814,7 +816,7 @@
         "string",
         "null"
       ],
-      "pattern": "^DF-STAT v1 [0-9a-f]{12} \\d{4}-\\d{2} rv=\\d+ days=\\d+/\\d+ requests=\\d+ calls=\\d+ head=[0-9a-f]{16}( open=\\d+)? chk=[0-9a-f]{4}$"
+      "pattern": "^(DF-STAT v1 [0-9a-f]{12} \\d{4}-\\d{2} rv=\\d+ days=\\d+/\\d+ requests=\\d+ calls=\\d+ head=[0-9a-f]{16}( open=\\d+)? chk=[0-9a-f]{4}|DF-STAT v2 [0-9a-f]{12} \\d{4}-\\d{2} rv=\\d+ days=\\d+/\\d+ requests=\\d+ calls=\\d+ env=[pnum] site=([0-9a-f]{6}|-) head=[0-9a-f]{16}( open=\\d+)? chk=[0-9a-f]{4})$"
     },
     "signature": {
       "type": "string",

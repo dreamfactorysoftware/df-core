@@ -182,8 +182,8 @@ class StatsCommandTest extends StatsClosedTestCase
         $this->assertSame($lastOfMonth ? 0 : 1, $this->stats('attest', ['--month' => $month])[0]);
         [$code, $out] = $this->stats('attest', ['--month' => $month, '--partial' => true]);
         $this->assertSame(0, $code);
-        $this->assertMatchesRegularExpression('/^DF-STAT v1 [0-9a-f]{12} ' . $month . ' rv=1 days=\d+\/\d+ requests=5 calls=5 ' .
-            'head=[0-9a-f]{16}( open=\d+)? chk=[0-9a-f]{4}$/', trim($out));
+        $this->assertMatchesRegularExpression('/^DF-STAT v2 [0-9a-f]{12} ' . $month . ' rv=1 days=\d+\/\d+ requests=5 calls=5 ' .
+            'env=[pnum] site=([0-9a-f]{6}|-) head=[0-9a-f]{16}( open=\d+)? chk=[0-9a-f]{4}$/', trim($out));
         // a changed stored row makes verify fail
         $this->c->table('stat_day')->update(['n' => 50]);
         $this->assertSame(1, $this->stats('verify')[0]);

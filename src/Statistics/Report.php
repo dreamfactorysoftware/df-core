@@ -557,7 +557,7 @@ final class Report
                 'is_trial'           => (bool)($edition['is_trial'] ?? false),
                 'license_key_sha256' => $edition['license_key_sha256'] ?? null,
             ],
-            'environment'     => Config::environment(),
+            'environment'     => self::periodEnvironment($days) ?? Config::environment(),
             'generated_at'    => $now,
             'period'          => ['from' => $from, 'to' => $to],
             'days'            => $days,
@@ -611,9 +611,11 @@ final class Report
 
     /**
      * The attestation line of a month ('YYYY-MM'):
-     * DF-STAT v1 <env id, 12 hex> <YYYY-MM> rv=<view version> days=<closed>/<in month> requests=<n> calls=<n>
-     * head=<16 hex> [open=<n>] chk=<4 hex>
-     * A month with open days is refused unless $partial.
+     * DF-STAT v2 <env id, 12 hex> <YYYY-MM> rv=<view version> days=<closed>/<in month> requests=<n> calls=<n>
+     * env=<p|n|u|m> site=<6 hex|-> head=<16 hex> [open=<n>] chk=<4 hex>
+     * env is the declared environment covering the most entries of the month (periodEnvironment(): production,
+     * non-production, unspecified or mixed), site the start of the site id with the most node-days (periodSite()).
+     * A month with open days is refused unless $partial. Lines of version 1 (without env= and site=) still validate.
      *
      * @return array ['line' => string|null, 'open' => int, 'error' => string|null]
      */
@@ -625,7 +627,9 @@ final class Report
         $ym = (int)($m[1] . $m[2]);
         // a fully closed month never changes: its line is kept in stat_state
         $last = json_decode((string)Sql::state($c, 'attest:last'), true);
+        // a line kept in an older format is computed again
         if (is_array($last) && ($last['month'] ?? '') === $month && is_string($last['line'] ?? null) &&
+            str_starts_with($last['line'], self::ATTESTATION_PREFIX . ' ') &&
             ($last['head'] ?? '') === (string)$c->table('stat_chain')->whereBetween('day', [$ym * 100 + 1, $ym * 100 + 31])
                 ->orderBy('day', 'desc')->value('head')) {
             return ['line' => $last['line'], 'open' => 0, 'error' => null];
@@ -665,9 +669,12 @@ final class Report
         }
         $sum = self::summaryOfDays($days);
         $head = (string)$days[$closed - 1]['head'];
-        $line = sprintf('DF-STAT v1 %s %04d-%02d rv=%d days=%d/%d requests=%d calls=%d head=%s',
-            substr(str_replace('-', '', $envId), 0, 12), intdiv($ym, 100), $ym % 100, DayFacts::VIEW_VERSION, $closed,
-            $inMonth, $sum['requests'], $sum['calls'], substr($head, 0, 16));
+        $env = self::periodEnvironment($days) ?? Config::DEFAULT_ENVIRONMENT;
+        $site = self::periodSite($days);
+        $line = sprintf(self::ATTESTATION_PREFIX . ' %s %04d-%02d rv=%d days=%d/%d requests=%d calls=%d env=%s ' .
+            'site=%s head=%s', substr(str_replace('-', '', $envId), 0, 12), intdiv($ym, 100), $ym % 100,
+            DayFacts::VIEW_VERSION, $closed, $inMonth, $sum['requests'], $sum['calls'], self::ENV_LETTERS[$env] ?? 'u',
+            $site === '' ? '-' : substr($site, 0, 6), substr($head, 0, 16));
         if ($open > 0) {
             $line .= ' open=' . $open;
         }
@@ -676,11 +683,82 @@ final class Report
         return ['line' => $line, 'open' => $open, 'error' => null];
     }
 
-    /** True when an attestation line is well formed and its check characters match. */
+    /** Format of the attestation lines written now (lines of version 1 still validate). */
+    public const ATTESTATION_PREFIX = 'DF-STAT v2';
+    /** env= letter of a combined environment. */
+    public const ENV_LETTERS = ['production' => 'p', 'non-production' => 'n', 'unspecified' => 'u', 'mixed' => 'm'];
+
+    /**
+     * Declared environment of a set of closed days: the declaration covering the most entries (facts.env.declared;
+     * nodes without facts count as unspecified), or mixed when production and non-production each cover more than a
+     * tenth of them. Days closed without facts.env count with their facts.environment. Null when no day says.
+     */
+    public static function periodEnvironment(array $days): ?string
+    {
+        $by = [];
+        foreach ($days as $d) {
+            $f = $d['facts'] ?? null;
+            if (!is_array($f)) {
+                continue;
+            }
+            $declared = $f['env']['declared'] ?? null;
+            if (is_array($declared) && $declared !== []) {
+                foreach ($declared as $value => $v) {
+                    $value = in_array($value, Config::ENVIRONMENTS, true) ? $value : Config::DEFAULT_ENVIRONMENT;
+                    $by[$value] = ($by[$value] ?? 0) + max(1, Dims::int(is_array($v) ? ($v['entries'] ?? 0) : 0));
+                }
+            } elseif (is_string($f['environment'] ?? null) &&
+                in_array($f['environment'], Config::ENVIRONMENTS, true)) {
+                $by[$f['environment']] = ($by[$f['environment']] ?? 0) +
+                    max(1, Dims::int($f['sum']['requests'] ?? 0));
+            }
+        }
+        $total = array_sum($by);
+        if ($total === 0) {
+            return null;
+        }
+        if (($by['production'] ?? 0) > $total * EnvFacts::MIXED_SHARE &&
+            ($by['non-production'] ?? 0) > $total * EnvFacts::MIXED_SHARE) {
+            return 'mixed';
+        }
+        $max = max($by);
+        foreach (['production', 'non-production', Config::DEFAULT_ENVIRONMENT] as $v) {
+            if (($by[$v] ?? -1) === $max) {
+                return $v;
+            }
+        }
+
+        return Config::DEFAULT_ENVIRONMENT;
+    }
+
+    /** The site with the most node-days over a set of closed days (facts.env.sites); '' when none is known. */
+    public static function periodSite(array $days): string
+    {
+        $by = [];
+        foreach ($days as $d) {
+            foreach ((array)($d['facts']['env']['sites'] ?? []) as $s) {
+                $site = is_array($s) ? (string)($s['site'] ?? '') : '';
+                if (preg_match('/^[0-9a-f]{16}$/', $site) === 1) {
+                    $by[$site] = ($by[$site] ?? 0) + max(1, Dims::int($s['nodes'] ?? 0));
+                }
+            }
+        }
+        if ($by === []) {
+            return '';
+        }
+        uksort($by, fn($a, $b) => [$by[$b], $a] <=> [$by[$a], $b]);
+
+        return (string)array_key_first($by);
+    }
+
+    /** True when an attestation line (version 1 or 2) is well formed and its check characters match. */
     public static function attestationLineValid(string $line): bool
     {
         if (!preg_match('/^(DF-STAT v1 [0-9a-f]{12} \d{4}-\d{2} rv=\d+ days=\d+\/\d+ requests=\d+ calls=\d+ ' .
-            'head=[0-9a-f]{16}(?: open=\d+)?) chk=([0-9a-f]{4})$/', trim($line), $m)) {
+                'head=[0-9a-f]{16}(?: open=\d+)?) chk=([0-9a-f]{4})$/', trim($line), $m) &&
+            !preg_match('/^(DF-STAT v2 [0-9a-f]{12} \d{4}-\d{2} rv=\d+ days=\d+\/\d+ requests=\d+ calls=\d+ ' .
+                'env=[pnum] site=(?:[0-9a-f]{6}|-) head=[0-9a-f]{16}(?: open=\d+)?) chk=([0-9a-f]{4})$/', trim($line),
+                $m)) {
             return false;
         }
 

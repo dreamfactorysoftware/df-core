@@ -359,6 +359,29 @@ class RollupTest extends StatsDbTestCase
         $this->assertSame(0, $this->rows('stat_hour'));
     }
 
+    public function testPruneStopsWhenTheBudgetIsSpentAndIsLeftToNonWebRuns()
+    {
+        $now = time();
+        foreach (['x', 'y'] as $name) {
+            $this->c->table('stat_segment')->insert(['node_id' => 1, 'name' => $name, 'sha1' => str_repeat('0', 40),
+                                                     'ingested_at' => $now - 15 * 86400]);
+        }
+        $spent = new Budget(1);
+        usleep(3000);
+        $this->assertTrue($spent->spent());
+        $this->assertSame(0, Rollup::prune($this->lease($now), $now, $spent));
+        $this->assertSame(2, $this->rows('stat_segment'));
+        $this->c->table('stat_state')->where('name', Lease::NAME)->update(['lease_until' => 0]);
+
+        // a run started by a web worker after its response leaves pruning to the tick, the scheduler and commands
+        $rep = Rollup::maybeRun(new Budget(2000), ['now' => $now, 'force' => true, 'inline' => true]);
+        $this->assertSame(0, $rep['pruned']);
+        $this->assertSame(2, $this->rows('stat_segment'));
+        $rep = Rollup::maybeRun(new Budget(2000), ['now' => $now, 'force' => true]);
+        $this->assertSame(2, $rep['pruned']);
+        $this->assertSame(0, $this->rows('stat_segment'));
+    }
+
     public function testMaybeRunHonoursTheScheduleAndReleasesTheLease()
     {
         $now = time();

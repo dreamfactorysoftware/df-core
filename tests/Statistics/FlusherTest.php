@@ -193,6 +193,53 @@ class FlusherTest extends StatsDbTestCase
         $this->assertSame(1, (int)$this->c->table('stat_node')->value('bad_segments'));
     }
 
+    public function testEntriesWithASegmentNameThatAreNotFilesAreLeftAlone()
+    {
+        $t = time() - 7200;
+        $good = $this->segment($t, $this->line(['ts' => $t]));
+        $dir = dirname($good);
+        $name = substr(basename($good), 0, 12);
+        mkdir($dir . '/' . ($name - 1) . '.seg');
+        symlink($good, $dir . '/' . ($name - 2) . '.seg');
+        mkdir($dir . '/' . ($name - 3) . '.1700000000-abcd.ing');
+        $rep = Flusher::run();
+        $this->assertNull($rep['stopped']);
+        $this->assertSame(1, $rep['segments']);
+        $this->assertSame(1, $rep['lines']);
+        $this->assertSame(1, $this->sum('stat_bucket', 'n'));
+        $this->assertDirectoryExists($dir . '/' . ($name - 1) . '.seg');
+        $this->assertTrue(is_link($dir . '/' . ($name - 2) . '.seg'));
+        $this->assertDirectoryExists($dir . '/' . ($name - 3) . '.1700000000-abcd.ing');
+        $this->assertNull(\DreamFactory\Core\Statistics\Backoff::active('db', time()));
+    }
+
+    public function testAFileThatCannotBeReadCountsAsAFailedTryAndTheOthersAreStored()
+    {
+        $t = time() - 7200;
+        $bad = $this->segment($t, $this->line(['ts' => $t]));
+        $this->segment($t + 1800, $this->line(['ts' => $t + 1800]) . $this->line(['ts' => $t + 1800]));
+        $badName = basename($bad, '.seg');
+        Flusher::$lock = function ($fh) use ($badName) {
+            if (str_contains(stream_get_meta_data($fh)['uri'], '/' . $badName . '.')) {
+                throw new \ErrorException('fread(): Read of 8192 bytes failed with errno=5 Input/output error');
+            }
+
+            return flock($fh, LOCK_EX | LOCK_NB);
+        };
+        $rep = Flusher::run();
+        $this->assertNull($rep['stopped']);
+        $this->assertSame(1, $rep['segments']);
+        $this->assertSame(2, $this->sum('stat_bucket', 'n'));
+        $this->assertSame('1', file_get_contents($this->nodeDir() . '/' . $badName . '.try'));
+        $this->assertNull(\DreamFactory\Core\Statistics\Backoff::active('db', time()));
+        $this->forceRecovery();
+        Flusher::run();
+        $this->forceRecovery();
+        $rep = Flusher::run();
+        $this->assertSame(1, $rep['bad']);
+        $this->assertMatchesRegularExpression('/^' . $badName . '\.\d+\.bad$/', $this->files()[0]);
+    }
+
     /** Makes claimed (.ing) files old enough to be recovered. */
     private function forceRecovery(): void
     {

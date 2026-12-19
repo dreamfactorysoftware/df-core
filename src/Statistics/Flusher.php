@@ -3,6 +3,7 @@
 namespace DreamFactory\Core\Statistics;
 
 use Illuminate\Database\Connection;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -241,6 +242,12 @@ final class Flusher
 
     // ---- file side --------------------------------------------------------------------------------------------
 
+    /** True for a regular file that is not a symbolic link. */
+    private static function regularFile(string $path): bool
+    {
+        return !@is_link($path) && @is_file($path);
+    }
+
     /** Existing, distinct segment roots. */
     public static function roots(): array
     {
@@ -286,6 +293,10 @@ final class Flusher
         }
         $newest = $mtimes === [] ? 0 : max($mtimes);
         foreach ($list as $f) {
+            if (preg_match('/^\d{12}(?:-\d{1,2})?\.(?:seg|\d{9,11}-[0-9a-f]{4}\.ing)$/', $f) &&
+                !self::regularFile($dir . DIRECTORY_SEPARATOR . $f)) {
+                continue;   // a directory or link with a segment name is never read or renamed
+            }
             if (preg_match('/^(\d{12})(-\d{1,2})?\.seg$/', $f, $m)) {
                 $present[$m[1] . ($m[2] ?? '')] = true;
                 $start = self::nameTime($m[1]);
@@ -622,9 +633,20 @@ final class Flusher
         $parts = [];
         $held = [];
         try {
+            self::services($c);   // database reads stay outside the per-file error handling below
             foreach ($batch as [$path, $base]) {
                 $agg = self::newAggregate($nodeId);
-                $meta = self::readFile($c, $path, $agg, $held);
+                try {
+                    $meta = self::readFile($c, $path, $agg, $held);
+                } catch (\Throwable $e) {
+                    if ($e instanceof \PDOException || $e instanceof QueryException || Sql::isTransient($e)) {
+                        throw $e;
+                    }
+                    // a file that cannot be read never stops the others: it counts as a failed try (see failed())
+                    self::release($path, $held);
+                    self::failed($dir, $path, $base, $now, $rep, $noFiles);
+                    continue;
+                }
                 if ($meta === null) {
                     continue;   // vanished
                 }
@@ -762,7 +784,7 @@ final class Flusher
         $services = self::services($c);
         $rest = '';
         while (!feof($fh)) {
-            $chunk = fread($fh, 1048576);
+            $chunk = @fread($fh, 1048576);
             if ($chunk === false || $chunk === '') {
                 break;
             }

@@ -162,6 +162,39 @@ class BackoffTest extends StatsDbTestCase
         $this->assertSame($limit, ini_get('max_execution_time'));
     }
 
+    public function testInlineRunOnASlowDatabaseEndsAtItsDeadlineAndPausesTheNode()
+    {
+        Flusher::$early = true;
+        $now = time();
+        for ($i = 0; $i < 3 * Flusher::MIN_CLOSED; $i++) {
+            $t = $now - 3600 - $i * SegmentWriter::period();
+            $this->segment($t, $this->line(['ts' => $t]));
+        }
+        // every statement takes 150 ms, so the budgets (checked between steps) alone would let many add up
+        $this->c->beforeExecuting(function () {
+            usleep(150000);
+        });
+        $t = microtime(true);
+        Flusher::onSegmentCreated($this->nodeDir(), gmdate('YmdHi') . '.seg', $now, true);
+        $this->assertLessThan(Sql::WEB_RUN_SECONDS + 0.5, microtime(true) - $t);
+        $this->assertSame('db_busy', Backoff::active('db')['reason']);
+        $this->assertSame(0.0, Sql::$deadline);
+        // what was not stored stays for a later run
+        $this->assertNotEmpty(glob($this->nodeDir() . '/*.{seg,ing}', GLOB_BRACE));
+    }
+
+    public function testDeadlineStopsStatementsOnlyInsideTheRun()
+    {
+        $c = Sql::connection();
+        try {
+            Sql::withDeadline(-1, fn() => $c->select('select 1'));
+            $this->fail('a statement started after the deadline');
+        } catch (\DreamFactory\Core\Statistics\DeadlineReached $e) {
+            $this->assertTrue(Sql::isTransient($e));
+        }
+        $this->assertCount(1, $c->select('select 1'));
+    }
+
     public function testRequestThatDidNotSendItsResponseDoesNoDatabaseWork()
     {
         Flusher::$early = true;

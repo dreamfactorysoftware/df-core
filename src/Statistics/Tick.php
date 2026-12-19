@@ -166,10 +166,12 @@ final class Tick
             if ($f !== null) {
                 NodeFiles::touch($f);
             }
-            $rep = Flusher::run(new Budget(500, 2097152));
-            if ($rep['stopped'] === null || $rep['stopped'] === 'budget' || $rep['stopped'] === 'staging_full') {
-                Rollup::maybeRun(new Budget(2000), ['inline' => true]);
-            }
+            Sql::withDeadline(Sql::WEB_RUN_SECONDS, function () {
+                $rep = Flusher::run(new Budget(500, 2097152));
+                if ($rep['stopped'] === null || $rep['stopped'] === 'budget' || $rep['stopped'] === 'staging_full') {
+                    Rollup::maybeRun(new Budget(2000), ['inline' => true]);
+                }
+            });
         } catch (\Throwable $e) {
             Guard::caught('tick', $e);
         } finally {

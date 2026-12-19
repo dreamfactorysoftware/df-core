@@ -1413,11 +1413,15 @@ final class Flusher
                 }
             } catch (\Throwable $e) {
             }
-            $rep = self::run(new Budget(500, 2097152), ['now' => $now]);
-            if ($rep['stopped'] === null || $rep['stopped'] === 'budget' || $rep['stopped'] === 'staging_full') {
-                // the node directory keeps the next due time, so most minutes need no database connection
-                Rollup::maybeRun(new Budget(2000), ['now' => $now, 'hint_dir' => $dir, 'inline' => true]);
-            }
+            // the budgets are checked between steps; the deadline also stops a slow database from adding up many
+            // quick statements, so the worker is free again after a few seconds whatever the database does
+            Sql::withDeadline(Sql::WEB_RUN_SECONDS, function () use ($now, $dir) {
+                $rep = self::run(new Budget(500, 2097152), ['now' => $now]);
+                if ($rep['stopped'] === null || $rep['stopped'] === 'budget' || $rep['stopped'] === 'staging_full') {
+                    // the node directory keeps the next due time, so most minutes need no database connection
+                    Rollup::maybeRun(new Budget(2000), ['now' => $now, 'hint_dir' => $dir, 'inline' => true]);
+                }
+            });
         } catch (\Throwable $e) {
             Guard::caught('inline', $e);
         } finally {

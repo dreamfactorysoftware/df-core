@@ -48,6 +48,18 @@ final class Sql
     /** Statement timeout in seconds for connections opened from now on (0: by context, see timeout()). */
     public static int $timeout = 0;
 
+    /**
+     * End of the current web-side run (microtime; 0: none): no statement starts on the statistics connection after it,
+     * so many quick statements on a slow database cannot add up beyond the run's time (see withDeadline()).
+     */
+    public static float $deadline = 0.0;
+
+    /** Seconds a run started from a web request (after its response, or the loopback tick) may take in all. */
+    public const WEB_RUN_SECONDS = 3.0;
+
+    /** @var \WeakMap<Connection,bool>|null connections that check the deadline */
+    private static ?\WeakMap $checked = null;
+
     private static bool $configured = false;
 
     public static function name(): string
@@ -62,10 +74,10 @@ final class Sql
     public static function connection(): Connection
     {
         if (self::$fixed !== null) {
-            return DB::connection(self::$fixed);
+            return self::checkDeadline(DB::connection(self::$fixed));
         }
         if (self::$configured) {
-            return DB::connection(self::CONNECTION);
+            return self::checkDeadline(DB::connection(self::CONNECTION));
         }
         $default = (string)config('database.default');
         $cfg = config('database.connections.' . $default);
@@ -85,6 +97,7 @@ final class Sql
                 throw new \RuntimeException('Lost connection to the statistics database; it is not re-established ' .
                     'within a run.');
             });
+            self::checkDeadline($c);
             self::open($c);
             self::setLimits($c);
 
@@ -103,6 +116,35 @@ final class Sql
         }
 
         return PHP_SAPI === 'cli' ? self::TIMEOUT_CONSOLE : self::TIMEOUT_WEB;
+    }
+
+    /** Runs $fn with no statistics statement started more than $seconds from now (see $deadline). */
+    public static function withDeadline(float $seconds, callable $fn): mixed
+    {
+        $prev = self::$deadline;
+        self::$deadline = microtime(true) + $seconds;
+        try {
+            return $fn();
+        } finally {
+            self::$deadline = $prev;
+        }
+    }
+
+    /** Makes $c refuse statements once the deadline has passed (registered once per connection). */
+    private static function checkDeadline(Connection $c): Connection
+    {
+        self::$checked ??= new \WeakMap();
+        if (!isset(self::$checked[$c])) {
+            self::$checked[$c] = true;
+            $c->beforeExecuting(function () {
+                if (self::$deadline > 0 && microtime(true) > self::$deadline) {
+                    throw new DeadlineReached('The statistics run reached its time limit; it continues with a ' .
+                        'later run.');
+                }
+            });
+        }
+
+        return $c;
     }
 
     /** Runs $fn with connections opened inside it using a statement timeout of $seconds. */
@@ -459,6 +501,9 @@ final class Sql
      */
     public static function isTransient(\Throwable $e): bool
     {
+        if ($e instanceof DeadlineReached) {
+            return true;
+        }
         $info = ($e instanceof \PDOException) ? ($e->errorInfo ?? null) : null;
         $state = is_array($info) ? (string)($info[0] ?? '') : (string)$e->getCode();
         $native = is_array($info) ? (string)($info[1] ?? '') : '';

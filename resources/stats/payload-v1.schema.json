@@ -1,0 +1,604 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "urn:dreamfactory:stats:payload-v1",
+  "title": "DreamFactory request statistics report, version 1",
+  "description": "Closed daily request statistics of one DreamFactory environment in export form: counts, keyed hashes and configuration facts. It contains no names of services, tools, hosts, databases, apps, users or custom types, no ids of apps, roles or users, no host names, IP addresses, emails, request or response data, queries or credentials.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "payload",
+    "payload_version",
+    "env_id",
+    "parent_env_id",
+    "install_pk",
+    "product",
+    "environment",
+    "generated_at",
+    "period",
+    "days",
+    "summary",
+    "integrity",
+    "attestation"
+  ],
+  "definitions": {
+    "hex64": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "day": {
+      "type": "integer",
+      "minimum": 19700101,
+      "maximum": 99991231
+    },
+    "row": {
+      "type": "array",
+      "minItems": 27,
+      "maxItems": 27,
+      "items": [
+        {
+          "type": "string",
+          "maxLength": 40,
+          "enum": [
+            "e",
+            "i",
+            "x"
+          ]
+        },
+        {
+          "type": "string",
+          "maxLength": 40
+        },
+        {
+          "type": "string",
+          "maxLength": 40
+        },
+        {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^([0-9a-f]{16})?$"
+        },
+        {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^([a-z0-9_]{1,40}|custom:[0-9a-f]{8})?$"
+        },
+        {
+          "type": "string",
+          "maxLength": 24
+        },
+        {
+          "type": "string",
+          "maxLength": 40
+        },
+        {
+          "type": "string",
+          "maxLength": 40
+        },
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
+        },
+        {
+          "type": "string",
+          "maxLength": 40
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "string",
+          "maxLength": 40
+        },
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "string",
+          "maxLength": 40,
+          "enum": [
+            "",
+            "admin_ui",
+            "builtin_key",
+            "api_docs",
+            "file_manager",
+            "none",
+            "user_app"
+          ]
+        },
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
+        },
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
+        },
+        {
+          "type": "string",
+          "maxLength": 40
+        },
+        {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^([0-9a-f]{16}|~unknown|~other)?$"
+        },
+        {
+          "type": "string",
+          "maxLength": 40
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        }
+      ],
+      "additionalItems": false
+    },
+    "adjust_row": {
+      "type": "array",
+      "minItems": 28,
+      "maxItems": 28,
+      "items": [
+        {
+          "$ref": "#/definitions/day"
+        },
+        {
+          "type": "string",
+          "maxLength": 40,
+          "enum": [
+            "e",
+            "i",
+            "x"
+          ]
+        },
+        {
+          "type": "string",
+          "maxLength": 40
+        },
+        {
+          "type": "string",
+          "maxLength": 40
+        },
+        {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^([0-9a-f]{16})?$"
+        },
+        {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^([a-z0-9_]{1,40}|custom:[0-9a-f]{8})?$"
+        },
+        {
+          "type": "string",
+          "maxLength": 24
+        },
+        {
+          "type": "string",
+          "maxLength": 40
+        },
+        {
+          "type": "string",
+          "maxLength": 40
+        },
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
+        },
+        {
+          "type": "string",
+          "maxLength": 40
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "string",
+          "maxLength": 40
+        },
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "string",
+          "maxLength": 40,
+          "enum": [
+            "",
+            "admin_ui",
+            "builtin_key",
+            "api_docs",
+            "file_manager",
+            "none",
+            "user_app"
+          ]
+        },
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
+        },
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
+        },
+        {
+          "type": "string",
+          "maxLength": 40
+        },
+        {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^([0-9a-f]{16}|~unknown|~other)?$"
+        },
+        {
+          "type": "string",
+          "maxLength": 40
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        }
+      ],
+      "additionalItems": false
+    },
+    "dayRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "day",
+        "rows",
+        "adjust",
+        "snapshot",
+        "facts",
+        "quality",
+        "digest",
+        "prev_head",
+        "head"
+      ],
+      "properties": {
+        "day": {
+          "$ref": "#/definitions/day"
+        },
+        "env": {
+          "type": "string",
+          "pattern": "^[0-9a-f-]{36}$"
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/row"
+          }
+        },
+        "adjust": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/adjust_row"
+          }
+        },
+        "snapshot": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "snapshot_digest": {
+          "$ref": "#/definitions/hex64"
+        },
+        "facts": {
+          "type": "object",
+          "required": [
+            "sum"
+          ],
+          "properties": {
+            "sum": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "quality": {
+          "type": "object"
+        },
+        "digest": {
+          "$ref": "#/definitions/hex64"
+        },
+        "prev_head": {
+          "$ref": "#/definitions/hex64"
+        },
+        "head": {
+          "$ref": "#/definitions/hex64"
+        }
+      }
+    }
+  },
+  "properties": {
+    "payload": {
+      "const": "df-stat"
+    },
+    "payload_version": {
+      "const": 1
+    },
+    "env_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "parent_env_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "install_pk": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[A-Za-z0-9+/]{43}=$"
+    },
+    "product": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "edition",
+        "is_trial",
+        "license_key_sha256"
+      ],
+      "properties": {
+        "version": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "edition": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 16
+        },
+        "is_trial": {
+          "type": "boolean"
+        },
+        "license_key_sha256": {
+          "oneOf": [
+            {
+              "$ref": "#/definitions/hex64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "environment": {
+      "enum": [
+        "production",
+        "non-production",
+        "unspecified"
+      ]
+    },
+    "generated_at": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "period": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "from",
+        "to"
+      ],
+      "properties": {
+        "from": {
+          "$ref": "#/definitions/day"
+        },
+        "to": {
+          "$ref": "#/definitions/day"
+        }
+      }
+    },
+    "days": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/dayRecord"
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requests",
+        "calls",
+        "requests_uncached",
+        "failed",
+        "mcp_tool_calls",
+        "system_mcp_tool_calls",
+        "ai_gw",
+        "unique_apis",
+        "max_active_connectors",
+        "max_nodes"
+      ],
+      "properties": {
+        "requests": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "requests_uncached": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mcp_tool_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "system_mcp_tool_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ai_gw": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unique_apis": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_active_connectors": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_nodes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "integrity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "first_day",
+        "head",
+        "ack_head",
+        "ack_day",
+        "journal",
+        "verify"
+      ],
+      "properties": {
+        "first_day": {
+          "type": "integer"
+        },
+        "head": {
+          "oneOf": [
+            {
+              "$ref": "#/definitions/hex64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ack_head": {
+          "oneOf": [
+            {
+              "$ref": "#/definitions/hex64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ack_day": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "journal": {
+          "enum": [
+            "on",
+            "off",
+            "pending",
+            "unwritable",
+            "mismatch"
+          ]
+        },
+        "verify": {
+          "type": "string",
+          "maxLength": 40
+        }
+      }
+    },
+    "attestation": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^DF-STAT v1 [0-9a-f]{12} \\d{4}-\\d{2} rv=\\d+ days=\\d+/\\d+ requests=\\d+ calls=\\d+ head=[0-9a-f]{16}( open=\\d+)? chk=[0-9a-f]{4}$"
+    },
+    "signature": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9+/]{86}==$",
+      "description": "Base64 Ed25519 signature by install_pk over the raw sha256 of the canonical JSON of this document without the signature member."
+    }
+  }
+}

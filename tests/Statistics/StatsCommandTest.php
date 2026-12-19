@@ -1,0 +1,191 @@
+<?php
+
+namespace DreamFactory\Core\Tests\Statistics;
+
+require_once __DIR__ . '/StatsClosedTestCase.php';
+
+use DreamFactory\Core\Statistics\Canonical;
+use DreamFactory\Core\Statistics\Flusher;
+use DreamFactory\Core\Statistics\Journal;
+use DreamFactory\Core\Statistics\Rollup;
+use DreamFactory\Core\Statistics\Sql;
+use DreamFactory\Core\Statistics\Statistics;
+use Illuminate\Console\Scheduling\Schedule;
+use Illuminate\Support\Facades\Artisan;
+
+class StatsCommandTest extends StatsClosedTestCase
+{
+    private function stats(string $action, array $opts = []): array
+    {
+        $code = Artisan::call('df:stats', ['action' => $action] + $opts);
+
+        return [$code, Artisan::output()];
+    }
+
+    public function testStatusAndUnknownAction()
+    {
+        [$code, $out] = $this->stats('status');
+        $this->assertSame(0, $code);
+        $this->assertMatchesRegularExpression('/report submission\s*\|\s*disabled/', $out);
+        $this->assertMatchesRegularExpression('/enabled\s*\|\s*yes/', $out);
+        $this->assertSame(2, $this->stats('nonsense')[0]);
+    }
+
+    public function testAMissingNameSaltIsShownInStatusShowAndTheSummary()
+    {
+        [, $out] = $this->stats('status');
+        $this->assertMatchesRegularExpression('/day close\s*\|\s*ok/', $out);
+        $this->assertSame(['status' => 'ok', 'reason' => null], Statistics::summary()['day_close']);
+
+        $this->c->table('stat_state')->where('name', 'name_salt')->delete();
+        [$code, $out] = $this->stats('status');
+        $this->assertSame(0, $code);
+        $this->assertMatchesRegularExpression('/day close\s*\|\s*stopped: the name_salt row/', $out);
+        [$code, $out] = $this->stats('show');
+        $this->assertSame(0, $code);
+        $this->assertStringContainsString('day close: stopped: the name_salt row', $out);
+        $this->assertSame(['status' => 'stopped', 'reason' => 'name_salt_missing'], Statistics::summary()['day_close']);
+    }
+
+    public function testFlushRollupShowVerifyExport()
+    {
+        // segments as the recorder writes them, for a day that can close
+        $day = Sql::day(time() - 3 * 86400);
+        $iso = gmdate('Y-m-d', Sql::dayStart($day));
+        $month = substr($iso, 0, 7);
+        $t = Sql::dayStart($day) + 3600;
+        $lines = '';
+        for ($i = 0; $i < 5; $i++) {
+            $lines .= $this->line(['ts' => $t + $i]) . "\n";
+        }
+        $lines .= $this->line(['ts' => $t, 'status' => 401, 'stop' => 'auth', 'svc_id' => 0, 'svc_name' => '',
+                'svc_type' => '']) . "\n";
+        $this->segment($t, $lines);
+        Sql::setState($this->c, 'first_day', (string)$day);
+        [$code, $out] = $this->stats('flush', ['--all' => true]);
+        $this->assertSame(0, $code, $out);
+        $this->assertMatchesRegularExpression('/lines\s*\|\s*6/', $out);
+        Rollup::$dbNow = time();
+        [$code, $out] = $this->stats('rollup', ['--force' => true]);
+        $this->assertSame(0, $code, $out);
+        $this->assertGreaterThanOrEqual(1, $this->rows('stat_chain'));
+        [$code, $out] = $this->stats('show', ['--from' => $iso, '--to' => $iso, '--view' => 'requests',
+            '--by' => 'service,status', '--json' => true]);
+        $this->assertSame(0, $code);
+        $rows = json_decode($out, true);
+        $this->assertSame([['day' => $day, 'service_id' => 5, 'service_name' => 'db', 'service_type' => 'mysql',
+            'status' => 200, 'value' => 5]], $rows);
+        [$code, $out] = $this->stats('show', ['--view' => 'nope']);
+        $this->assertSame(2, $code);
+        [$code, $out] = $this->stats('show');
+        $this->assertSame(0, $code);
+        $this->assertStringContainsString('month', $out);
+        [$code, $out] = $this->stats('verify');
+        $this->assertSame(0, $code, $out);
+        $this->assertStringStartsWith('OK:', trim($out));
+        // export file = admin API report
+        $file = $this->dir . '/export.json';
+        [$code, $out] = $this->stats('export', ['--month' => $month, '--out' => $file]);
+        $this->assertSame(0, $code, $out);
+        $p = json_decode(file_get_contents($file), true);
+        $q = Statistics::report(intdiv($day, 100) * 100 + 1, intdiv($day, 100) * 100 +
+            (int)gmdate('t', Sql::dayStart($day)));
+        unset($p['generated_at'], $p['signature'], $q['generated_at'], $q['signature']);
+        $this->assertSame(Canonical::encode($q), Canonical::encode($p));
+        $this->assertSame(5, $p['summary']['requests']);
+        [$code, $out] = $this->stats('verify', ['--file' => $file]);
+        $this->assertSame(0, $code, $out);
+        // attestation of an open month needs --partial
+        $lastOfMonth = (int)gmdate('t', Sql::dayStart($day)) === $day % 100;
+        $this->assertSame($lastOfMonth ? 0 : 1, $this->stats('attest', ['--month' => $month])[0]);
+        [$code, $out] = $this->stats('attest', ['--month' => $month, '--partial' => true]);
+        $this->assertSame(0, $code);
+        $this->assertMatchesRegularExpression('/^DF-STAT v1 [0-9a-f]{12} ' . $month . ' rv=1 days=\d+\/\d+ requests=5 calls=5 ' .
+            'head=[0-9a-f]{16}( open=\d+)? chk=[0-9a-f]{4}$/', trim($out));
+        // a changed stored row makes verify fail
+        $this->c->table('stat_day')->update(['n' => 50]);
+        $this->assertSame(1, $this->stats('verify')[0]);
+        // licence report submission stays off
+        [$code, $out] = $this->stats('checkin');
+        $this->assertSame(0, $code);
+        $this->assertStringContainsString('disabled', $out);
+    }
+
+    public function testRebuildAndPurge()
+    {
+        $this->stageDay(20261201);
+        $this->closeThrough(20261201, 20261201);
+        $this->c->table('stat_day')->delete();
+        $this->assertSame(1, $this->stats('verify')[0]);
+        $this->assertSame(2, $this->stats('rebuild')[0]);
+        [$code, $out] = $this->stats('rebuild', ['--from-journal' => true]);
+        $this->assertSame(0, $code, $out);
+        $this->assertSame(0, $this->stats('verify')[0]);
+        $this->assertSame(2, $this->stats('purge')[0]);
+        $this->assertTrue($this->c->getSchemaBuilder()->hasTable('stat_chain'));
+        $this->c->getSchemaBuilder()->create('migrations', function ($t) {
+            $t->increments('id');
+            $t->string('migration');
+            $t->integer('batch');
+        });
+        [$code, $out] = $this->stats('purge', ['--confirm' => true]);
+        $this->assertSame(0, $code, $out);
+        foreach (Sql::TABLES as $t) {
+            $this->assertFalse($this->c->getSchemaBuilder()->hasTable($t), $t);
+        }
+        $this->assertDirectoryDoesNotExist($this->journalDir);
+        // running the migration again creates them
+        $this->migrate($this->c);
+        $this->assertTrue($this->c->getSchemaBuilder()->hasTable('stat_chain'));
+    }
+
+    public function testRootRunCreatesNoFilesAndLogsToStderr()
+    {
+        if (!function_exists('posix_geteuid') || posix_geteuid() !== 0 || @fileowner(storage_path()) === 0) {
+            $this->markTestSkipped('needs a root run on a storage tree owned by another user');
+        }
+        $this->stageDay(20261201);
+        Sql::setState($this->c, 'first_day', '20261201');
+        Rollup::$dbNow = time();
+        [$code, $out] = $this->stats('rollup', ['--force' => true]);
+        $this->assertSame(0, $code, $out);
+        $this->assertSame('stderr', config('logging.default'));
+        $this->assertTrue(Flusher::$noNewFiles);
+        $this->assertDirectoryDoesNotExist($this->journalDir);
+        $this->assertSame('pending', Sql::state($this->c, Journal::STATUS));
+    }
+
+    public function testSchedulerEntry()
+    {
+        $events = array_map(fn($e) => $e->command, app(Schedule::class)->events());
+        $found = array_filter($events, fn($c) => is_string($c) && str_contains($c, 'df:stats') &&
+            str_contains($c, 'rollup --scheduled'));
+        $this->assertCount(1, $found, json_encode($events));
+        $e = array_values(array_filter(app(Schedule::class)->events(),
+            fn($e) => is_string($e->command) && str_contains($e->command, 'df:stats')))[0];
+        $this->assertSame('*/5 * * * *', $e->expression);
+        $this->assertFalse($e->withoutOverlapping);
+    }
+
+    public function testFacadeReadsIncludeTheCurrentSegment()
+    {
+        Flusher::$early = true;
+        $now = time();
+        // a segment still being written (the current period) is included by refresh()
+        $this->segment($now, $this->line(['ts' => $now]) . "\n" . $this->line(['ts' => $now]) . "\n");
+        Statistics::refresh(2000);
+        $s = Statistics::summary();
+        $this->assertSame(2, $s['today']['requests']);
+        $this->assertCount(1, Statistics::nodes());
+        $this->assertNotNull(Statistics::snapshot(Sql::day($now))['inventory']);
+        $i = Statistics::integrity();
+        $this->assertSame('ok', $i['verify']['status']);
+        $this->assertFalse($i['checkin']['enabled']);
+        $this->assertSame([], $i['journal']['path_in_file_service']);
+        $this->assertSame(2, array_sum(array_column(Statistics::daily(Sql::day($now), Sql::day($now), 'requests', []),
+            'value')));
+        $this->assertSame(2, array_sum(array_column(Statistics::hourly(Sql::day($now)), 'requests')));
+        $this->assertSame(['requests', 'requests_incl_admin_ui', 'calls', 'requests_uncached', 'calls_uncached',
+            'failed', 'internal', 'scripts', 'console', 'unique_apis', 'agents'], Statistics::VIEWS);
+    }
+}

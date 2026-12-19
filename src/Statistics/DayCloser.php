@@ -1,0 +1,370 @@
+<?php
+
+namespace DreamFactory\Core\Statistics;
+
+use Illuminate\Database\Connection;
+
+/**
+ * Closes one UTC day: aggregates its hourly rows into immutable daily rows with derived columns, takes the pending
+ * late adjustments, computes the day facts and the quality block, and appends one row to the hash chain
+ * (digest over the canonical export form, head = sha256(previous head || digest), MAC with an APP_KEY-derived key).
+ * Everything happens in one fenced transaction; stat_chain is unique per day, so a day closes once.
+ */
+final class DayCloser
+{
+    /** A day closes when both the PHP clock and the database clock are this far past its end. */
+    public const CLOSE_AFTER = 172800;
+
+    public const SYSTEM_TYPES = ['system', 'user', 'api_docs', 'logs', 'cache', 'email', 'mcp', 'system_mcp', 'agents'];
+    public const AUTH_GROUPS = ['OAuth', 'LDAP', 'SSO'];
+    public const AUTH_TYPES = ['saml', 'oidc', 'azure_ad', 'adldap'];
+    public const SYSTEM_GROUPS = ['System', 'User', 'Email', 'Log', 'Cache', 'API Doc', 'Limit', 'Event'];
+    public const DATA_GROUPS = ['Database', 'Big Data', 'Remote Service', 'IoT', 'Notification', 'Source Control'];
+    public const BUILTIN_APPS = ['admin' => 'admin_ui', 'api_docs' => 'api_docs', 'file_manager' => 'file_manager'];
+
+    public const QUALITY_FLAGS = [
+        'hop_invalid'        => LineFormat::HOP_INVALID,
+        'hop_orphan'         => LineFormat::HOP_ORPHAN,
+        'hop_untrusted_base' => LineFormat::HOP_UNTRUSTED_BASE,
+        'unmarked_loopback'  => LineFormat::UNMARKED_LOOPBACK,
+        'no_request_handled' => LineFormat::NO_REQUEST_HANDLED,
+        'unresolved_service' => LineFormat::UNRESOLVED_SERVICE,
+        'fallback_rows'      => LineFormat::FALLBACK_SAMPLED,
+    ];
+
+    /** Node counters whose growth since the previous close is reported in the quality block. */
+    public const NODE_COUNTERS = ['bad_segments', 'stale_segments', 'adopted_segments', 'dropped_lines'];
+
+    /** True when day $day may close at PHP time $now and database time $dbNow. */
+    public static function due(int $day, int $now, int $dbNow): bool
+    {
+        $end = Sql::dayStart($day) + 86400;
+
+        return $now >= $end + self::CLOSE_AFTER && $dbNow >= $end + self::CLOSE_AFTER;
+    }
+
+    /** True when rows for $day or earlier are still staged (buckets, hop rows, distinct ids). */
+    public static function staged(Connection $c, int $day): bool
+    {
+        foreach (['stat_bucket', 'stat_hop', 'stat_bucket_ids'] as $t) {
+            if ($c->table($t)->where('day', '<=', $day)->exists()) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Derived columns of a row (computed at close and for adjustments).
+     *
+     * @param array $appNames app id => name of the built-in apps
+     */
+    public static function derive(array $r, string $nameKey, array $appNames): array
+    {
+        $type = (string)$r['service_type'];
+        $group = $type === '' ? '' : Names::groupOf($type);
+        $sid = Dims::int($r['service_id']);
+        if ($type === '') {
+            $class = '';
+            $connector = '';
+        } else {
+            if (in_array($group, self::AUTH_GROUPS, true) || in_array($type, self::AUTH_TYPES, true)) {
+                $class = 'auth';
+            } elseif (in_array($group, self::SYSTEM_GROUPS, true)) {
+                $class = 'system';
+            } elseif ($group === 'MCP') {
+                $class = 'mcp';
+            } elseif ($group === 'AI' || $group === 'AI Chat') {
+                $class = 'ai';
+            } elseif ($group === 'Script') {
+                $class = 'script';
+            } elseif ($group === 'File') {
+                $class = 'file';
+            } elseif (in_array($group, self::DATA_GROUPS, true)) {
+                $class = 'data';
+            } else {
+                $class = 'other';
+            }
+            if ($group === 'Database' || $group === 'Big Data') {
+                $connector = 'database';
+            } elseif ($group === 'File' && $type !== 'local_file') {
+                $connector = 'file_remote';
+            } elseif ($type === 'rws' || $type === 'soap') {
+                $connector = 'remote_api';
+            } elseif ($group === 'AI' || $group === 'AI Chat') {
+                $connector = 'ai';
+            } elseif ($group === 'Script') {
+                $connector = 'script';
+            } else {
+                $connector = 'other';
+            }
+        }
+        $isSystem = in_array($class, ['system', 'auth', 'mcp'], true) || in_array($type, self::SYSTEM_TYPES, true);
+
+        $app = Dims::int($r['app_id']);
+        $admin = Dims::int($r['admin']) === 1;
+        if ($app === 0) {
+            $appClass = 'none';
+        } elseif (isset($appNames[$app], self::BUILTIN_APPS[$appNames[$app]])) {
+            $appClass = $admin ? self::BUILTIN_APPS[$appNames[$app]] : 'builtin_key';
+        } else {
+            $appClass = 'user_app';
+        }
+
+        return [
+            'service_group'   => substr($group, 0, 24),
+            'service_class'   => $class,
+            'service_hash'    => Names::serviceHash($nameKey, $sid),
+            'tool_hash'       => Names::toolHash($nameKey, $sid, (string)$r['tool']),
+            'app_class'       => $appClass,
+            'is_system'       => $isSystem ? 1 : 0,
+            'connector_class' => $connector,
+            'type_x'          => substr(Names::typeX($nameKey, $type), 0, 40),
+            'group_x'         => substr(Names::groupX($nameKey, $group), 0, 24),
+        ];
+    }
+
+    /** app id => name of the built-in apps (admin, api_docs, file_manager). */
+    public static function builtinApps(Connection $c): array
+    {
+        $out = [];
+        try {
+            foreach ($c->table('app')->whereIn('name', array_keys(self::BUILTIN_APPS))->get(['id', 'name']) as $r) {
+                $r = (array)$r;
+                $out[Dims::int($r['id'])] = (string)$r['name'];
+            }
+        } catch (\Throwable $e) {
+        }
+
+        return $out;
+    }
+
+    public static function nameKey(Connection $c): string
+    {
+        $salt = Sql::state($c, 'name_salt');
+        if ($salt === null || $salt === '') {
+            throw new \RuntimeException('Request statistics name salt is missing.');
+        }
+
+        return Keys::deriveNameKey($salt);
+    }
+
+    /**
+     * Closes $day (the caller checked due() and staged()). Returns the chain row.
+     */
+    public static function close(Lease $lease, int $day, ?int $now = null): array
+    {
+        $now ??= time();
+
+        return $lease->transaction(function (Connection $c) use ($day, $now) {
+            if ($c->table('stat_chain')->where('day', $day)->exists()) {
+                return (array)$c->table('stat_chain')->where('day', $day)->first();
+            }
+            $nameKey = self::nameKey($c);
+            $apps = self::builtinApps($c);
+
+            // 1. hourly rows -> daily rows
+            $groups = [];
+            $lastId = 0;
+            do {
+                $batch = $c->table('stat_hour')->where('day', $day)->where('id', '>', $lastId)->orderBy('id')
+                    ->limit(5000)->get();
+                foreach ($batch as $r) {
+                    $r = (array)$r;
+                    $lastId = Dims::int($r['id']);
+                    $dims = Dims::normalize($r);
+                    $k = Dims::int($r['day']) . '|' . md5(Canonical::encode($dims));
+                    $m = Dims::measures($r);
+                    $groups[$k] = isset($groups[$k]) ? Dims::add($groups[$k], $m) : $dims + $m;
+                }
+            } while (count($batch) === 5000);
+            $rows = [];
+            foreach ($groups as $g) {
+                $dims = Dims::normalize($g);
+                $rows[] = ['day' => $day] + $dims + ['dims_key' => md5(Canonical::encode($dims))] +
+                    self::derive($dims, $nameKey, $apps) + Dims::measures($g);
+            }
+            Sql::insert($c, 'stat_day', $rows);
+
+            // 2. pending adjustments
+            $adjust = array_map(fn($r) => (array)$r,
+                $c->table('stat_adjust')->where('closed_in_day', 0)->orderBy('id')->get()->all());
+            $ids = array_map(fn($r) => Dims::int($r['id']), $adjust);
+            foreach (Sql::inChunks($ids) as $chunk) {
+                $c->table('stat_adjust')->whereIn('id', $chunk)->update(['closed_in_day' => $day]);
+            }
+
+            // 3. facts, 4. canonical rows, quality
+            $facts = DayFacts::compute($c, $day, $rows);
+            $canon = Canonical::rows($rows);
+            $canonAdjust = Canonical::adjustRows($adjust);
+            $quality = self::quality($c, $day, $rows, $adjust, $now);
+            $snapshot = $c->table('stat_snapshot')->where('day', $day)->value('digest');
+            $snapshot = ($snapshot === null || $snapshot === '') ? null : (string)$snapshot;
+            $envId = Keys::envFor($c, $day);
+
+            // 5. digest, head, MAC
+            $doc = Canonical::dayDocument($envId, $day, $canon, $canonAdjust, $snapshot, $facts, $quality);
+            $digest = Canonical::digest($doc);
+            $prev = $c->table('stat_chain')->where('day', '<', $day)->orderBy('day', 'desc')->value('head');
+            $prev = ($prev === null || $prev === '') ? Canonical::genesis($envId) : (string)$prev;
+            $head = Canonical::head($prev, $digest);
+            $entries = 0;
+            foreach ($rows as $r) {
+                if ($r['kind'] === 'e') {
+                    $entries += $r['n'];
+                }
+            }
+            $chain = [
+                'day'             => $day,
+                'rows'            => count($canon),
+                'entries'         => $entries,
+                'digest'          => $digest,
+                'snapshot_digest' => $snapshot ?? '',
+                'facts_digest'    => hash('sha256', Canonical::encode($facts)),
+                'adjust_digest'   => hash('sha256', Canonical::encode($canonAdjust)),
+                'prev_head'       => $prev,
+                'head'            => $head,
+                'mac'             => Canonical::mac($head, Keys::statKey()),
+                'quality'         => Canonical::encode($quality),
+                'day_facts'       => Canonical::encode($facts),
+                'version'         => substr((string)(config('app.version') ?: config('df.version') ?: ''), 0, 32),
+                'closed_at'       => $now,
+            ];
+            // 6. one chain row per day
+            $c->table('stat_chain')->insert($chain);
+            self::saveCounters($c, $now);
+
+            return $chain;
+        }, $now);
+    }
+
+    /**
+     * Quality block of a closed day. Counters kept per node (bad, stale, adopted segments, dropped lines, console
+     * drops) are reported as their growth since the previous close.
+     */
+    public static function quality(Connection $c, int $day, array $rows, array $adjust, int $now): array
+    {
+        $q = array_fill_keys(array_keys(self::QUALITY_FLAGS), 0);
+        $noData = true;
+        foreach ($rows as $r) {
+            $noData = false;
+            if ($r['kind'] !== 'e') {
+                continue;
+            }
+            foreach (self::QUALITY_FLAGS as $k => $bit) {
+                if (Dims::int($r['flags']) & $bit) {
+                    $q[$k] += Dims::int($r['n']);
+                }
+            }
+        }
+        $start = Sql::dayStart($day);
+        $segments = (array)$c->table('stat_segment')->whereBetween('ingested_at', [$start, $start + 86399])
+            ->selectRaw('COUNT(*) AS c, SUM(' . $c->getQueryGrammar()->wrap('bad_lines') . ') AS b')->first();
+
+        $nodeIds = array_map('intval',
+            $c->table('stat_distinct')->where('day', $day)->where('kind', 'node')->pluck('ref_id')->all());
+        $nodes = [];
+        foreach (Sql::inChunks($nodeIds) as $chunk) {
+            foreach ($c->table('stat_node')->whereIn('id', $chunk)->get() as $n) {
+                $nodes[] = (array)$n;
+            }
+        }
+        $sapis = [];
+        $versions = [];
+        $keys = [];
+        $skewNodes = 0;
+        $maxSkew = 0;
+        $unwritable = 0;
+        foreach ($nodes as $n) {
+            $sapis[(string)$n['sapi']] = true;
+            $versions[(string)$n['version']] = true;
+            $keys[] = (string)$n['node_key'];
+            $skew = abs(Dims::int($n['skew_s']));
+            if ($skew > 60) {
+                $skewNodes++;
+            }
+            $maxSkew = max($maxSkew, $skew);
+            if (Dims::int($n['storage_ok']) === 0) {
+                $unwritable++;
+            }
+        }
+        sort($keys, SORT_STRING);
+        $sapis = array_keys($sapis);
+        sort($sapis, SORT_STRING);
+        $versions = array_values(array_filter(array_keys($versions), fn($v) => $v !== ''));
+        sort($versions, SORT_STRING);
+
+        $perHour = [];
+        foreach ($c->table('stat_distinct')->where('day', $day)->where('kind', 'node_h')->pluck('ref_id') as $ref) {
+            $h = Dims::int($ref) % 100;
+            $perHour[$h] = ($perHour[$h] ?? 0) + 1;
+        }
+        $delta = self::counterDelta($c);
+        $collapse = json_decode((string)Sql::state($c, 'collapse:' . $day), true);
+        $journal = Sql::state($c, 'journal:status');
+
+        return $q + [
+                'nodes_seen'               => count($nodes),
+                'max_nodes_per_hour'       => $perHour === [] ? 0 : max($perHour),
+                'segments'                 => Dims::int($segments['c'] ?? 0),
+                'bad_lines'                => Dims::int($segments['b'] ?? 0),
+                'bad_segments'             => $delta['bad_segments'],
+                'stale_segments'           => $delta['stale_segments'],
+                'adopted_segments'         => $delta['adopted_segments'],
+                'dropped_lines'            => $delta['dropped_lines'],
+                'console_dropped'          => $delta['console_dropped'],
+                'late_rows'                => count($adjust),
+                'collapsed_rows'           => is_array($collapse) ? Dims::int($collapse['rows'] ?? 0) : 0,
+                'collapse_level'           => is_array($collapse) ? Dims::int($collapse['level'] ?? 0) : 0,
+                'bucket_backlog_max'       => Dims::int(Sql::state($c, 'backlog:' . $day)),
+                'skew_nodes'               => $skewNodes,
+                'max_skew_s'               => $maxSkew,
+                'storage_unwritable_nodes' => $unwritable,
+                'overflow_user'            => Dims::int(Sql::state($c, 'overflow_user:' . $day)),
+                'sapis'                    => $sapis,
+                'cache_store'              => (string)config('cache.default', ''),
+                'db_driver'                => Sql::driver($c),
+                'enabled_all_day'          => Config::enabled() ? 1 : 0,
+                'journal'                  => ($journal !== null && $journal !== '') ? $journal :
+                    (Config::journal() ? 'on' : 'off'),
+                'no_data'                  => ($noData && $adjust === []) ? 1 : 0,
+                'version_changes'          => $versions,
+                'clone_hint'               => substr(hash('sha256', implode(',', $keys)), 0, 16),
+            ];
+    }
+
+    /** Current totals of the per-node counters and console drops. */
+    private static function counters(Connection $c): array
+    {
+        $g = $c->getQueryGrammar();
+        $sel = implode(', ', array_map(fn($k) => 'SUM(' . $g->wrap($k) . ') AS ' . $g->wrap($k),
+            self::NODE_COUNTERS));
+        $r = (array)$c->table('stat_node')->selectRaw($sel)->first();
+        $out = [];
+        foreach (self::NODE_COUNTERS as $k) {
+            $out[$k] = Dims::int($r[$k] ?? 0);
+        }
+        $out['console_dropped'] = Dims::int(Sql::state($c, 'console_dropped'));
+
+        return $out;
+    }
+
+    private static function counterDelta(Connection $c): array
+    {
+        $cur = self::counters($c);
+        $prev = json_decode((string)Sql::state($c, 'quality:counters'), true);
+        $out = [];
+        foreach ($cur as $k => $v) {
+            $out[$k] = max(0, $v - (is_array($prev) ? Dims::int($prev[$k] ?? 0) : 0));
+        }
+
+        return $out;
+    }
+
+    private static function saveCounters(Connection $c, int $now): void
+    {
+        Sql::setState($c, 'quality:counters', Canonical::encode(self::counters($c)), $now);
+    }
+}

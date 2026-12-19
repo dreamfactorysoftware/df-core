@@ -31,6 +31,20 @@ class TraceId
     }
 
     /**
+     * Use $id as this request's trace id when it is well formed (for example the trace id of the request that
+     * started a script, carried by its script token). Returns false and changes nothing otherwise.
+     */
+    public static function adopt(string $id): bool
+    {
+        if (!self::isValid($id)) {
+            return false;
+        }
+        self::$id = $id;
+
+        return true;
+    }
+
+    /**
      * Accept a sane external id (agents, gateways, retries of parked tasks)
      * without letting a caller inject junk into audit rows.
      */

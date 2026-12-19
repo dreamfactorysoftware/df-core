@@ -5,6 +5,7 @@ namespace DreamFactory\Core\Http\Controllers;
 use DreamFactory\Core\Utility\Redact;
 use DreamFactory\Core\Contracts\ServiceResponseInterface;
 use DreamFactory\Core\Enums\ApiOptions;
+use DreamFactory\Core\Statistics\StatContext;
 use DreamFactory\Core\Utility\ResponseFactory;
 use DreamFactory\Core\Utility\ServiceRequest;
 use DreamFactory\Core\Utility\Session;
@@ -167,6 +168,7 @@ class RestController extends Controller
                 }
             }
 
+            StatContext::expectEntry($service);
             $response = ServiceManager::handleServiceRequest($request, $service, $resource, false);
             if (($response instanceof RedirectResponse) || ($response instanceof StreamedResponse)) {
                 return $response;

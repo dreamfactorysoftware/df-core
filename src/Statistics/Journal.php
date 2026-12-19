@@ -20,6 +20,9 @@ use Illuminate\Support\Facades\Log;
  */
 final class Journal
 {
+    /** Days before the days just closed that each close compares with the chain. */
+    public const COMPARE_BEFORE = 7;
+
     public const VERSION = 1;
     public const STATUS = 'journal:status';
     public const LAST_DAY = 'journal:last_day';
@@ -115,8 +118,10 @@ final class Journal
             $lease->transaction(fn(Connection $c) => Sql::setState($c, self::LAST_DAY, (string)$written, $now), $now);
         }
         if ($result === 'on' && $closed !== []) {
-            // every close compares the journal with the chain
-            $problems = self::compare($c, intdiv(Sql::day($now - 40 * 86400), 100) * 100 + 1, null);
+            // every close compares the journal with the chain: the days just closed and the week before them (the
+            // whole journal is compared by df:stats verify and the integrity read)
+            $from = min(array_map('intval', $closed));
+            $problems = self::compare($c, Sql::day(Sql::dayStart($from) - self::COMPARE_BEFORE * 86400), null);
             if ($problems !== []) {
                 $result = 'mismatch';
                 $day = Sql::day($now);
@@ -183,7 +188,62 @@ final class Journal
     }
 
     /**
-     * Journal entries by day (the last line of a day wins), for days in [$from, $to].
+     * The digest, head and MAC of each journalled day in [$from, $to] (the last line of a day wins), read line by line:
+     * memory grows with the number of days, not with the size of their lines.
+     *
+     * @return array<int,array{digest:string,head:string,mac:string}>
+     */
+    public static function heads(?int $from = null, ?int $to = null): array
+    {
+        $out = [];
+        foreach (self::months($from, $to) as $f) {
+            $h = @fopen($f, 'rb');
+            if ($h === false) {
+                continue;
+            }
+            while (($line = fgets($h)) !== false) {
+                $e = json_decode($line, true);
+                unset($line);
+                if (!is_array($e) || !isset($e['day'])) {
+                    continue;
+                }
+                $d = Dims::int($e['day']);
+                if (($from === null || $d >= $from) && ($to === null || $d <= $to)) {
+                    $out[$d] = ['digest' => (string)($e['digest'] ?? ''), 'head' => (string)($e['head'] ?? ''),
+                                'mac'    => (string)($e['mac'] ?? '')];
+                }
+                unset($e);
+            }
+            fclose($h);
+        }
+        ksort($out);
+
+        return $out;
+    }
+
+    /** Journal files of the months that overlap [$from, $to], oldest first. */
+    public static function months(?int $from = null, ?int $to = null): array
+    {
+        $out = [];
+        $files = @glob(self::dir() . DIRECTORY_SEPARATOR . 'journal-*.jsonl') ?: [];
+        sort($files, SORT_STRING);
+        foreach ($files as $f) {
+            if (!preg_match('/journal-(\d{6})\.jsonl$/', $f, $m)) {
+                continue;
+            }
+            $month = (int)$m[1];
+            if (($from !== null && $month < intdiv($from, 100)) || ($to !== null && $month > intdiv($to, 100))) {
+                continue;
+            }
+            $out[] = $f;
+        }
+
+        return $out;
+    }
+
+    /**
+     * Journal entries by day (the last line of a day wins), for days in [$from, $to]. Whole lines are kept: use a
+     * range of at most a month (see Verifier::rebuild()).
      *
      * @return array<int,array>
      */
@@ -227,7 +287,7 @@ final class Journal
      */
     public static function compare(Connection $c, ?int $from, ?int $to): array
     {
-        $entries = self::entries($from, $to);
+        $entries = self::heads($from, $to);
         $last = Dims::int(Sql::state($c, self::LAST_DAY));
         $q = $c->table('stat_chain')->orderBy('day');
         if ($from !== null) {

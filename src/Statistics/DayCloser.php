@@ -8,7 +8,8 @@ use Illuminate\Database\Connection;
  * Closes one UTC day: aggregates its hourly rows into immutable daily rows with derived columns, takes the pending
  * late adjustments, computes the day facts and the quality block, and appends one row to the hash chain
  * (digest over the canonical export form, head = sha256(previous head || digest), MAC with an APP_KEY-derived key).
- * Everything happens in one fenced transaction; stat_chain is unique per day, so a day closes once.
+ * Reads and computation happen before the fenced transaction, which only writes; stat_chain is unique per day, so a
+ * day closes once.
  */
 final class DayCloser
 {
@@ -152,89 +153,105 @@ final class DayCloser
 
     /**
      * Closes $day (the caller checked due() and staged()). Returns the chain row.
+     *
+     * Everything is read and computed first, outside any transaction (this includes reads of DreamFactory tables on
+     * the default connection, which must not run while a statistics transaction holds a lock, and optional reads
+     * whose failure on PostgreSQL would abort a transaction). The fenced transaction then only writes: the daily rows,
+     * the adjustments' close day, the chain row and the counters snapshot. The lease makes this run the only writer of
+     * these tables meanwhile.
      */
     public static function close(Lease $lease, int $day, ?int $now = null): array
     {
         $now ??= time();
+        $c = $lease->connection();
+        if ($c->table('stat_chain')->where('day', $day)->exists()) {
+            return (array)$c->table('stat_chain')->where('day', $day)->first();
+        }
+        $nameKey = self::nameKey($c);
+        $apps = self::builtinApps($c);
 
-        return $lease->transaction(function (Connection $c) use ($day, $now) {
+        // 1. hourly rows -> daily rows
+        $groups = [];
+        $lastId = 0;
+        do {
+            $batch = $c->table('stat_hour')->where('day', $day)->where('id', '>', $lastId)->orderBy('id')
+                ->limit(5000)->get();
+            foreach ($batch as $r) {
+                $r = (array)$r;
+                $lastId = Dims::int($r['id']);
+                $dims = Dims::normalize($r);
+                $k = Dims::int($r['day']) . '|' . md5(Canonical::encode($dims));
+                $m = Dims::measures($r);
+                $groups[$k] = isset($groups[$k]) ? Dims::add($groups[$k], $m) : $dims + $m;
+            }
+        } while (count($batch) === 5000);
+        $rows = [];
+        foreach ($groups as $g) {
+            $dims = Dims::normalize($g);
+            $rows[] = ['day' => $day] + $dims + ['dims_key' => md5(Canonical::encode($dims))] +
+                self::derive($dims, $nameKey, $apps) + Dims::measures($g);
+        }
+        unset($groups);
+
+        // 2. pending adjustments
+        $adjust = array_map(fn($r) => (array)$r,
+            $c->table('stat_adjust')->where('closed_in_day', 0)->orderBy('id')->get()->all());
+        $ids = array_map(fn($r) => Dims::int($r['id']), $adjust);
+
+        // 3. facts, 4. canonical rows, quality
+        $facts = DayFacts::compute($c, $day, $rows);
+        $canon = Canonical::rows($rows);
+        $canonAdjust = Canonical::adjustRows($adjust);
+        $counters = self::counters($c);
+        $quality = self::quality($c, $day, $rows, $adjust, $now, $counters);
+        $snapshot = $c->table('stat_snapshot')->where('day', $day)->value('digest');
+        $snapshot = ($snapshot === null || $snapshot === '') ? null : (string)$snapshot;
+        $envId = Keys::envFor($c, $day);
+
+        // 5. digest
+        $doc = Canonical::dayDocument($envId, $day, $canon, $canonAdjust, $snapshot, $facts, $quality);
+        $digest = Canonical::digest($doc);
+        unset($doc);
+        $entries = 0;
+        foreach ($rows as $r) {
+            if ($r['kind'] === 'e') {
+                $entries += $r['n'];
+            }
+        }
+        $chain = [
+            'day'             => $day,
+            'rows'            => count($canon),
+            'entries'         => $entries,
+            'digest'          => $digest,
+            'snapshot_digest' => $snapshot ?? '',
+            'facts_digest'    => hash('sha256', Canonical::encode($facts)),
+            'adjust_digest'   => hash('sha256', Canonical::encode($canonAdjust)),
+            'quality'         => Canonical::encode($quality),
+            'day_facts'       => Canonical::encode($facts),
+            'version'         => substr((string)(config('app.version') ?: config('df.version') ?: ''), 0, 32),
+            'closed_at'       => $now,
+        ];
+        unset($canon, $canonAdjust);
+
+        // 6. writes only: head and MAC link to the previous day, one chain row per day
+        return $lease->transaction(function (Connection $c) use ($day, $now, $rows, $ids, $chain, $envId, $counters) {
             if ($c->table('stat_chain')->where('day', $day)->exists()) {
                 return (array)$c->table('stat_chain')->where('day', $day)->first();
             }
-            $nameKey = self::nameKey($c);
-            $apps = self::builtinApps($c);
-
-            // 1. hourly rows -> daily rows
-            $groups = [];
-            $lastId = 0;
-            do {
-                $batch = $c->table('stat_hour')->where('day', $day)->where('id', '>', $lastId)->orderBy('id')
-                    ->limit(5000)->get();
-                foreach ($batch as $r) {
-                    $r = (array)$r;
-                    $lastId = Dims::int($r['id']);
-                    $dims = Dims::normalize($r);
-                    $k = Dims::int($r['day']) . '|' . md5(Canonical::encode($dims));
-                    $m = Dims::measures($r);
-                    $groups[$k] = isset($groups[$k]) ? Dims::add($groups[$k], $m) : $dims + $m;
-                }
-            } while (count($batch) === 5000);
-            $rows = [];
-            foreach ($groups as $g) {
-                $dims = Dims::normalize($g);
-                $rows[] = ['day' => $day] + $dims + ['dims_key' => md5(Canonical::encode($dims))] +
-                    self::derive($dims, $nameKey, $apps) + Dims::measures($g);
-            }
+            $prev = $c->table('stat_chain')->where('day', '<', $day)->orderBy('day', 'desc')->value('head');
+            $prev = ($prev === null || $prev === '') ? Canonical::genesis($envId) : (string)$prev;
+            $head = Canonical::head($prev, $chain['digest']);
+            $chain = array_merge($chain, [
+                'prev_head' => $prev,
+                'head'      => $head,
+                'mac'       => Canonical::mac($head, Keys::statKey()),
+            ]);
             Sql::insert($c, 'stat_day', $rows);
-
-            // 2. pending adjustments
-            $adjust = array_map(fn($r) => (array)$r,
-                $c->table('stat_adjust')->where('closed_in_day', 0)->orderBy('id')->get()->all());
-            $ids = array_map(fn($r) => Dims::int($r['id']), $adjust);
             foreach (Sql::inChunks($ids) as $chunk) {
                 $c->table('stat_adjust')->whereIn('id', $chunk)->update(['closed_in_day' => $day]);
             }
-
-            // 3. facts, 4. canonical rows, quality
-            $facts = DayFacts::compute($c, $day, $rows);
-            $canon = Canonical::rows($rows);
-            $canonAdjust = Canonical::adjustRows($adjust);
-            $quality = self::quality($c, $day, $rows, $adjust, $now);
-            $snapshot = $c->table('stat_snapshot')->where('day', $day)->value('digest');
-            $snapshot = ($snapshot === null || $snapshot === '') ? null : (string)$snapshot;
-            $envId = Keys::envFor($c, $day);
-
-            // 5. digest, head, MAC
-            $doc = Canonical::dayDocument($envId, $day, $canon, $canonAdjust, $snapshot, $facts, $quality);
-            $digest = Canonical::digest($doc);
-            $prev = $c->table('stat_chain')->where('day', '<', $day)->orderBy('day', 'desc')->value('head');
-            $prev = ($prev === null || $prev === '') ? Canonical::genesis($envId) : (string)$prev;
-            $head = Canonical::head($prev, $digest);
-            $entries = 0;
-            foreach ($rows as $r) {
-                if ($r['kind'] === 'e') {
-                    $entries += $r['n'];
-                }
-            }
-            $chain = [
-                'day'             => $day,
-                'rows'            => count($canon),
-                'entries'         => $entries,
-                'digest'          => $digest,
-                'snapshot_digest' => $snapshot ?? '',
-                'facts_digest'    => hash('sha256', Canonical::encode($facts)),
-                'adjust_digest'   => hash('sha256', Canonical::encode($canonAdjust)),
-                'prev_head'       => $prev,
-                'head'            => $head,
-                'mac'             => Canonical::mac($head, Keys::statKey()),
-                'quality'         => Canonical::encode($quality),
-                'day_facts'       => Canonical::encode($facts),
-                'version'         => substr((string)(config('app.version') ?: config('df.version') ?: ''), 0, 32),
-                'closed_at'       => $now,
-            ];
-            // 6. one chain row per day
             $c->table('stat_chain')->insert($chain);
-            self::saveCounters($c, $now);
+            Sql::setState($c, 'quality:counters', Canonical::encode($counters), $now);
 
             return $chain;
         }, $now);
@@ -244,7 +261,8 @@ final class DayCloser
      * Quality block of a closed day. Counters kept per node (bad, stale, adopted segments, dropped lines, console
      * drops) are reported as their growth since the previous close.
      */
-    public static function quality(Connection $c, int $day, array $rows, array $adjust, int $now): array
+    public static function quality(Connection $c, int $day, array $rows, array $adjust, int $now,
+                                   ?array $counters = null): array
     {
         $q = array_fill_keys(array_keys(self::QUALITY_FLAGS), 0);
         $noData = true;
@@ -301,7 +319,7 @@ final class DayCloser
             $h = Dims::int($ref) % 100;
             $perHour[$h] = ($perHour[$h] ?? 0) + 1;
         }
-        $delta = self::counterDelta($c);
+        $delta = self::counterDelta($c, $counters);
         $collapse = json_decode((string)Sql::state($c, 'collapse:' . $day), true);
         $journal = Sql::state($c, 'journal:status');
 
@@ -351,9 +369,9 @@ final class DayCloser
         return $out;
     }
 
-    private static function counterDelta(Connection $c): array
+    private static function counterDelta(Connection $c, ?array $cur = null): array
     {
-        $cur = self::counters($c);
+        $cur ??= self::counters($c);
         $prev = json_decode((string)Sql::state($c, 'quality:counters'), true);
         $out = [];
         foreach ($cur as $k => $v) {
@@ -363,8 +381,4 @@ final class DayCloser
         return $out;
     }
 
-    private static function saveCounters(Connection $c, int $now): void
-    {
-        Sql::setState($c, 'quality:counters', Canonical::encode(self::counters($c)), $now);
-    }
 }

@@ -15,6 +15,9 @@ use Illuminate\Database\Connection;
  */
 final class Report
 {
+    /** Days whose rows eachDay() reads at once. */
+    public const WINDOW_DAYS = 31;
+
     /** Views available to daily(); their definitions are in DayFacts::amount(). */
     public const VIEWS = [
         'requests', 'requests_incl_admin_ui', 'calls', 'requests_uncached', 'calls_uncached', 'failed', 'internal',
@@ -73,6 +76,26 @@ final class Report
         }
 
         return $out;
+    }
+
+    /**
+     * dayRows() of [$from, $to], read a month at most at a time, so a long range never holds all its rows in memory.
+     *
+     * @return \Generator<int,array> day => rows
+     */
+    public static function eachDay(Connection $c, int $from, int $to): \Generator
+    {
+        $d = $from;
+        while ($d <= $to) {
+            $end = $d;
+            for ($i = 1; $i < self::WINDOW_DAYS && $end < $to; $i++) {
+                $end = Sql::nextDay($end);
+            }
+            foreach (self::dayRows($c, $d, $end) as $day => $rows) {
+                yield $day => $rows;
+            }
+            $d = Sql::nextDay($end);
+        }
     }
 
     /**
@@ -156,7 +179,7 @@ final class Report
         }
         $groupBy = array_values(array_intersect(self::GROUP_BY, $groupBy));
         $out = [];
-        foreach (self::dayRows($c, $from, $to) as $day => $rows) {
+        foreach (self::eachDay($c, $from, $to) as $day => $rows) {
             $groups = [];
             foreach ($rows as $r) {
                 $v = self::amount($view, $r);

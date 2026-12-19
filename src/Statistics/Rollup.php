@@ -47,6 +47,9 @@ final class Rollup
     /** Test hook: called at the start of each run under the lease (may throw). */
     public static ?\Closure $beforeRun = null;
 
+    /** Built-in apps, read once per run before any transaction (see applyGroups()). */
+    private static ?array $apps = null;
+
     /** File in a node directory that holds the time the next rollup is due, as last read by that node. */
     public const NEXT_FILE = '.next';
 
@@ -162,6 +165,8 @@ final class Rollup
             if (self::$beforeRun !== null) {
                 (self::$beforeRun)();
             }
+            // read outside the fold transactions: a failed optional read must not abort one (PostgreSQL)
+            self::$apps = DayCloser::builtinApps($c);
             while (!$b->spent()) {
                 $limit = $maxRows > 0 ? $maxRows - $rep['folded'] : 0;
                 if ($maxRows > 0 && $limit <= 0) {
@@ -190,10 +195,18 @@ final class Rollup
                     }
                     $lease->renew();
                 }
-                if (!$b->spent() && class_exists(Snapshot::class) && method_exists(Snapshot::class, 'takeIfMissing')) {
+                // without the name salt no snapshot is taken and no day closes (shown by Report::dayClose()); folding
+                // goes on, so the staged rows do not pile up meanwhile
+                $salt = Sql::state($c, 'name_salt');
+                $canClose = $salt !== null && $salt !== '';
+                if (!$canClose) {
+                    $rep['day_close'] = 'name_salt_missing';
+                }
+                if ($canClose && !$b->spent() && class_exists(Snapshot::class) &&
+                    method_exists(Snapshot::class, 'takeIfMissing')) {
                     Snapshot::takeIfMissing($lease, $now);
                 }
-                $rep['closed'] = self::closeDays($lease, $b, $now);
+                $rep['closed'] = $canClose ? self::closeDays($lease, $b, $now) : [];
                 if (class_exists(Journal::class) && method_exists(Journal::class, 'appendClosed')) {
                     // also catches up days a run that could not create the journal file left pending
                     $rep['journal'] = Journal::appendClosed($lease, $rep['closed'], $now);
@@ -346,8 +359,19 @@ final class Rollup
             $c->table('stat_hour')->upsert($chunk, ['day', 'hour', 'dims_key'], Dims::MEASURES);
         }
         if ($late !== []) {
+            $salt = Sql::state($c, 'name_salt');
+            if ($salt === null || $salt === '') {
+                // no day closes without the salt (see Report::dayClose()); its late rows are counted, not kept
+                $n = 0;
+                foreach ($late as $g) {
+                    $n += Dims::int($g['n'] ?? 0);
+                }
+                Sql::addState($c, 'late_dropped', $n, $now);
+
+                return;
+            }
             $nameKey = DayCloser::nameKey($c);
-            $apps = DayCloser::builtinApps($c);
+            $apps = self::$apps ??= DayCloser::builtinApps($c);
             $rows = [];
             foreach ($late as $g) {
                 $dims = Dims::normalize($g);

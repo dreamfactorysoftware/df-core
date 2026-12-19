@@ -70,12 +70,7 @@ final class Verifier
         $last = null;
         $head = null;
         $n = 0;
-        $q = $c->table('stat_chain')->orderBy('day');
-        if ($to !== null) {
-            $q->where('day', '<=', $to);
-        }
-        foreach ($q->get() as $row) {
-            $row = (array)$row;
+        foreach (self::chainRows($c, $to) as $row) {
             $day = Dims::int($row['day']);
             $inRange = $from === null || $day >= $from;
             // linkage is checked over the whole chain up to $to, digests only in range
@@ -287,6 +282,24 @@ final class Verifier
         return $data;
     }
 
+    /** Chain rows up to $to, oldest first, read 100 at a time. */
+    private static function chainRows(Connection $c, ?int $to): \Generator
+    {
+        $after = 0;
+        do {
+            $q = $c->table('stat_chain')->where('day', '>', $after)->orderBy('day')->limit(100);
+            if ($to !== null) {
+                $q->where('day', '<=', $to);
+            }
+            $batch = $q->get()->all();
+            foreach ($batch as $row) {
+                $row = (array)$row;
+                $after = Dims::int($row['day']);
+                yield $row;
+            }
+        } while (count($batch) === 100);
+    }
+
     // ---- rebuild ----------------------------------------------------------------------------------------------
 
     /**
@@ -302,7 +315,7 @@ final class Verifier
         $rep = ['restored_chain' => [], 'restored_rows' => [], 'restored_snapshots' => [], 'skipped' => [],
             'dry_run' => $dryRun];
         $prevHead = null;
-        foreach (Journal::entries() as $day => $e) {
+        foreach (self::journalEntries() as $day => $e) {
             $doc = $e['doc'] ?? null;
             if (!is_array($doc) || ($doc['env'] ?? null) !== Keys::envFor($c, $day) ||
                 Canonical::digest($doc) !== ($e['digest'] ?? '') ||
@@ -376,6 +389,20 @@ final class Verifier
         }
 
         return $rep;
+    }
+
+    /** Journal entries of every month, one month in memory at a time, oldest first. */
+    private static function journalEntries(): \Generator
+    {
+        foreach (Journal::months() as $f) {
+            if (!preg_match('/journal-(\d{6})\.jsonl$/', $f, $m)) {
+                continue;
+            }
+            $ym = (int)$m[1];
+            foreach (Journal::entries($ym * 100 + 1, $ym * 100 + 31) as $day => $e) {
+                yield $day => $e;
+            }
+        }
     }
 
     private static function chainRow(int $day, array $e): array

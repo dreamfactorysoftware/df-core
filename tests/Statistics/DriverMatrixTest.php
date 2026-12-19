@@ -79,7 +79,9 @@ class DriverMatrixTest extends StatsDbTestCase
         foreach (Sql::TABLES as $t) {
             $this->assertTrue($this->c->getSchemaBuilder()->hasTable($t), $t);
         }
-        $this->assertSame(5, $this->rows('stat_state'));
+        // lease:rollup, rollup:next_at and schema:version from the install; env_id, name_salt and first_day from
+        // the first rollup (StatsDbTestCase::setUp)
+        $this->assertSame(6, $this->rows('stat_state'));
         $this->assertTrue(Sql::ready($this->c));
     }
 
@@ -182,6 +184,36 @@ class DriverMatrixTest extends StatsDbTestCase
         $this->assertSame(50, $this->sum('stat_hour', 'n', ['kind' => 'i']));
         $this->assertSame(30, $this->sum('stat_hour', 'n', ['kind' => 'e']));
         $this->assertSame(0, $this->rows('stat_hop'));
+    }
+
+    public function testSiteIdentityAndEnvironmentFacts()
+    {
+        $key = Keys::deriveNameKey((string)Sql::state($this->c, 'name_salt'));
+        $driver = Sql::driver($this->c);
+        $site = Names::siteIdentity($this->c, $key);
+        $this->assertMatchesRegularExpression('/^[0-9a-f]{16}$/', $site);
+        $this->assertSame($site, Names::siteIdentity(DB::connection('stat_other'), $key), 'another connection');
+        [$server, $name, $instance] = Names::siteParts($this->c, $driver);
+        $this->assertSame((string)$this->c->getDatabaseName(), $name);
+        $mariadb = stripos((string)$this->c->getPdo()->getAttribute(\PDO::ATTR_SERVER_VERSION), 'mariadb') !== false;
+        if ($driver === 'mysql' && !$mariadb) {
+            $this->assertMatchesRegularExpression('/^[0-9a-f-]{36}$/', $server);
+        }
+        if ($driver === 'pgsql') {
+            $this->assertMatchesRegularExpression('/^\d+$/', $instance);
+        }
+        $this->assertSame('', Names::siteIdentity($this->c, null));
+        $f = \DreamFactory\Core\Statistics\EnvFacts::compute($this->c, null, time());
+        $this->assertSame($site, $f['site']);
+        $this->assertNotSame('', $f['db_host']);
+        // the refresh writes outside any transaction and leaves the connection usable
+        $id = Flusher::nodeId($this->c, \DreamFactory\Core\Statistics\NodeIdentity::key(), time(), true, 0);
+        \DreamFactory\Core\Statistics\EnvFacts::$web = false;
+        $this->assertNotNull(\DreamFactory\Core\Statistics\NodeFiles::path('.probe'), 'node directory');
+        $this->assertSame('written', \DreamFactory\Core\Statistics\EnvFacts::maybeRefresh($this->c, $id, time()));
+        $this->assertSame($site, json_decode((string)$this->c->table('stat_node')->where('id', $id)->value('env'),
+            true)['site']);
+        $this->assertSame(0, $this->c->transactionLevel());
     }
 
     public function testVectorAndClose()

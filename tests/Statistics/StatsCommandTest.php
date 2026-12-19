@@ -134,10 +134,34 @@ class StatsCommandTest extends StatsClosedTestCase
         foreach (Sql::TABLES as $t) {
             $this->assertFalse($this->c->getSchemaBuilder()->hasTable($t), $t);
         }
-        $this->assertDirectoryDoesNotExist($this->journalDir);
+        $this->assertSame([], glob($this->journalDir . '/journal-*.jsonl'));
         // running the migration again creates them
         $this->migrate($this->c);
         $this->assertTrue($this->c->getSchemaBuilder()->hasTable('stat_chain'));
+    }
+
+    public function testPurgeRemovesOnlyStatisticsFiles()
+    {
+        // a buffer path shared with other data
+        $this->setConfig(['df.stats.path' => $this->dir, 'df.stats.journal_path' => $this->dir]);
+        $t = time() - 3600;
+        $seg = $this->segment($t, $this->line(['ts' => $t]) . "\n");
+        $node = dirname($seg);
+        foreach (['.claim', '.full', 'dropped', '.backoff', '.run', '202612010000.1765000000-ab12.ing'] as $f) {
+            file_put_contents($node . '/' . $f, 'x');
+        }
+        file_put_contents($this->dir . '/journal-202612.jsonl', '{}');
+        file_put_contents($this->dir . '/laravel.log', 'keep');
+        mkdir($this->dir . '/app');
+        file_put_contents($this->dir . '/app/report.csv', 'keep');
+        file_put_contents($node . '/notes.txt', 'keep');
+        [$code, $out] = $this->stats('purge', ['--confirm' => true]);
+        $this->assertSame(0, $code, $out);
+        $this->assertFileExists($this->dir . '/laravel.log');
+        $this->assertFileExists($this->dir . '/app/report.csv');
+        $this->assertFileExists($node . '/notes.txt');
+        $this->assertFileDoesNotExist($this->dir . '/journal-202612.jsonl');
+        $this->assertSame(['.', '..', 'notes.txt'], scandir($node));
     }
 
     public function testRootRunCreatesNoFilesAndLogsToStderr()

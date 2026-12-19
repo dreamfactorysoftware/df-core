@@ -570,12 +570,28 @@ class Stats extends Command
         foreach (Sql::TABLES as $t) {
             $schema->dropIfExists($t);
         }
-        $dirs = array_merge(SegmentWriter::roots(), [Journal::dir(), Checkin::sentDir()]);
-        foreach (array_unique($dirs) as $d) {
-            $this->rmrf($d);
+        // only statistics files are removed: a configured path may be shared with other data
+        foreach (array_unique(SegmentWriter::roots()) as $root) {
+            foreach ((@scandir($root) ?: []) as $f) {
+                $node = $root . DIRECTORY_SEPARATOR . $f;
+                if (preg_match(self::NODE_DIR, $f) && is_dir($node) && !is_link($node)) {
+                    $this->removeFiles($node, self::NODE_FILES);
+                    @rmdir($node);
+                }
+            }
+            if ($root === SegmentWriter::tempRoot()) {
+                @rmdir($root);
+            }
         }
+        $this->removeFiles(Journal::dir(), '/^journal-\d{6}\.jsonl$/');
+        @rmdir(Journal::dir());
+        $this->removeFiles(Checkin::sentDir(), '/^\d{8}\.json$/');
+        @rmdir(Checkin::sentDir());
         // let migrate create the tables again on a later run if wanted
-        $c->table('migrations')->where('migration', '2026_12_20_000001_create_stat_tables')->delete();
+        try {
+            $c->table('migrations')->where('migration', '2026_12_20_000001_create_stat_tables')->delete();
+        } catch (\Throwable $e) {
+        }
         $this->info('Request statistics tables and files removed.');
 
         return 0;
@@ -663,20 +679,23 @@ class Stats extends Command
         return substr(preg_replace('/\s+/', ' ', $e->getMessage()), 0, 160);
     }
 
-    private function rmrf(string $path): void
+    /** Node directories under a buffer root (with those adopted from another node). */
+    private const NODE_DIR = '/^[0-9a-f]{16}(\.adopt\.[0-9a-f]{16})?$/';
+    /** Files the statistics keep in a node directory. */
+    private const NODE_FILES = '/^(\d{12}(-\d+)?\.(seg|try)|\d{12}(-\d+)?\.\d+(-[0-9a-f]+)?\.(ing|bad|stale)|' .
+        'dropped(\.[0-9a-f]+)?|\.(claim|tick|next|full|run|backoff)|\.log-[0-9a-f]{12}|.+\.[0-9a-f]{6}\.tmp)$/';
+
+    /** Removes the plain files of $dir whose names match $pattern (no links followed, no sub-directories). */
+    private function removeFiles(string $dir, string $pattern): void
     {
-        if ($path === '' || $path === '/' || !file_exists($path)) {
+        if ($dir === '' || !is_dir($dir) || is_link($dir)) {
             return;
         }
-        if (is_dir($path) && !is_link($path)) {
-            foreach (scandir($path) ?: [] as $f) {
-                if ($f !== '.' && $f !== '..') {
-                    $this->rmrf($path . DIRECTORY_SEPARATOR . $f);
-                }
+        foreach ((@scandir($dir) ?: []) as $f) {
+            $p = $dir . DIRECTORY_SEPARATOR . $f;
+            if (preg_match($pattern, $f) && (is_file($p) || is_link($p))) {
+                @unlink($p);
             }
-            @rmdir($path);
-        } else {
-            @unlink($path);
         }
     }
 }

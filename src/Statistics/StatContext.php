@@ -129,7 +129,11 @@ final class StatContext
     }
 
     /** ServiceManager: the call started by enter() ended with $status (null when unknown). */
-    public static function leave(int $token, ?int $status, bool $threw): void
+    /**
+     * Ends a service call. $result is the call's status (int), its response, or what it threw; anything else (or a
+     * response without a usable status) counts as no status. Never throws.
+     */
+    public static function leave(int $token, mixed $result, bool $threw): void
     {
         try {
             if (self::$depth > 0) {
@@ -140,7 +144,7 @@ final class StatContext
             }
             [$isEntry, $origin, $id, $type, $verb, $cache] = self::$frames[$token];
             unset(self::$frames[$token]);
-            $status = $status ?? ($threw ? 500 : 0);
+            $status = self::statusOf($result) ?? ($threw ? 500 : 0);
             if ($isEntry) {
                 self::$entryStatus = $status;
                 if (self::$depth === 0 && self::mode() === self::MODE_CONSOLE) {
@@ -157,6 +161,35 @@ final class StatContext
         } catch (\Throwable $e) {
             // never interfere with the request
         }
+    }
+
+    /** HTTP status of a call result (see leave()), or null. */
+    private static function statusOf(mixed $result): ?int
+    {
+        try {
+            return self::readStatus($result);
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    private static function readStatus(mixed $result): ?int
+    {
+        if (is_int($result)) {
+            return $result;
+        }
+        if ($result instanceof \Throwable) {
+            $code = method_exists($result, 'getStatusCode') ? $result->getStatusCode() : 500;
+
+            return (is_int($code) || (is_string($code) && ctype_digit($code))) ? (int)$code : 500;
+        }
+        if (is_object($result) && method_exists($result, 'getStatusCode')) {
+            $code = $result->getStatusCode();
+
+            return (is_int($code) || (is_string($code) && ctype_digit($code))) ? (int)$code : null;
+        }
+
+        return null;
     }
 
     private static function innerOrigin($req): string

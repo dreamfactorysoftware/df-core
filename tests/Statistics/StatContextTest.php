@@ -194,6 +194,36 @@ class StatContextTest extends StatsTestCase
         $this->assertSame(['script|10|mysql|GET|404|0' => 1, 'script|11|mysql|GET|500|0' => 1], $snap['inner']);
     }
 
+    public function testLeaveReadsTheStatusItselfAndNeverThrows()
+    {
+        StatContext::expectEntry('db');
+        $tok = StatContext::enter($this->sm->getService('db'), 'GET');
+        $odd = new class {
+            public function getStatusCode()
+            {
+                return ['not', 'a', 'status'];
+            }
+        };
+        $broken = new class {
+            public function getStatusCode()
+            {
+                throw new \LogicException('no status');
+            }
+        };
+        foreach ([$odd, $broken, new \DreamFactory\Core\Exceptions\NotFoundException('x'), new \RuntimeException('x'),
+                     'text', null] as $i => $result) {
+            $t = StatContext::enter(new FakeService(200 + $i, 's' . $i, 'mysql'), 'GET');
+            StatContext::leave($t, $result, $result instanceof \Throwable);
+        }
+        StatContext::leave($tok, new \DreamFactory\Core\Utility\ServiceResponse([], null, 201), false);
+        $snap = StatContext::snapshot();
+        $this->assertSame(0, $snap['depth']);
+        $this->assertSame(201, $snap['entry_status']);
+        // every call is counted: a status that cannot be read counts as none
+        $this->assertSame(['|200|mysql|GET|0|0' => 1, '|201|mysql|GET|0|0' => 1, '|202|mysql|GET|404|0' => 1,
+            '|203|mysql|GET|500|0' => 1, '|204|mysql|GET|0|0' => 1, '|205|mysql|GET|0|0' => 1], $snap['inner']);
+    }
+
     public function testInnerMapIsCappedAt32Keys()
     {
         StatContext::expectEntry('db');

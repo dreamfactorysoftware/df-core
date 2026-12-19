@@ -31,15 +31,15 @@ final class InternalHop
     private static $current = null;
 
     /**
-     * Headers for an outgoing call to $targetUrl: the trace header always, the hop header only when the target's
-     * origin is trusted. When it is not trusted the request's line is flagged so the gap is visible.
+     * Headers for an outgoing call to $targetUrl: the trace header always, the hop header only when statistics are on
+     * and the target's origin is trusted. When it is not trusted the request's line is flagged so the gap is visible.
      */
     public static function headersFor(string $origin, string $targetUrl, int $svcId = 0): array
     {
         $trace = TraceId::get();
         $headers = [TraceId::HEADER => $trace];
         try {
-            if (!preg_match(self::ORIGIN_PATTERN, $origin)) {
+            if (!Config::enabled() || !preg_match(self::ORIGIN_PATTERN, $origin)) {
                 return $headers;
             }
             if (!self::trustedBase($targetUrl)) {

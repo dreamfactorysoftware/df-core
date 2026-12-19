@@ -9,7 +9,6 @@ use DreamFactory\Core\Enums\Verbs;
 use DreamFactory\Core\Enums\VerbsMask;
 use DreamFactory\Core\Exceptions\BadRequestException;
 use DreamFactory\Core\Exceptions\NotFoundException;
-use DreamFactory\Core\Exceptions\RestException;
 use DreamFactory\Core\Models\Service;
 use DreamFactory\Core\Statistics\StatContext;
 use DreamFactory\Core\Utility\ServiceRequest;
@@ -516,12 +515,11 @@ class ServiceManager
         try {
             $response = $svc->handleRequest($request, $resource);
         } catch (\Throwable $e) {
-            StatContext::leave($token, $e instanceof RestException ? (int)$e->getStatusCode() : 500, true);
+            // the status is read inside StatContext, which never throws
+            StatContext::leave($token, $e, true);
             throw $e;
         }
-        StatContext::leave($token,
-            (is_object($response) && method_exists($response, 'getStatusCode')) ? (int)$response->getStatusCode() : null,
-            false);
+        StatContext::leave($token, $response, false);
 
         return $response;
     }

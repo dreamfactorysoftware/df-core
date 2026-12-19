@@ -120,7 +120,10 @@ class AccessCheck
             }
         } catch (\Exception $e) {
             // 401: the caller is not authenticated (bad or expired JWT, no user); otherwise access was refused
-            StatContext::stop($e instanceof UnauthorizedException ? 'auth' : 'access');
+            try {
+                StatContext::stop($e instanceof UnauthorizedException ? 'auth' : 'access');
+            } catch (\Throwable $e2) {
+            }
 
             return ResponseFactory::sendException($e);
         }

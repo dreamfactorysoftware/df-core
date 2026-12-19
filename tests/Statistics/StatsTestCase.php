@@ -44,6 +44,15 @@ abstract class StatsTestCase extends TestCase
         parent::tearDown();
     }
 
+    /** Makes $id the current request's trace id (as sent by the client in the trace header). */
+    protected function useTrace(string $id): void
+    {
+        $this->app->instance('request', \Illuminate\Http\Request::create('/', 'GET', [], [], [],
+            ['HTTP_X_DREAMFACTORY_TRACE_ID' => $id]));
+        TraceId::reset();
+        TraceId::get();
+    }
+
     /** Changes configuration and forgets values the statistics classes have already read. */
     protected function setConfig(array $values): void
     {

@@ -110,7 +110,7 @@ class RecorderTest extends StatsTestCase
     public function testEntryThatMintedAHopCarriesItsTrace()
     {
         $this->setConfig(['df.stats.internal_base_url' => 'http://127.0.0.1']);
-        TraceId::adopt('entry-trace-77777');
+        $this->useTrace('entry-trace-77777');
         InternalHop::headersFor('chat', 'http://127.0.0.1/api/v2/db');
         $l = $this->line($this->cap());
         $this->assertSame(InternalHop::trace8('entry-trace-77777'), $l['trace8']);

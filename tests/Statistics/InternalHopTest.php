@@ -111,7 +111,7 @@ class InternalHopTest extends StatsTestCase
 
     public function testHeadersForATrustedTargetCarryTheHopAndMarkTheEntry()
     {
-        TraceId::adopt('entry-trace-000001');
+        $this->useTrace('entry-trace-000001');
         $h = InternalHop::headersFor('mcp', 'https://df.example.com/api/v2/db', 7);
         $this->assertSame('entry-trace-000001', $h[TraceId::HEADER]);
         $this->assertArrayHasKey(InternalHop::HEADER, $h);
@@ -123,12 +123,21 @@ class InternalHopTest extends StatsTestCase
 
     public function testHeadersForAnUntrustedTargetCarryOnlyTheTrace()
     {
-        TraceId::adopt('entry-trace-000002');
+        $this->useTrace('entry-trace-000002');
         $h = InternalHop::headersFor('mcp', 'http://other.example/api/v2/db', 7);
         $this->assertSame([TraceId::HEADER => 'entry-trace-000002'], $h);
         $snap = StatContext::snapshot();
         $this->assertSame('', $snap['trace8']);
         $this->assertSame(LineFormat::HOP_UNTRUSTED_BASE, $snap['flags']);
+    }
+
+    public function testNoHopWhileStatisticsAreTurnedOff()
+    {
+        $this->setConfig(['df.stats.enabled' => false]);
+        $this->useTrace('entry-trace-000003');
+        $h = InternalHop::headersFor('mcp', 'https://df.example.com/api/v2/db', 7);
+        $this->assertSame([TraceId::HEADER => 'entry-trace-000003'], $h);
+        $this->assertSame('', StatContext::snapshot()['trace8']);
     }
 
     public function testInvalidOriginNamesAreNotMinted()

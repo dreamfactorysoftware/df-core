@@ -178,9 +178,11 @@ class Stats extends Command
 
     protected function doStatus(): int
     {
+        [$declared, $alias] = Config::declaration();
         $rows = [
             ['enabled', Config::enabled() ? 'yes' : 'no'],
-            ['environment', Config::environment()],
+            ['environment', $declared . ($alias === 'other' ? ' (the DF_STATS_ENVIRONMENT value is not recognised)' :
+                ($alias !== '' ? ' (given as ' . $alias . ')' : ''))],
             ['this node', NodeIdentity::key() . ' (' . PHP_SAPI . ')'],
         ];
         foreach (SegmentWriter::roots() as $root) {
@@ -216,6 +218,9 @@ class Stats extends Command
                 $rows[] = ['identity', $id['env_id'] === null ?
                     'not created yet (the first rollup creates it; run php artisan df:stats rollup)' :
                     $id['env_id'] . ($id['parent_env_id'] !== null ? ' (copy of ' . $id['parent_env_id'] . ')' : '')];
+                foreach ($this->environmentRows(Report::environment($c, time())) as $row) {
+                    $rows[] = $row;
+                }
                 $rows[] = ['first day', (string)Sql::state($c, 'first_day')];
                 $rows[] = ['last closed day', (string)($c->table('stat_chain')->max('day') ?? 'none')];
                 $rows[] = ['day close', $this->dayCloseLine(Report::dayClose($c))];
@@ -232,6 +237,40 @@ class Stats extends Command
     }
 
     /** Creates the statistics tables that are missing and adds missing keys (also: repair). */
+    /** Status rows of Report::environment(): nodes by declaration and the warnings. */
+    protected function environmentRows(array $env): array
+    {
+        $by = [];
+        foreach ($env['nodes'] as $n) {
+            $k = $n['declared'] . ($n['alias'] !== '' && $n['alias'] !== '?' ? ' (' . $n['alias'] . ')' : '');
+            $by[$k] = ($by[$k] ?? 0) + 1;
+        }
+        ksort($by);
+        $list = [];
+        foreach ($by as $k => $count) {
+            $list[] = $k . ': ' . $count;
+        }
+        $rows = [['environments (24 h)', $env['nodes'] === [] ? 'no nodes seen' :
+            ($env['combined'] ?? '?') . ' - nodes ' . implode(', ', $list)]];
+        $texts = [
+            'nodes_disagree'       => 'Nodes declare both production and non-production (DF_STATS_ENVIRONMENT). ' .
+                'Nodes that share a system database are one installation; give them the same value.',
+            'nodes_undeclared'     => 'Some nodes declare an environment and others do not; set DF_STATS_ENVIRONMENT ' .
+                'on every node.',
+            'value_not_recognised' => 'A DF_STATS_ENVIRONMENT value is not recognised and counts as unspecified. ' .
+                'Use production or non-production (or an alias such as prod, dev, test, staging, uat or dr).',
+            'database_copied'      => 'The system database was restored, moved or copied' .
+                (isset($env['copy']['day']) ? ' (day ' . $env['copy']['day'] . ')' : '') . '. If this is a separate ' .
+                'installation (for example a test copy), run php artisan df:stats new-env to give it its own id; ' .
+                'for a restore or move of this installation nothing is needed.',
+        ];
+        foreach ($env['warnings'] as $w) {
+            $rows[] = ['note', $texts[$w] ?? $w];
+        }
+
+        return $rows;
+    }
+
     protected function doInstall(): int
     {
         $rep = Tables::install(Sql::connection());

@@ -33,6 +33,76 @@ class StatsCommandTest extends StatsClosedTestCase
         $this->assertSame(2, $this->stats('nonsense')[0]);
     }
 
+    public function testStatusShowsTheDeclarationsOfTheNodesAndTheirWarnings()
+    {
+        $now = time();
+        $node = function (int $id, ?string $declared, string $alias = '') use ($now) {
+            $this->c->table('stat_node')->insert(['id' => $id, 'node_key' => sprintf('%016x', $id),
+                'hostname' => 'web-' . $id, 'last_seen' => $now - 60, 'first_seen' => $now - 86400 * 10,
+                'env' => $declared === null ? null : json_encode(['declared' => $declared, 'alias' => $alias,
+                    'platform' => 'kubernetes'])]);
+        };
+        $this->setConfig(['df.stats.environment' => 'uat']);
+        $node(1, 'production', 'prod');
+        $node(2, 'non-production', 'uat');
+        $node(3, null);
+        [, $out] = $this->stats('status');
+        $this->assertMatchesRegularExpression('/environment\s*\|\s*non-production \(given as uat\)/', $out);
+        $this->assertMatchesRegularExpression(
+            '/environments \(24 h\)\s*\|\s*\S+ - nodes \?: 1, non-production \(uat\): 1, production \(prod\): 1/',
+            $out);
+        $this->assertStringContainsString('Nodes declare both production and non-production', $out);
+        $this->assertStringNotContainsString('restored, moved or copied', $out);
+        $env = Statistics::summary()['environments'];
+        $this->assertSame(['nodes_disagree'], $env['warnings']);
+        $this->assertSame(['declared' => 'non-production', 'alias' => 'uat'], $env['this_node']);
+        $this->assertCount(3, $env['nodes']);
+
+        $this->c->table('stat_node')->where('id', 2)->update(['env' => json_encode(['declared' => 'unspecified',
+            'alias' => 'other'])]);
+        $this->setConfig(['df.stats.environment' => 'blue']);
+        [, $out] = $this->stats('status');
+        $this->assertStringContainsString('the DF_STATS_ENVIRONMENT value is not recognised', $out);
+        $this->assertStringContainsString('Some nodes declare an environment and others do not', $out);
+        $this->assertSame(['nodes_undeclared', 'value_not_recognised'],
+            Statistics::summary()['environments']['warnings']);
+    }
+
+    public function testStatusNotesACopiedDatabaseOnlyWithoutContinuityAndAfterAGap()
+    {
+        $day = Sql::day(time() - 3 * 86400);
+        $chain = fn(array $env) => $this->c->table('stat_chain')->insert(['day' => $day, 'head' => str_repeat('0', 64),
+            'day_facts' => json_encode(['env' => $env])]);
+        $chain(['site_switch' => 1, 'site_continuity' => 1, 'site_gap_s' => 86400]);
+        [, $out] = $this->stats('status');
+        $this->assertStringNotContainsString('restored, moved or copied', $out, 'failover under running nodes');
+        $this->c->table('stat_chain')->delete();
+        $chain(['site_switch' => 1, 'site_continuity' => 0, 'site_gap_s' => 900]);
+        [, $out] = $this->stats('status');
+        $this->assertStringNotContainsString('restored, moved or copied', $out, 'a short maintenance window');
+        $this->c->table('stat_chain')->delete();
+        $chain(['site_switch' => 1, 'site_continuity' => 0, 'site_gap_s' => 2 * 86400]);
+        [, $out] = $this->stats('status');
+        $this->assertStringContainsString('The system database was restored, moved or copied (day ' . $day . ')', $out);
+        $this->assertStringContainsString('php artisan df:stats new-env', $out);
+        $this->assertSame(['day' => $day, 'gap_s' => 2 * 86400], Statistics::summary()['environments']['copy']);
+        // gone once df:stats new-env was run
+        Sql::setState($this->c, 'parent_env_id', 'x', time());
+        [, $out] = $this->stats('status');
+        $this->assertStringNotContainsString('restored, moved or copied', $out);
+    }
+
+    public function testStatusWithoutTheEnvColumnShowsUnknownDeclarations()
+    {
+        $this->c->getSchemaBuilder()->table('stat_node', fn($t) => $t->dropColumn('env'));
+        $this->c->table('stat_node')->insert(['node_key' => str_repeat('b', 16), 'last_seen' => time()]);
+        [$code, $out] = $this->stats('status');
+        $this->assertSame(0, $code);
+        $this->assertMatchesRegularExpression('/environments \(24 h\)\s*\|\s*\S+ - nodes \?: 1/', $out);
+        $this->assertSame('?', Statistics::summary()['environments']['nodes'][0]['declared']);
+        $this->assertNull(Statistics::nodes()[0]['env'] ?? null);
+    }
+
     public function testAMissingNameSaltIsShownInStatusShowAndTheSummary()
     {
         [, $out] = $this->stats('status');

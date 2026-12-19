@@ -293,6 +293,7 @@ final class Report
                 'journal'         => (string)(Sql::state($c, Journal::STATUS) ?? (Config::journal() ? 'on' : 'off')),
                 'last_verify'     => json_decode((string)Sql::state($c, 'verify:last'), true),
             ],
+            'environments'  => self::environment($c, $now),
             'storage'       => self::storage($c, $now),
             'day_close'     => self::dayClose($c),
             'attestation'   => self::attestation($c, sprintf('%04d-%02d', intdiv($prevMonth, 100), $prevMonth % 100),
@@ -320,6 +321,107 @@ final class Report
         }
 
         return ['status' => 'ok', 'reason' => null];
+    }
+
+    /** Most nodes listed by environment(). */
+    public const ENV_NODES = 50;
+    /** Closed days looked at for the restored, moved or copied database notice. */
+    public const COPY_NOTICE_DAYS = 7;
+
+    /**
+     * Declared environments for the status and the summary: this node's declaration, the combined declaration of
+     * the nodes seen in the last 24 hours, each of those nodes (up to ENV_NODES; '?' when its facts are not known)
+     * and warnings:
+     * - nodes_disagree: nodes declare production and non-production;
+     * - nodes_undeclared: some nodes declare an environment and others do not;
+     * - value_not_recognised: a node was given a DF_STATS_ENVIRONMENT value that is not recognised;
+     * - database_copied: on a recent closed day the nodes wrote to another database (site) than the day before, none
+     *   of them had written to the previous one, and more than an hour passed in between, as after a restore, a move
+     *   or a copy of the system database. If this is a separate installation (for example a test copy),
+     *   df:stats new-env gives it its own id; for a restore or move of this installation nothing is needed. Not shown
+     *   when df:stats new-env was run since.
+     */
+    public static function environment(Connection $c, int $now): array
+    {
+        [$declared, $alias] = Config::declaration();
+        $out = [
+            'this_node' => ['declared' => $declared, 'alias' => $alias],
+            'combined'  => null,
+            'nodes'     => [],
+            'warnings'  => [],
+            'copy'      => null,
+        ];
+        $warn = [];
+        if ($alias === 'other') {
+            $warn['value_not_recognised'] = true;
+        }
+        try {
+            $rows = [];
+            $ids = $c->table('stat_node')->where('last_seen', '>=', $now - 86400)->orderBy('last_seen', 'desc')
+                ->limit(self::ENV_NODES)->pluck('id')->all();
+            $rows = EnvFacts::nodeRows($c, $ids);
+            $out['combined'] = Snapshot::environment($c, $now);
+            $values = [];
+            foreach ($rows as $id => $n) {
+                $e = $n['env'];
+                $d = EnvFacts::declared($n);
+                $out['nodes'][] = [
+                    'node'      => $id,
+                    'hostname'  => (string)($n['hostname'] ?? ''),
+                    'declared'  => $d === 'unknown' ? '?' : $d,
+                    'alias'     => is_array($e) ? (string)($e['alias'] ?? '') : '?',
+                    'platform'  => is_array($e) ? (string)($e['platform'] ?? '') : '?',
+                    'last_seen' => Dims::int($n['last_seen'] ?? 0),
+                ];
+                if ($d !== 'unknown') {
+                    $values[$d] = true;
+                }
+                if (is_array($e) && ($e['alias'] ?? '') === 'other') {
+                    $warn['value_not_recognised'] = true;
+                }
+            }
+            if (isset($values['production'], $values['non-production'])) {
+                $warn['nodes_disagree'] = true;
+            }
+            if (isset($values[Config::DEFAULT_ENVIRONMENT]) && count($values) > 1) {
+                $warn['nodes_undeclared'] = true;
+            }
+        } catch (\Throwable $e) {
+            // stat_node without the env column or unreadable: the declarations show as unknown
+        }
+        try {
+            $out['copy'] = self::copyNotice($c);
+            if ($out['copy'] !== null) {
+                $warn['database_copied'] = true;
+            }
+        } catch (\Throwable $e) {
+        }
+        $out['warnings'] = array_keys($warn);
+        sort($out['warnings']);
+
+        return $out;
+    }
+
+    /** The latest of the last COPY_NOTICE_DAYS closed days whose facts say the system database was copied, or null. */
+    public static function copyNotice(Connection $c): ?array
+    {
+        $since = Dims::int($c->table('stat_state')->where('name', 'parent_env_id')->value('updated_at'));
+        foreach ($c->table('stat_chain')->orderBy('day', 'desc')->limit(self::COPY_NOTICE_DAYS)
+                     ->get(['day', 'day_facts']) as $r) {
+            $r = (array)$r;
+            $f = json_decode((string)$r['day_facts'], true);
+            $env = is_array($f) ? ($f['env'] ?? null) : null;
+            if (EnvFacts::copyNotice(is_array($env) ? $env : null)) {
+                $day = Dims::int($r['day']);
+                if ($since >= Sql::dayStart($day)) {
+                    return null;
+                }
+
+                return ['day' => $day, 'gap_s' => Dims::int($env['site_gap_s'] ?? 0)];
+            }
+        }
+
+        return null;
     }
 
     /**

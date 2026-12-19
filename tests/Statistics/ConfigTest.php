@@ -60,6 +60,18 @@ class ConfigTest extends StatsTestCase
         $this->assertSame('unspecified', Config::environment());
     }
 
+    public function testOnlyATrueValueOrNoValueKeepsStatisticsOn()
+    {
+        foreach (['disabled', 'none', 'off', 'no', '0', 'false', 'flase', false, 0] as $off) {
+            $this->setConfig(['df.stats.enabled' => $off]);
+            $this->assertFalse(Config::enabled(), var_export($off, true));
+        }
+        foreach ([null, '', 'true', 'TRUE', '1', 'yes', 'on', true, 1] as $on) {
+            $this->setConfig(['df.stats.enabled' => $on]);
+            $this->assertTrue(Config::enabled(), var_export($on, true));
+        }
+    }
+
     public function testPathsResolveAgainstTheInstallRoot()
     {
         $this->assertSame('/var/df/stats', Config::resolveDir('/var/df/stats/', 'framework/stats'));

@@ -1192,13 +1192,16 @@ final class Flusher
     /** True when a segment root (configured or temporary) can be written. */
     public static function storageOk(): bool
     {
-        foreach (SegmentWriter::roots() as $root) {
-            if (self::writableDir($root)) {
-                return true;
-            }
+        if (self::writableDir(Recorder::root())) {
+            return true;
+        }
+        $t = SegmentWriter::usableTempRoot(false);
+        if ($t !== null) {
+            return self::writableDir($t);
         }
 
-        return false;
+        // the private temp-dir root does not exist yet: it can be created where the temp directory can be written
+        return !Recorder::$windows && !@file_exists(SegmentWriter::tempRoot()) && @is_writable(sys_get_temp_dir());
     }
 
     /**
@@ -1255,21 +1258,28 @@ final class Flusher
         return $n;
     }
 
-    /** Writes .full when the node directory is over the cap, removes it when it is back under. */
+    /**
+     * Writes .full in this node's directories when their segment files together (configured and temp-dir root, kept
+     * ones included) are over the cap, removes it when they are back under.
+     */
     private static function enforceCap(string $key, bool $noFiles): void
     {
         $cap = Config::segmentCapMb() * 1048576;
+        $dirs = [];
+        $size = 0;
         foreach (self::roots() as $root) {
             $dir = $root . DIRECTORY_SEPARATOR . $key;
             if (!is_dir($dir)) {
                 continue;
             }
-            $size = 0;
+            $dirs[] = $dir;
             foreach ((@scandir($dir) ?: []) as $f) {
-                if (str_ends_with($f, '.seg') || str_ends_with($f, '.ing')) {
+                if (preg_match('/\.(seg|ing|bad|stale)$/', $f)) {
                     $size += (int)@filesize($dir . DIRECTORY_SEPARATOR . $f);
                 }
             }
+        }
+        foreach ($dirs as $dir) {
             $marker = $dir . DIRECTORY_SEPARATOR . SegmentWriter::FULL_MARKER;
             if ($size > $cap) {
                 if (!$noFiles && !is_file($marker)) {

@@ -371,6 +371,26 @@ class FlusherTest extends StatsDbTestCase
         $this->assertSame([], $this->files());
     }
 
+    public function testBacklogCapCoversBothRootsTogether()
+    {
+        $this->setConfig(['df.stats.segment_cap_mb' => 1]);
+        $temp = SegmentWriter::usableTempRoot();
+        $tempNode = $temp . '/' . NodeIdentity::key();
+        @mkdir($tempNode, 0775, true);
+        try {
+            $t = time() - 3600;
+            // 0.6 MB in each root: each under the cap, together over it
+            $this->segment($t, str_repeat('x', 629146) . "\n");
+            file_put_contents($tempNode . '/' . gmdate('YmdHi', $t - 600) . '.seg', str_repeat('x', 629146) . "\n");
+            $this->c->getSchemaBuilder()->drop('stat_bucket');
+            Flusher::run();
+            $this->assertFileExists($this->nodeDir() . '/' . SegmentWriter::FULL_MARKER);
+            $this->assertFileExists($tempNode . '/' . SegmentWriter::FULL_MARKER);
+        } finally {
+            $this->rmrf($temp);
+        }
+    }
+
     public function testFlusherSkipsAFileAWriterStillHoldsInsteadOfWaiting()
     {
         $t = time() - 3600;

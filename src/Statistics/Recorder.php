@@ -933,7 +933,10 @@ final class Recorder
         $name = self::segmentName($now, self::nodeOffset(), self::period());
         $r = self::appendIn(self::root() . DIRECTORY_SEPARATOR . $key, $name, $lines);
         if ($r[0] === self::FAILED) {
-            $r = self::appendIn(SegmentWriter::tempRoot() . DIRECTORY_SEPARATOR . $key, $name, $lines);
+            $temp = SegmentWriter::usableTempRoot();
+            if ($temp !== null) {
+                $r = self::appendIn($temp . DIRECTORY_SEPARATOR . $key, $name, $lines);
+            }
         }
 
         return $r;

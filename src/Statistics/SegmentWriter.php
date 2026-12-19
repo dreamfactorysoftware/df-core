@@ -9,8 +9,8 @@ namespace DreamFactory\Core\Statistics;
  * and no waiting.
  * Segment names are gmdate('YmdHi') of the time shifted by the node offset and floored to the segment period
  * (60 s where the SAPI finishes the response early, 300 s otherwise). A segment that reaches 4 MB continues in
- * <name>-1.seg ... <name>-15.seg. When the configured root cannot be written, a directory under the system temp
- * directory is used instead. While the flusher's backlog marker (.full) exists, no new segment is started and each
+ * <name>-1.seg ... <name>-15.seg. When the configured root cannot be written, a private directory under the system
+ * temp directory is used instead (see usableTempRoot()). While the flusher's backlog marker (.full) exists, no new segment is started and each
  * request is counted in the "dropped" file instead (bounded, see countDrop()); at most once a minute such a request
  * also asks the caller to start flush work (DROPPED_FLUSH), which is what removes the marker once the backlog is back
  * under the cap.
@@ -74,13 +74,57 @@ final class SegmentWriter
     /** File roots in order of preference: the configured path, then a per-install directory under the temp dir. */
     public static function roots(): array
     {
-        return [Recorder::root(), self::tempRoot()];
+        $t = self::usableTempRoot(false);
+
+        return $t === null ? [Recorder::root()] : [Recorder::root(), $t];
     }
 
+    /**
+     * Path of the temp-dir root: private to this install and to the user the process runs as
+     * (<temp>/df-stat-<install hash>-<user id>).
+     */
     public static function tempRoot(): string
     {
+        $uid = function_exists('posix_geteuid') ? '-' . posix_geteuid() : '';
+
         return rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'df-stat-' .
-            substr(sha1(Recorder::basePath()), 0, 8);
+            substr(sha1(Recorder::basePath()), 0, 8) . $uid;
+    }
+
+    /**
+     * The temp-dir root when it may be used, else null: a real directory (not a link) owned by this process's user
+     * and closed to everyone else (mode 0700), created so when missing and $create is true. Never on Windows, where
+     * the temp directory may be shared and these properties cannot be checked: lines that cannot be written to the
+     * configured root are counted as dropped there.
+     */
+    public static function usableTempRoot(bool $create = true): ?string
+    {
+        if (Recorder::$windows) {
+            return null;
+        }
+        $p = self::tempRoot();
+        $st = @lstat($p);
+        if ($st === false) {
+            if (!$create) {
+                return null;
+            }
+            $old = @umask(0077);
+            @mkdir($p, 0700);
+            @umask($old);
+            clearstatcache(true, $p);
+            $st = @lstat($p);
+            if ($st === false) {
+                return null;
+            }
+        }
+        if (($st['mode'] & 0170000) !== 0040000 || ($st['mode'] & 0077) !== 0) {
+            return null;
+        }
+        if (function_exists('posix_geteuid') && $st['uid'] !== posix_geteuid()) {
+            return null;
+        }
+
+        return $p;
     }
 
     /** Roots that may hold this node's files, in order of preference. */

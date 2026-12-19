@@ -8,6 +8,7 @@ use DreamFactory\Core\Statistics\LineFormat;
 use DreamFactory\Core\Statistics\NodeIdentity;
 use DreamFactory\Core\Statistics\Recorder;
 use DreamFactory\Core\Statistics\SegmentWriter;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 class SegmentWriterTest extends StatsTestCase
 {
@@ -232,6 +233,104 @@ class SegmentWriterTest extends StatsTestCase
         } finally {
             $this->rmrf(SegmentWriter::tempRoot());
         }
+    }
+
+    public function testTempRootIsPrivateToTheProcessUser()
+    {
+        $this->rmrf(SegmentWriter::tempRoot());
+        $blocker = $this->dir . '/not-a-dir';
+        file_put_contents($blocker, 'x');
+        $this->setConfig(['df.stats.path' => $blocker . '/stats']);
+        try {
+            [$s, $dir] = SegmentWriter::append($this->line(), time());
+            $this->assertSame(SegmentWriter::CREATED, $s);
+            $root = SegmentWriter::tempRoot();
+            $this->assertSame($root . '/' . NodeIdentity::key(), $dir);
+            $this->assertStringEndsWith('-' . posix_geteuid(), $root);
+            clearstatcache();
+            $this->assertSame(0700, fileperms($root) & 0777);
+        } finally {
+            $this->rmrf(SegmentWriter::tempRoot());
+        }
+    }
+
+    public static function unsafeTempRoots(): array
+    {
+        return [
+            'a link to another directory' => ['link'],
+            'open to other users'         => ['open'],
+            'owned by another user'       => ['owner'],
+        ];
+    }
+
+    #[DataProvider('unsafeTempRoots')]
+    public function testATempRootPreparedBySomeoneElseIsNotUsed(string $how)
+    {
+        $root = SegmentWriter::tempRoot();
+        $this->rmrf($root);
+        $target = $this->dir . '/elsewhere';
+        mkdir($target . '/' . NodeIdentity::key(), 0777, true);
+        if ($how === 'link') {
+            symlink($target, $root);
+        } else {
+            mkdir($root, 0700);
+            if ($how === 'open') {
+                chmod($root, 0777);
+            } elseif (posix_geteuid() === 0) {
+                chown($root, 65534);
+            } else {
+                $this->markTestSkipped('needs root to give the directory to another user');
+            }
+        }
+        $blocker = $this->dir . '/not-a-dir';
+        file_put_contents($blocker, 'x');
+        $this->setConfig(['df.stats.path' => $blocker . '/stats']);
+        try {
+            [$s] = SegmentWriter::append($this->line(), time());
+            $this->assertSame(SegmentWriter::FAILED, $s);
+            $this->assertSame([], glob($target . '/' . NodeIdentity::key() . '/*'));
+            $this->assertNull(SegmentWriter::usableTempRoot());
+            $this->assertSame([Recorder::root()], SegmentWriter::roots());
+        } finally {
+            is_link($root) ? unlink($root) : $this->rmrf($root);
+        }
+    }
+
+    public function testNoTempRootWhereItsOwnerCannotBeChecked()
+    {
+        Recorder::$windows = true;
+        $this->assertNull(SegmentWriter::usableTempRoot());
+        $blocker = $this->dir . '/not-a-dir';
+        file_put_contents($blocker, 'x');
+        $this->setConfig(['df.stats.path' => $blocker . '/stats']);
+        [$s] = SegmentWriter::append($this->line(), time());
+        $this->assertSame(SegmentWriter::FAILED, $s);
+    }
+
+    public function testDroppedCounterStaysSmall()
+    {
+        mkdir($this->nodeDir(), 0775, true);
+        $f = $this->nodeDir() . '/' . SegmentWriter::DROPPED_FILE;
+        // one byte per request up to 1 MB
+        $this->assertTrue(SegmentWriter::countDrop($this->nodeDir(), SegmentWriter::DROPPED_EXACT - 10));
+        $this->assertTrue(SegmentWriter::countDrop($this->nodeDir(), 20));
+        clearstatcache();
+        $this->assertSame(SegmentWriter::DROPPED_EXACT, filesize($f));
+        // then about one byte per 1024 requests
+        mt_srand(7);
+        $this->assertTrue(SegmentWriter::countDrop($this->nodeDir(), 102400));
+        clearstatcache();
+        $extra = filesize($f) - SegmentWriter::DROPPED_EXACT;
+        $this->assertGreaterThan(50, $extra);
+        $this->assertLessThan(200, $extra);
+        $n = SegmentWriter::droppedCount(file_get_contents($f));
+        $this->assertSame(SegmentWriter::DROPPED_EXACT + $extra * SegmentWriter::DROPPED_WEIGHT, $n);
+        // and never beyond 2 MB
+        file_put_contents($f, str_repeat("\1", SegmentWriter::DROPPED_SATURATED - SegmentWriter::DROPPED_EXACT -
+            $extra), FILE_APPEND);
+        $this->assertTrue(SegmentWriter::countDrop($this->nodeDir(), 100000));
+        clearstatcache();
+        $this->assertSame(SegmentWriter::DROPPED_SATURATED, filesize($f));
     }
 
     public function testNothingWritableReportsFailure()

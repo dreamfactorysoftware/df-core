@@ -1291,12 +1291,19 @@ final class Recorder
             $w = ($hooks !== null && isset($hooks['write'])) ? ($hooks['write'])($fh, $lines) : @fwrite($fh, $lines);
             if ($w !== strlen($lines)) {
                 // a partial line would merge with the next request's line: end it (the flusher counts it as a bad
-                // line); with the only lock on the file (Windows) it is cut off instead
+                // line); with the only lock on the file (Windows) it is cut off instead, and so it is when the line
+                // cannot be ended either (no space left) and nobody has appended since
                 if (is_int($w) && $w > 0) {
                     if ($locked && self::$windows) {
                         @ftruncate($fh, $size);
                     } else {
-                        @fwrite($fh, "\n");
+                        $end = ($hooks !== null && isset($hooks['end'])) ? ($hooks['end'])($fh) : @fwrite($fh, "\n");
+                        if ($end !== 1) {
+                            $st2 = @fstat($fh);
+                            if (is_array($st2) && $st2['size'] === $size + $w) {
+                                @ftruncate($fh, $size);
+                            }
+                        }
                     }
                 }
                 self::close($fh, $locked);

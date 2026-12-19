@@ -58,6 +58,31 @@ class SegmentWriterTest extends StatsTestCase
         $this->assertSame(rtrim($this->line(), "\n"), $lines[2]);
     }
 
+    public function testAShortWriteThatCannotBeEndedIsCutOffSoTheNextLineStaysWhole()
+    {
+        // no space left: the line end cannot be written either; the partial line must not merge with the next
+        // request's line once space is back
+        $now = time();
+        [, $dir, $file] = SegmentWriter::append($this->line(), $now);
+        $size = filesize($dir . '/' . $file);
+        SegmentWriter::$hooks = [
+            'write' => fn($fh, string $lines) => fwrite($fh, substr($lines, 0, 10)),
+            'end'   => fn($fh) => false,
+        ];
+        try {
+            [$s] = SegmentWriter::append($this->line(), $now);
+        } finally {
+            SegmentWriter::$hooks = null;
+            $this->rmrf(SegmentWriter::tempRoot());   // the line was tried there too
+        }
+        $this->assertSame(SegmentWriter::FAILED, $s);
+        clearstatcache();
+        $this->assertSame($size, filesize($dir . '/' . $file));
+        [$s] = SegmentWriter::append($this->line(), $now);
+        $this->assertSame(SegmentWriter::APPENDED, $s);
+        $this->assertSame(str_repeat($this->line(), 2), file_get_contents($dir . '/' . $file));
+    }
+
     public function testAShortWriteIsCutOffWhereWritersLockExclusively()
     {
         Recorder::$windows = true;

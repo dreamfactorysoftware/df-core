@@ -46,7 +46,8 @@ final class SegmentWriter
     /**
      * Test hooks: 'after_open' => fn(string $file) called between fopen and flock; 'lock' => fn($fh): bool|'busy'
      * replaces the non-blocking flock ('busy': another process holds the file); 'write' => fn($fh, string $lines):
-     * int|false replaces fwrite. Null in production.
+     * int|false replaces fwrite; 'end' => fn($fh): int|false replaces the fwrite that ends a partial line. Null in
+     * production.
      *
      * @var array<string,\Closure>|null
      */

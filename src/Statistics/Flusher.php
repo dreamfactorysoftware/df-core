@@ -790,6 +790,7 @@ final class Flusher
      */
     public static function services(Connection $c, bool $fresh = false): array
     {
+        Names::useConnection($c);
         if (self::$services !== null && !$fresh) {
             return self::$services;
         }

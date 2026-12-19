@@ -183,6 +183,7 @@ final class Sql
     /** Closes the dedicated connection (one connect per run). */
     public static function purge(): void
     {
+        Names::useConnection(null);
         if (self::$fixed !== null) {
             return;
         }

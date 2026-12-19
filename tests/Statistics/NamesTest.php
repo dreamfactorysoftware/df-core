@@ -35,6 +35,27 @@ class NamesTest extends StatsTestCase
         $this->assertSame(Dims::TOOL_UNKNOWN, Names::tool(8, 'get_tables'));
     }
 
+    public function testToolResolverReadsThroughTheStatisticsConnection()
+    {
+        $seen = [];
+        Names::registerToolResolver(function (int $id, $c = null) use (&$seen) {
+            $seen[] = $c;
+
+            return ['get_tables'];
+        });
+        $this->assertSame('get_tables', Names::tool(8, 'get_tables'));
+        $this->assertSame([null], $seen, 'no flush running: no connection');
+
+        $c = \DreamFactory\Core\Statistics\Sql::connection();
+        \DreamFactory\Core\Statistics\Flusher::services($c);
+        $this->assertSame('get_tables', Names::tool(9, 'get_tables'));
+        $this->assertSame($c, $seen[1]);
+
+        \DreamFactory\Core\Statistics\Sql::purge();
+        Names::tool(10, 'get_tables');
+        $this->assertNull($seen[2], 'closed with the statistics connection');
+    }
+
     public function testHashesAreKeyedAndStable()
     {
         $k1 = str_repeat('a', 32);

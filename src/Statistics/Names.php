@@ -2,6 +2,8 @@
 
 namespace DreamFactory\Core\Statistics;
 
+use Illuminate\Database\Connection;
+
 /**
  * Names in request statistics: keyed hashes used by the export form, the public type check, the public AI model
  * check, the connector key normaliser, and the tool resolver that tells which tool names a service really has (tool
@@ -60,8 +62,10 @@ final class Names
     /** Host forms that all mean "this machine". */
     public const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '::1', '0:0:0:0:0:0:0:1'];
 
-    /** @var callable|null fn(int $serviceId): string[] */
+    /** @var callable|null fn(int $serviceId, ?Connection $statistics): string[] */
     private static $toolResolver = null;
+    /** The statistics connection of the running flush, passed to the tool resolver for its lookups. */
+    private static ?Connection $connection = null;
     /** @var array<int,array<string,true>> */
     private static array $tools = [];
     /** @var array<string,string>|null type => group, for tests */
@@ -77,8 +81,18 @@ final class Names
     }
 
     /**
+     * The statistics connection the tool resolver reads through (set by each flush, cleared when the connection is
+     * closed), so its lookups have the same time limits as the rest of the statistics work.
+     */
+    public static function useConnection(?Connection $c): void
+    {
+        self::$connection = $c;
+    }
+
+    /**
      * The recorded tool value for $tool on service $serviceId: the name when the resolver knows it, else '~unknown'.
-     * Results are kept for the life of the process.
+     * The resolver gets the statistics connection (null when there is none). Results are kept for the life of the
+     * process.
      */
     public static function tool(int $serviceId, string $tool): string
     {
@@ -91,7 +105,7 @@ final class Names
         if (!isset(self::$tools[$serviceId])) {
             $known = [];
             try {
-                foreach ((array)(self::$toolResolver)($serviceId) as $name) {
+                foreach ((array)(self::$toolResolver)($serviceId, self::$connection) as $name) {
                     if (is_string($name) && $name !== '') {
                         $known[$name] = true;
                     }
@@ -582,6 +596,7 @@ final class Names
     public static function reset(): void
     {
         self::$toolResolver = null;
+        self::$connection = null;
         self::$tools = [];
         self::$typeGroups = null;
         self::$public = [];

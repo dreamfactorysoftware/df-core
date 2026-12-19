@@ -71,6 +71,37 @@ class SnapshotTest extends StatsDbTestCase
         $this->assertMatchesRegularExpression('/"type_x":"custom:[0-9a-f]{8}"/', $row['doc']);
     }
 
+    public function testEnvironmentIsCombinedOverTheNodesOfTheLastDay()
+    {
+        $now = Sql::dayStart(20261201) + 3600;
+        $node = function (int $id, string $declared, int $lastSeen) {
+            $this->c->table('stat_node')->insert(['id' => $id, 'node_key' => sprintf('%016x', $id),
+                'hostname' => 'web-' . $id . '.acme-bank.example', 'last_seen' => $lastSeen,
+                'env' => json_encode(['v' => 1, 'declared' => $declared, 'alias' => '', 'app_env' => 'production',
+                    'debug' => 0, 'url' => 'prod', 'url_h' => '0123456789abcdef', 'host' => 'named', 'ns' => 'none',
+                    'ns_h' => '', 'db_name' => 'named', 'db_host' => 'internal', 'platform' => 'kubernetes',
+                    'site' => 'aaaaaaaaaaaaaaaa', 'site_prev' => '', 'site_at' => 0, 'extra' => ['x']])]);
+        };
+        $node(1, 'production', $now - 100);
+        $node(2, 'non-production', $now - 200);
+        $node(3, 'non-production', $now - 3 * 86400);   // not seen in the last 24 hours
+        $this->setConfig(['df.stats.environment' => 'unspecified']);
+        Sql::setState($this->c, 'node_n:' . Sql::day($now), json_encode(['1' => 100, '2' => 30]));
+        $this->assertSame('mixed', Snapshot::environment($this->c, $now));
+        Sql::setState($this->c, 'node_n:' . Sql::day($now), json_encode(['1' => 100, '2' => 5]));
+        $this->assertSame('production', Snapshot::environment($this->c, $now));
+
+        $this->assertTrue(Snapshot::takeIfMissing($this->lease($now), $now));
+        $doc = json_decode((string)$this->c->table('stat_snapshot')->where('day', 20261201)->value('doc'), true);
+        $this->assertSame('production', $doc['environment']);
+        $envs = array_column($doc['nodes'], 'env');
+        $this->assertCount(2, $envs);
+        $this->assertSame(['alias', 'app_env', 'db_host', 'db_name', 'debug', 'declared', 'host', 'ns', 'platform',
+            'url'], array_keys($envs[0]));
+        $this->assertStringNotContainsString('acme', json_encode($doc['nodes']));
+        $this->assertStringNotContainsString('0123456789abcdef', json_encode($doc['nodes']));
+    }
+
     public function testRollupTakesTheSnapshotAndTheDayDigestCoversIt()
     {
         $t = Sql::dayStart(20261201) + 7200;

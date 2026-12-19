@@ -60,7 +60,7 @@ final class Snapshot
             'version'     => self::safe(fn() => (string)(config('app.version') ?: config('df.version') ?: '')),
             'packages'    => self::safe(fn() => self::packages()),
             'install'     => self::safe(fn() => self::install($c, $now)),
-            'environment' => Config::environment(),
+            'environment' => self::safe(fn() => self::environment($c, $now)) ?? Config::environment(),
             'nodes'       => self::safe(fn() => self::nodes($c, $now)),
             'services'    => self::safe(fn() => self::serviceCounts($services, $nameKey)),
             'connectors'  => self::safe(fn() => self::connectors($c, $services, $nameKey)),
@@ -195,12 +195,37 @@ final class Snapshot
     }
 
     /** Nodes seen in the last 24 hours (no host names). */
+    /** Node environment facts kept in the snapshot's nodes[] entries (classes only; no hashes, no site). */
+    public const NODE_ENV_KEYS = ['declared', 'alias', 'app_env', 'debug', 'url', 'host', 'ns', 'db_name', 'db_host',
+        'platform'];
+
+    /**
+     * Environment of the nodes seen in the last 24 hours, combined as in the day facts (EnvFacts::combined()) with
+     * the entries of today and yesterday as weights.
+     */
+    public static function environment(Connection $c, int $now): string
+    {
+        $ids = $c->table('stat_node')->where('last_seen', '>=', $now - 86400)->orderBy('id')->limit(1000)->pluck('id')
+            ->all();
+        $weights = [];
+        foreach ([Sql::day($now), Sql::day($now - 86400)] as $day) {
+            $n = json_decode((string)Sql::state($c, 'node_n:' . $day), true);
+            foreach (is_array($n) ? $n : [] as $id => $count) {
+                $weights[(string)$id] = ($weights[(string)$id] ?? 0) + Dims::int($count);
+            }
+        }
+
+        return EnvFacts::combined(EnvFacts::nodeRows($c, $ids), $weights, Config::environment());
+    }
+
     public static function nodes(Connection $c, int $now): array
     {
         $out = [];
         foreach ($c->table('stat_node')->where('last_seen', '>=', $now - 86400)->get() as $n) {
             $n = (array)$n;
             $quota = $n['cpu_quota'] ?? null;
+            $env = array_key_exists('env', $n) ? json_decode((string)$n['env'], true) : null;
+            $env = is_array($env) ? $env : null;
             $out[] = [
                 'cpu_count'    => Dims::int($n['cpu_count'] ?? 0),
                 'cpu_quota'    => ($quota === null || $quota === '') ? null : number_format((float)$quota, 2, '.', ''),
@@ -210,6 +235,8 @@ final class Snapshot
                 'install'      => (string)($n['install'] ?? ''),
                 'php'          => (string)($n['php'] ?? ''),
                 'version'      => (string)($n['version'] ?? ''),
+                'env'          => $env === null ? null : array_map(fn($v) => is_int($v) || is_string($v) ? $v : '',
+                    array_intersect_key($env, array_flip(self::NODE_ENV_KEYS))),
             ];
         }
         usort($out, fn($a, $b) => strcmp(Canonical::encode($a), Canonical::encode($b)));

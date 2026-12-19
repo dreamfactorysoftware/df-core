@@ -130,6 +130,92 @@ final class Names
         return Recorder::nameClass($dns ? Recorder::belowRegistrable(rtrim($name, '.')) : $name);
     }
 
+    /**
+     * Site id: a keyed id of the database the installation currently runs on, so a copy of the system database
+     * (restored into another environment, a cloned VM) can be told from the original. First 16 hex characters of
+     * HMAC-SHA256(k_name, 'site-v1|driver|server identity|database name|database instance'), from one catalog query
+     * on the statistics connection:
+     * - MySQL: @@server_uuid and DATABASE(); MariaDB (no server uuid): the database name only;
+     * - PostgreSQL: pg_control_system().system_identifier, current_database() and the database oid;
+     * - SQL Server: database_guid of sys.database_recovery_status for DB_ID() (new when a backup is restored as a
+     *   copy), DB_NAME();
+     * - SQLite: the real path of the file and its inode (Windows: its creation time); the device is left out, so the
+     *   same volume mounted on another host keeps its site.
+     * '' (unknown) on any error, without a name key, or for an in-memory database.
+     */
+    public static function siteIdentity(Connection $c, ?string $nameKey): string
+    {
+        if ($nameKey === null || $nameKey === '') {
+            return '';
+        }
+        try {
+            $driver = Sql::driver($c);
+            [$server, $name, $instance] = self::siteParts($c, $driver);
+            if ($server === '' && $name === '') {
+                return '';
+            }
+
+            return self::hash($nameKey, 'site-v1|' . $driver . '|' . $server . '|' . $name . '|' . $instance);
+        } catch (\Throwable $e) {
+            return '';
+        }
+    }
+
+    /** [server identity, database name, database instance] of the connection's database (see siteIdentity()). */
+    public static function siteParts(Connection $c, string $driver): array
+    {
+        $row = fn(string $sql) => array_map(fn($v) => $v === null ? '' : (string)$v, (array)$c->selectOne($sql));
+        switch ($driver) {
+            case 'mysql':
+            case 'mariadb':
+                $version = (string)$c->getPdo()->getAttribute(\PDO::ATTR_SERVER_VERSION);
+                if ($driver === 'mariadb' || stripos($version, 'mariadb') !== false) {
+                    return ['', $row('SELECT DATABASE() AS d')['d'] ?? '', ''];
+                }
+                $r = $row('SELECT @@server_uuid AS u, DATABASE() AS d');
+
+                return [$r['u'] ?? '', $r['d'] ?? '', ''];
+            case 'pgsql':
+                $oid = '(SELECT oid FROM pg_database WHERE datname = current_database()) AS o';
+                try {
+                    $r = $row('SELECT (SELECT system_identifier FROM pg_control_system()) AS u, ' .
+                        'current_database() AS d, ' . $oid);
+                } catch (\Throwable $e) {
+                    // a role without access to the control data: the database name and oid only
+                    $r = $row('SELECT current_database() AS d, ' . $oid);
+                }
+
+                return [$r['u'] ?? '', $r['d'] ?? '', $r['o'] ?? ''];
+            case 'sqlsrv':
+                try {
+                    $r = $row('SELECT DB_NAME() AS d, (SELECT CONVERT(varchar(36), database_guid) FROM ' .
+                        'sys.database_recovery_status WHERE database_id = DB_ID()) AS u');
+                } catch (\Throwable $e) {
+                    $r = $row('SELECT DB_NAME() AS d');
+                }
+
+                return [$r['u'] ?? '', $r['d'] ?? '', ''];
+            case 'sqlite':
+                $db = (string)$c->getDatabaseName();
+                if ($db === '' || $db === ':memory:' || str_contains($db, 'mode=memory')) {
+                    return ['', '', ''];
+                }
+                $real = @realpath($db);
+                if ($real === false) {
+                    return ['', '', ''];
+                }
+                if (PHP_OS_FAMILY === 'Windows') {
+                    return ['', $real, (string)@filectime($real)];
+                }
+                clearstatcache(true, $real);
+                $st = @stat($real);
+
+                return ['', $real, is_array($st) ? (string)$st['ino'] : ''];
+        }
+
+        return ['', '', ''];
+    }
+
     /** First $len hex characters of HMAC-SHA256(k_name, $msg). */
     public static function hash(string $nameKey, string $msg, int $len = 16): string
     {

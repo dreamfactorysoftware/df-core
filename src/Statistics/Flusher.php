@@ -229,6 +229,10 @@ final class Flusher
             $rep['stopped'] = self::stopReason($e);
             $rep['exception'] = $e;
         }
+        if ($rep['stopped'] === null && !$b->spent()) {
+            // after every write above has committed; its outcome never changes this run's result or the backoff
+            $rep['env_facts'] = EnvFacts::maybeRefresh($c, $myId, $now);
+        }
         self::enforceCap($myKey, $noFiles);
         self::touchClaim($myKey, $noFiles);
 

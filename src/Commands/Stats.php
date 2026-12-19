@@ -244,6 +244,9 @@ class Stats extends Command
                 $rows[] = [$what, 'failed: ' . $msg];
             }
         }
+        foreach ($rep['columns'] ?? [] as $t => $msg) {
+            $rows[] = [$t, 'usable, but a newer column was not added: ' . $msg];
+        }
         $this->table(['', ''], $rows);
         if (!$rep['complete']) {
             $this->error('The statistics tables are not complete; requests stay in the buffer files meanwhile.');
@@ -601,7 +604,8 @@ class Stats extends Command
         @rmdir(Checkin::sentDir());
         // let migrate create the tables again on a later run if wanted
         try {
-            $c->table('migrations')->where('migration', '2026_12_20_000001_create_stat_tables')->delete();
+            $c->table('migrations')->whereIn('migration', ['2026_12_20_000001_create_stat_tables',
+                '2026_12_20_000002_add_stat_node_env'])->delete();
         } catch (\Throwable $e) {
         }
         $this->info('Request statistics tables and files removed.');
@@ -695,7 +699,7 @@ class Stats extends Command
     private const NODE_DIR = '/^[0-9a-f]{16}(\.adopt\.[0-9a-f]{16})?$/';
     /** Files the statistics keep in a node directory. */
     private const NODE_FILES = '/^(\d{12}(-\d+)?\.(seg|try)|\d{12}(-\d+)?\.\d+(-[0-9a-f]+)?\.(ing|bad|stale)|' .
-        'dropped(\.[0-9a-f]+)?|\.(claim|tick|next|full|run|backoff)|\.log-[0-9a-f]{12}|.+\.[0-9a-f]{6}\.tmp)$/';
+        'dropped(\.[0-9a-f]+)?|\.(claim|tick|next|full|run|backoff|env-facts)|\.log-[0-9a-f]{12}|.+\.[0-9a-f]{6}\.tmp)$/';
 
     /** Removes the plain files of $dir whose names match $pattern (no links followed, no sub-directories). */
     private function removeFiles(string $dir, string $pattern): void

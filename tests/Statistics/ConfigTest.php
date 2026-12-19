@@ -57,7 +57,38 @@ class ConfigTest extends StatsTestCase
         $this->assertSame(1, Config::segmentCapMb());
         $this->assertTrue(Config::checkinEnabled());
         $this->setConfig(['df.stats.environment' => 'staging']);
+        $this->assertSame('non-production', Config::environment());
+        $this->assertSame('staging', Config::environmentAlias());
+        $this->setConfig(['df.stats.environment' => 'blue team']);
         $this->assertSame('unspecified', Config::environment());
+        $this->assertSame('other', Config::environmentAlias());
+    }
+
+    public function testEnvironmentAliases()
+    {
+        $cases = [
+            ''               => ['unspecified', ''],
+            'unspecified'    => ['unspecified', ''],
+            'production'     => ['production', ''],
+            ' PROD '         => ['production', 'prod'],
+            'prd'            => ['production', 'prd'],
+            'Live'           => ['production', 'live'],
+            'dr'             => ['production', 'dr'],
+            'standby'        => ['production', 'standby'],
+            'non-production' => ['non-production', ''],
+            'Non_Production' => ['non-production', ''],
+            'nonprod'        => ['non-production', 'nonprod'],
+            'dev'            => ['non-production', 'dev'],
+            'UAT'            => ['non-production', 'uat'],
+            'pre-prod'       => ['non-production', 'preprod'],
+            'training'       => ['non-production', 'training'],
+            'lab'            => ['non-production', 'lab'],
+            'trial'          => ['non-production', 'trial'],
+            'acme-prod-eu'   => ['unspecified', 'other'],
+        ];
+        foreach ($cases as $value => $expected) {
+            $this->assertSame($expected, Config::declaration((string)$value), (string)$value);
+        }
     }
 
     public function testOnlyATrueValueOrNoValueKeepsStatisticsOn()

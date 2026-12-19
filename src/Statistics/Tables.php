@@ -38,6 +38,14 @@ final class Tables
         'stat_state'      => [['name']],
     ];
 
+    /**
+     * Columns added after a table was first released, by table: an existing table gets the ones it lacks (by the
+     * migration that adds them and by df:stats install or repair, never by the runtime).
+     */
+    public const ADDED_COLUMNS = [
+        'stat_node' => ['env'],
+    ];
+
     /** Test hook: called with the table name before each table is created (may throw). */
     public static ?\Closure $beforeCreate = null;
 
@@ -48,7 +56,7 @@ final class Tables
     public static function install(Connection $c, ?int $now = null): array
     {
         $now ??= time();
-        $rep = ['complete' => false, 'tables' => [], 'errors' => []];
+        $rep = ['complete' => false, 'tables' => [], 'errors' => [], 'columns' => []];
         $schema = $c->getSchemaBuilder();
         foreach (self::definitions() as $table => $define) {
             try {
@@ -67,6 +75,15 @@ final class Tables
             } catch (\Throwable $e) {
                 $rep['tables'][$table] = 'failed';
                 $rep['errors'][$table] = Guard::describe($e);
+                continue;
+            }
+            try {
+                if (self::addMissingColumns($c, $table) !== []) {
+                    $rep['tables'][$table] = 'repaired';
+                }
+            } catch (\Throwable $e) {
+                // the table works without its added columns: reported, never a reason to stop
+                $rep['columns'][$table] = Guard::describe($e);
             }
         }
         $stateOk = $rep['errors'] === [] || !isset($rep['errors']['stat_state']);
@@ -98,6 +115,53 @@ final class Tables
         }
 
         return $rep;
+    }
+
+    /**
+     * Adds the columns of ADDED_COLUMNS that $table lacks (each nullable or with a default, so existing rows stay
+     * valid). Returns the columns added; throws when the table cannot be changed (install() reports and skips it).
+     */
+    public static function addMissingColumns(Connection $c, string $table): array
+    {
+        $added = [];
+        foreach (self::ADDED_COLUMNS[$table] ?? [] as $col) {
+            if ($c->getSchemaBuilder()->hasColumn($table, $col)) {
+                continue;
+            }
+            $c->getSchemaBuilder()->table($table, function (Blueprint $t) use ($table, $col) {
+                self::column($t, $table, $col);
+            });
+            $added[] = $col;
+        }
+
+        return $added;
+    }
+
+    /** Definition of one column of ADDED_COLUMNS (shared by the table definition and addMissingColumns()). */
+    private static function column(Blueprint $t, string $table, string $col): void
+    {
+        match ($table . '.' . $col) {
+            // environment facts of the node: classes and keyed hashes only, refreshed at most hourly (see EnvFacts)
+            'stat_node.env' => $t->text('env')->nullable(),
+        };
+    }
+
+    /** True when every column of ADDED_COLUMNS exists. */
+    public static function columnsComplete(Connection $c): bool
+    {
+        try {
+            foreach (self::ADDED_COLUMNS as $table => $cols) {
+                foreach ($cols as $col) {
+                    if (!$c->getSchemaBuilder()->hasColumn($table, $col)) {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        } catch (\Throwable $e) {
+            return false;
+        }
     }
 
     /** Adds the unique keys of $table that are missing; true when it added one. */
@@ -209,6 +273,7 @@ final class Tables
                 $t->bigInteger('bad_segments')->default(0);
                 $t->bigInteger('stale_segments')->default(0);
                 $t->bigInteger('adopted_segments')->default(0);
+                self::column($t, 'stat_node', 'env');
                 $t->unique('node_key');
             },
             'stat_segment'    => function (Blueprint $t) {

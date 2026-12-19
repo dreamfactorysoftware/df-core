@@ -59,11 +59,56 @@ final class Config
         return Recorder::enabled();
     }
 
+    /**
+     * Accepted values of DF_STATS_ENVIRONMENT besides the canonical ones (compared without case, spaces, dashes and
+     * underscores) => canonical value. dr and standby are production (only the alias says standby).
+     */
+    public const ENVIRONMENT_ALIASES = [
+        'prod' => 'production', 'prd' => 'production', 'live' => 'production',
+        'dr' => 'production', 'standby' => 'production',
+        'nonprod' => 'non-production', 'dev' => 'non-production', 'development' => 'non-production',
+        'test' => 'non-production', 'testing' => 'non-production', 'qa' => 'non-production', 'uat' => 'non-production',
+        'sit' => 'non-production', 'staging' => 'non-production', 'stage' => 'non-production',
+        'stg' => 'non-production', 'preprod' => 'non-production', 'sandbox' => 'non-production',
+        'demo' => 'non-production', 'training' => 'non-production', 'trial' => 'non-production',
+        'perf' => 'non-production', 'lab' => 'non-production', 'poc' => 'non-production',
+    ];
+
+    /** Declared environment of this node (canonical value; aliases are mapped, anything else is unspecified). */
     public static function environment(): string
     {
-        $v = strtolower(self::string('environment', self::DEFAULT_ENVIRONMENT));
+        return self::declaration()[0];
+    }
 
-        return in_array($v, self::ENVIRONMENTS, true) ? $v : self::DEFAULT_ENVIRONMENT;
+    /**
+     * The alias the declaration was given as ('' for a canonical value or no value, 'other' for a value that is not
+     * recognised and therefore counts as unspecified). The value itself is never stored.
+     */
+    public static function environmentAlias(): string
+    {
+        return self::declaration()[1];
+    }
+
+    /**
+     * [canonical value, alias] of a declared environment value (default: DF_STATS_ENVIRONMENT).
+     *
+     * @return array{0:string,1:string}
+     */
+    public static function declaration(?string $value = null): array
+    {
+        $raw = strtolower(trim($value ?? self::string('environment', self::DEFAULT_ENVIRONMENT)));
+        if ($raw === '' || in_array($raw, self::ENVIRONMENTS, true)) {
+            return [$raw === '' ? self::DEFAULT_ENVIRONMENT : $raw, ''];
+        }
+        $k = preg_replace('/[^a-z0-9]/', '', $raw);
+        if ($k === 'nonproduction') {
+            return ['non-production', ''];
+        }
+        if (isset(self::ENVIRONMENT_ALIASES[$k])) {
+            return [self::ENVIRONMENT_ALIASES[$k], $k];
+        }
+
+        return [self::DEFAULT_ENVIRONMENT, 'other'];
     }
 
     /** Segment buffer root (without the node directory). */

@@ -74,6 +74,7 @@ abstract class StatsTestCase extends TestCase
         NodeFiles::reset();
         Backoff::reset();
         Guard::reset();
+        \DreamFactory\Core\Statistics\EnvFacts::reset();
     }
 
     protected function rmrf(string $path): void

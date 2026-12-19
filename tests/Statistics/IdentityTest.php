@@ -140,10 +140,13 @@ class IdentityTest extends StatsClosedTestCase
         $salt = Sql::state($this->c, 'name_salt');
         $oldPk = Keys::installPublicKey($this->c);
         $this->c->table('stat_snapshot')->insert(['day' => 20261201, 'doc' => '{}', 'digest' => 'x', 'taken_at' => 1]);
+        $this->c->table('stat_node')->insert(['node_key' => str_repeat('a', 16), 'hostname' => 'h', 'first_seen' => 1,
+            'last_seen' => 1, 'env' => '{"v":1,"url_h":"0123456789abcdef"}']);
         $r = Keys::newEnv($this->c);
         $this->assertSame('rotated', $r['name_salt']);
         $this->assertNotSame($salt, Sql::state($this->c, 'name_salt'));
         $this->assertSame(0, $this->rows('stat_snapshot'));
+        $this->assertNull($this->c->table('stat_node')->value('env'), 'keyed node facts are computed again');
         if (Keys::sodium()) {
             // the new key is wrapped with the new salt and was signed with the old key
             $this->assertNotNull(Keys::installKeyPair($this->c));

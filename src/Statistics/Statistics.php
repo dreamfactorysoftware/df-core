@@ -146,13 +146,18 @@ final class Statistics
         });
     }
 
-    /** Nodes that recorded requests (local host names included). */
+    /** Nodes that recorded requests (local host names included), with their environment facts as an object. */
     public static function nodes(): array
     {
         return self::with(function () {
             $out = [];
             foreach (Sql::connection()->table('stat_node')->orderBy('id')->get() as $n) {
-                $out[] = (array)$n;
+                $n = (array)$n;
+                if (array_key_exists('env', $n)) {
+                    $env = json_decode((string)$n['env'], true);
+                    $n['env'] = is_array($env) ? $env : null;
+                }
+                $out[] = $n;
             }
 
             return $out;

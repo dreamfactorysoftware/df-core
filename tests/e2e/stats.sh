@@ -169,7 +169,8 @@ n=$(jq "[.[] | select(.service_name==\"${TAG}_db\") | .value] | add // 0" "$WORK
 [ "$n" -eq 4 ] && ok "df:stats show: requests on db = $n" || fail "df:stats show: requests on db = $n"
 artisan df:stats verify > "$WORK/verify" && ok "df:stats verify: $(head -1 "$WORK/verify")" \
     || fail "df:stats verify: $(cat "$WORK/verify")"
-artisan df:stats checkin | grep -q disabled && ok "report submission disabled" || fail "report submission not disabled"
+artisan df:stats checkin --dry-run | grep -q "https://updates.dreamfactory.com/stat-report/v1" \
+    && ok "licence reports go to DreamFactory" || fail "licence report destination not shown"
 
 say "== cleanup"
 [ "$LIMITS" = 1 ] && api DELETE "/api/v2/system/limit?filter=name%3D${TAG}_limit" > /dev/null || true

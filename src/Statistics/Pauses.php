@@ -66,12 +66,12 @@ final class Pauses
     /**
      * Moves the pauses of node $key into stat_state rows of node $nodeId: per UTC day, part and reason the seconds
      * paused (s, as set when each pause started) and the number of pauses (n). A file that cannot be stored is put
-     * back.
+     * back. $dirs replaces the node's own directories (an adopted directory, see Flusher).
      */
-    public static function fold(Connection $c, string $key, int $nodeId, int $now): int
+    public static function fold(Connection $c, string $key, int $nodeId, int $now, ?array $dirs = null): int
     {
         $n = 0;
-        foreach (self::dirs($key) as $dir) {
+        foreach ($dirs ?? self::dirs($key) as $dir) {
             $file = $dir . DIRECTORY_SEPARATOR . self::FILE;
             if (!@is_file($file)) {
                 continue;

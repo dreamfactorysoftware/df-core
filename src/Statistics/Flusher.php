@@ -463,7 +463,7 @@ final class Flusher
         return $t;
     }
 
-    /** Removes an adopted directory once nothing is left to store in it. */
+    /** Removes an adopted directory once nothing is left to store in it; its pause notes are stored first. */
     private static function finishAdopted(Connection $c, int $nodeId, string $dir): void
     {
         $left = false;
@@ -486,6 +486,10 @@ final class Flusher
             @touch($dir);
 
             return;
+        }
+        // the pauses the node noted before it went away go to the quality block of their days, as this node's do
+        if (@is_file($dir . DIRECTORY_SEPARATOR . Pauses::FILE)) {
+            Pauses::fold($c, '', $nodeId, time(), [$dir]);
         }
         foreach ((@scandir($dir) ?: []) as $f) {
             if ($f !== '.' && $f !== '..') {

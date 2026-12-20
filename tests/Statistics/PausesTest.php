@@ -263,6 +263,31 @@ class PausesTest extends StatsClosedTestCase
         $this->assertSame(Checkin::BACKOFF_MIN, $n[0]['u'] - $n[0]['f']);
     }
 
+    public function testPausesOfAnAdoptedNodeAreStoredUnderThatNode()
+    {
+        // a node that went away (a re-created container) left a segment and a pause note in its directory
+        $other = 'abcdef0123456789';
+        $t = time() - 7200;
+        $t -= $t % 3600;
+        $p = $this->segment($t, $this->line(['ts' => $t]), $other);
+        Pauses::note('record', 'error', $t, $t + 60, dirname($p));
+        touch($p, time() - 3600);
+        touch(dirname($p) . '/' . Pauses::FILE, time() - 3600);
+        touch(dirname($p), time() - 3600);
+        $rep = Flusher::run();
+        $this->assertSame(1, $rep['adopted'], json_encode($rep));
+        $id = (int)$this->c->table('stat_node')->where('node_key', $other)->value('id');
+        $this->assertGreaterThan(0, $id);
+        $rows = $this->c->table('stat_state')->where('name', 'like', Pauses::PREFIX . '%')->pluck('value', 'name')
+            ->all();
+        $this->assertSame([Pauses::PREFIX . Sql::day($t) . ':' . $id . ':record:' . substr(md5('error'), 0, 8)],
+            array_keys($rows));
+        $this->assertEquals(['path' => 'record', 'reason' => 'error', 's' => 60, 'n' => 1],
+            json_decode((string)reset($rows), true));
+        $this->assertDirectoryDoesNotExist(dirname($p));
+        $this->assertSame([], glob($this->dir . '/' . $other . '.adopt.*'));
+    }
+
     public function testNotesAreBoundedAndReasonsPlain()
     {
         $dir = $this->nodeDir();

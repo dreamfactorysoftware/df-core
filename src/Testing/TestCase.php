@@ -71,7 +71,7 @@ class TestCase extends LaravelTestCase
      * Runs after every test. Fails a test that replaced the licence report stand-in (see ReportStandIn), so no test can
      * leave report requests free to reach the real destination.
      */
-    public function tearDown(): void
+    protected function tearDown(): void
     {
         $problem = ReportStandIn::check();
         parent::tearDown();

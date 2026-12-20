@@ -161,6 +161,7 @@ final class Rollup
         $c = $lease->connection();
         $rep = ['folded' => 0, 'hops' => 0, 'ids' => 0, 'closed' => [], 'pruned' => 0, 'stopped' => null];
         $next = $now + self::NEXT_IDLE;
+        $handOff = false;
         try {
             if (self::$beforeRun !== null) {
                 (self::$beforeRun)();
@@ -227,12 +228,17 @@ final class Rollup
                     $rep['pruned'] = self::prune($lease, $now, $b);
                 }
                 if (!$b->spent() && class_exists(Checkin::class) && method_exists(Checkin::class, 'maybeSend')) {
-                    Checkin::maybeSend($lease, $now);
+                    $sent = Checkin::maybeSend($lease, $now);
+                    // a run that cannot send (as root) leaves a due report to the next run: the rollup is due at once
+                    $handOff = is_array($sent) && ($sent['reason'] ?? null) === 'root_run';
                 }
             }
             $backlog = self::backlog($c);
             if ($backlog > 0) {
                 $next = $now + self::NEXT_BUSY;
+            }
+            if ($handOff) {
+                $next = $now;
             }
             $lease->transaction(function (Connection $c) use ($now, $backlog) {
                 $k = 'backlog:' . Sql::day($now);

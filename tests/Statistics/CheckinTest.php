@@ -4,10 +4,13 @@ namespace DreamFactory\Core\Tests\Statistics;
 
 require_once __DIR__ . '/StatsClosedTestCase.php';
 
+use DreamFactory\Core\Statistics\Budget;
 use DreamFactory\Core\Statistics\Canonical;
 use DreamFactory\Core\Statistics\Checkin;
 use DreamFactory\Core\Statistics\Config;
+use DreamFactory\Core\Statistics\Journal;
 use DreamFactory\Core\Statistics\Lease;
+use DreamFactory\Core\Statistics\Rollup;
 use DreamFactory\Core\Statistics\Sql;
 use DreamFactory\Core\Statistics\Verifier;
 use Illuminate\Support\Facades\Artisan;
@@ -289,10 +292,11 @@ class CheckinTest extends StatsClosedTestCase
         $this->assertSame(0, Artisan::call('df:stats', ['action' => 'rollup', '--scheduled' => true]));
         $this->assertFalse(\DreamFactory\Core\Statistics\Journal::mayCreate());
         $this->assertSame(0, Artisan::call('df:stats', ['action' => 'rollup', '--force' => true]));
-        // neither run sent, counted a failure or noted itself as the scheduler
+        // neither run sent, counted a failure or noted itself as the scheduler; the rollup is due for the next run
         $this->assertSame([], $this->calls);
         $this->assertNull(Sql::state($this->c, Checkin::STATE));
         $this->assertNull(Sql::state($this->c, Checkin::SCHEDULED));
+        $this->assertTrue(Lease::dueAt((int)Sql::state($this->c, Lease::NEXT_AT), time()));
         [$code] = [Artisan::call('df:stats', ['action' => 'checkin'])];
         $this->assertSame(1, $code);
         $this->assertStringContainsString('Run it as the user of the web server', Artisan::output());
@@ -303,6 +307,39 @@ class CheckinTest extends StatsClosedTestCase
         $r = Sql::withDeadline(Sql::WEB_RUN_SECONDS, fn() => Checkin::maybeSend($lease, time()));
         $this->assertTrue($r['sent'], json_encode($r));
         $this->assertSame(20261202, Checkin::state($this->c)['last_day_sent']);
+    }
+
+    public function testRunThatCannotKeepTheSentCopyLeavesADueReportToTheNextRun()
+    {
+        // the Docker image: cron runs the scheduler as root every 5 minutes, and web requests start the other runs
+        $this->closedThenEnabled([20261201, 20261202], fn(string $plain) => [200, $this->ack($plain)])
+            ->release(time() + 240);
+        $root = fn() => Rollup::maybeRun(Budget::unlimited(), ['force' => true, 'lock_required' => false]);
+        $due = fn() => Lease::dueAt((int)Sql::state($this->c, Lease::NEXT_AT), time());
+        Journal::$mayCreate = false;
+        // while submission is off such a run keeps the usual schedule
+        $this->setConfig(['df.stats.checkin.enabled' => false]);
+        $this->assertNotNull($root());
+        $this->assertFalse($due());
+        // with a report due it sends nothing and makes the rollup due at once
+        $this->setConfig(['df.stats.checkin.enabled' => true]);
+        $this->assertNotNull($root());
+        $this->assertSame([], $this->calls);
+        $this->assertNull(Sql::state($this->c, Checkin::STATE));
+        $this->assertTrue($due());
+        // so the next run started from a web request runs the rollup and sends
+        Journal::$mayCreate = true;
+        $rep = Sql::withDeadline(Sql::WEB_RUN_SECONDS,
+            fn() => Rollup::maybeRun(new Budget(2000), ['inline' => true, 'lock_required' => false]));
+        $this->assertNotNull($rep);
+        $this->assertCount(1, $this->calls);
+        $this->assertSame(20261202, Checkin::state($this->c)['last_day_sent']);
+        $this->assertFalse($due());
+        // nothing due any more: the next run as root keeps the usual schedule
+        Journal::$mayCreate = false;
+        $this->assertNotNull($root());
+        $this->assertFalse($due());
+        $this->assertCount(1, $this->calls);
     }
 
     public function testRequestInARunWithATimeLimitGetsOnlyTheTimeLeft()

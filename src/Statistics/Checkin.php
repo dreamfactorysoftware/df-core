@@ -20,7 +20,8 @@ use Illuminate\Support\Facades\Log;
  * sending to the scheduled run while one runs (see scheduledRun()). Without a scheduler they send smaller pages, and
  * the request gets only the time left in the run minus RESERVE, so its outcome is always stored within the run's
  * limit. A root console run creates no files (Journal::mayCreate()), so it cannot keep the sent copy: it sends
- * nothing and leaves the sending to the other runs.
+ * nothing, and when a report is due it makes the rollup due at once, so the next run started from a web request
+ * sends it.
  */
 final class Checkin
 {
@@ -79,16 +80,22 @@ final class Checkin
 
     /**
      * Called by the rollup runner (under the lease). Does nothing unless enabled, due and not backing off, and in a
-     * run with a time limit nothing while a scheduler runs.
+     * run with a time limit nothing while a scheduler runs. A run that cannot keep the sent copy (a root console run,
+     * see Journal::mayCreate()) sends nothing; when a report is due it answers 'root_run', and the rollup is then due
+     * again at once (Rollup::run()), so the next run that can send (one started from a web request) does.
      *
      * @return array|null result of the attempt, null when nothing was attempted
      */
     public static function maybeSend(Lease $lease, int $now, bool $force = false): ?array
     {
-        if (!self::enabled() || !Journal::mayCreate()) {
+        if (!self::enabled()) {
             return null;
         }
         $c = $lease->connection();
+        if (!Journal::mayCreate()) {
+            return !$force && self::due(self::state($c), $now) && self::pendingDays($c, $now) !== []
+                ? ['sent' => false, 'reason' => 'root_run'] : null;
+        }
         if (!$force && (!self::due(self::state($c), $now) || (self::limited() && self::schedulerRuns($c, $now)))) {
             return null;
         }

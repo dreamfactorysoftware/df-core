@@ -25,7 +25,6 @@ use DreamFactory\Core\Models\BaseModel;
 use DreamFactory\Core\Models\SystemTableModelMapper;
 use DreamFactory\Core\Providers\CorsServiceProvider;
 use DreamFactory\Core\Services\ServiceManager;
-use DreamFactory\Core\Statistics\Config as StatsConfig;
 use DreamFactory\Core\Statistics\ConsoleSink;
 use DreamFactory\Core\Statistics\Recorder;
 use DreamFactory\Core\Statistics\StatContext;
@@ -177,9 +176,7 @@ class LaravelServiceProvider extends ServiceProvider
                 // overlap lock (it would need the cache store; the run lock and the rollup lease prevent overlaps)
                 $this->callAfterResolving(Schedule::class, function (Schedule $schedule) {
                     try {
-                        if (StatsConfig::enabled()) {
-                            $schedule->command('df:stats rollup --scheduled')->everyFiveMinutes()->runInBackground();
-                        }
+                        $schedule->command('df:stats rollup --scheduled')->everyFiveMinutes()->runInBackground();
                     } catch (\Throwable $e) {
                     }
                 });
@@ -189,10 +186,8 @@ class LaravelServiceProvider extends ServiceProvider
                 if (!class_exists(Recorder::class, false)) {
                     require_once __DIR__ . '/Statistics/Recorder.php';
                 }
-                if (Recorder::enabled()) {
-                    Recorder::arm();
-                    Event::listen(RequestHandled::class, [Recorder::class, 'onRequestHandled']);
-                }
+                Recorder::arm();
+                Event::listen(RequestHandled::class, [Recorder::class, 'onRequestHandled']);
             }
         } catch (\Throwable $e) {
             // request statistics never prevent the application from starting

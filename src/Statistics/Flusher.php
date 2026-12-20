@@ -67,11 +67,11 @@ final class Flusher
      * commands), 'lock_required' => skip when the node's run lock cannot be used (default: true in web workers, false
      * in the console), 'lock_wait' => console only: seconds to wait for the run lock.
      *
-     * Nothing is done when statistics are turned off. A run that cannot reach the database, finds the tables missing
-     * or fails starts or extends the node's backoff (see Backoff); a run that works ends it.
+     * A run that cannot reach the database, finds the tables missing or fails starts or extends the node's backoff (see
+     * Backoff); a run that works ends it.
      *
      * @return array report: segments, lines, bad_lines, duplicates, bad, stale, adopted, dropped, locked, stopped
-     *               (null, budget, disabled, backoff, busy, db_unavailable, tables_missing, staging_full, db_busy,
+     *               (null, budget, backoff, busy, db_unavailable, tables_missing, staging_full, db_busy,
      *               error, ...)
      */
     public static function run(?Budget $b = null, array $opts = []): array
@@ -82,11 +82,6 @@ final class Flusher
             'segments' => 0, 'lines' => 0, 'bad_lines' => 0, 'duplicates' => 0, 'bad' => 0, 'stale' => 0,
             'adopted' => 0, 'dropped' => 0, 'locked' => 0, 'stopped' => null,
         ];
-        if (!Config::enabled()) {
-            $rep['stopped'] = 'disabled';
-
-            return $rep;
-        }
         $myKey = NodeIdentity::key();
         $noFiles = self::noNewFiles();
         // the backlog cap needs no database, so it holds while the database is unavailable

@@ -53,7 +53,7 @@ final class EnvFacts
     public static function maybeRefresh(Connection $c, int $nodeId, int $now): string
     {
         try {
-            if (!Config::enabled() || $nodeId <= 0) {
+            if ($nodeId <= 0) {
                 return 'off';
             }
             if ($c->transactionLevel() > 0) {

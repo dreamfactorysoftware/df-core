@@ -39,7 +39,7 @@ final class InternalHop
         $trace = TraceId::get();
         $headers = [TraceId::HEADER => $trace];
         try {
-            if (!Config::enabled() || !preg_match(self::ORIGIN_PATTERN, $origin)) {
+            if (!preg_match(self::ORIGIN_PATTERN, $origin)) {
                 return $headers;
             }
             if (!self::trustedBase($targetUrl)) {

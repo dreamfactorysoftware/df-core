@@ -95,9 +95,6 @@ final class ConsoleSink
         self::$lines = 0;
         $now = time();
         try {
-            if (!Config::enabled()) {
-                return;
-            }
             if (Backoff::active('db', $now) !== null) {
                 self::$dropped += $count;
 

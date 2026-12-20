@@ -344,7 +344,7 @@ final class DayCloser
                 'sapis'                    => $sapis,
                 'cache_store'              => (string)config('cache.default', ''),
                 'db_driver'                => Sql::driver($c),
-                'enabled_all_day'          => Config::enabled() ? 1 : 0,
+                'enabled_all_day'          => 1,
                 'journal'                  => ($journal !== null && $journal !== '') ? $journal :
                     (Config::journal() ? 'on' : 'off'),
                 'no_data'                  => ($noData && $adjust === []) ? 1 : 0,

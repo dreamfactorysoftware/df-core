@@ -223,17 +223,6 @@ final class Recorder
         return filter_var($v, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? $default;
     }
 
-    /**
-     * Request statistics are recorded (df.stats.enabled, default true). Any value other than a recognised "true"
-     * (true, 1, "true", "on", "yes") turns them off, so a misspelt "disabled" does not leave them on.
-     */
-    public static function enabled(): bool
-    {
-        $v = self::cfg()['enabled'] ?? null;
-
-        return ($v === null || $v === '') ? true : self::toBool($v, false);
-    }
-
     /** Segment buffer root, without the node directory (df.stats.path, default storage/framework/stats). */
     public static function root(): string
     {
@@ -698,7 +687,7 @@ final class Recorder
     public static function consoleEntry(array $ctx): void
     {
         try {
-            if (!self::enabled() || empty($ctx['entry'])) {
+            if (empty($ctx['entry'])) {
                 return;
             }
             $now = time();

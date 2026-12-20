@@ -108,15 +108,4 @@ class ConsoleSinkTest extends StatsDbTestCase
         $this->assertSame(2, SegmentWriter::droppedCount(
             file_get_contents($this->nodeDir() . '/' . SegmentWriter::DROPPED_FILE)));
     }
-
-    public function testDisabledStatisticsWriteNothing()
-    {
-        ConsoleSink::$manual = true;
-        $this->setConfig(['df.stats.enabled' => false]);
-        $t = time();
-        ConsoleSink::add($this->line(['ts' => $t]), $t);
-        ConsoleSink::flush();
-        $this->assertSame(0, $this->rows('stat_segment'));
-        $this->assertSame(0, ConsoleSink::droppedPending());
-    }
 }

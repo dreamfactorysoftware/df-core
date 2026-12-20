@@ -115,15 +115,6 @@ class MigrationTest extends StatsDbTestCase
         $this->assertCount(1, $unique);
     }
 
-    public function testTurnedOffCreatesNothing()
-    {
-        $this->dropAll();
-        $this->setConfig(['df.stats.enabled' => false]);
-        $this->migrate($this->c);
-        $this->assertFalse($this->c->getSchemaBuilder()->hasTable('stat_state'));
-        $this->assertSame('missing', Sql::check($this->c));
-    }
-
     public function testEveryTableHasAPrimaryKey()
     {
         // servers that require one (sql_require_primary_key) accept every table

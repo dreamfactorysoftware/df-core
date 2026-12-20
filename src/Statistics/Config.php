@@ -74,9 +74,10 @@ final class Config
         return is_numeric($v) ? (int)$v : $default;
     }
 
+    /** Always true: request statistics are always recorded (kept for packages that ask). */
     public static function enabled(): bool
     {
-        return Recorder::enabled();
+        return true;
     }
 
     /**

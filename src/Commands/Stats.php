@@ -29,19 +29,18 @@ use Illuminate\Console\Command;
  * Run as root on a storage tree owned by the web server user, the command logs to stderr and creates no new
  * directories, so it never leaves files the web server cannot open later.
  *
- * With DF_STATS_ENABLED=false every action except status returns at once and does nothing. The scheduler entry
- * (--scheduled) works within fixed time limits, respects the node's backoff after failures and always exits 0; the
+ * Request statistics are always recorded. The scheduler entry (--scheduled) works within fixed time limits, respects the node's backoff after failures and always exits 0; the
  * actions an administrator runs ignore the backoff and clear it when they work.
  */
 class Stats extends Command
 {
     public const ACTIONS = [
         'show', 'status', 'flush', 'rollup', 'export', 'attest', 'ack', 'verify', 'rebuild', 'checkin', 'rekey',
-        'new-env', 'purge', 'install', 'repair',
+        'new-env', 'install', 'repair',
     ];
 
     protected $signature = 'df:stats
-                            {action=status : show, status, flush, rollup, export, attest, ack, verify, rebuild, checkin, rekey, new-env, purge, install or repair}
+                            {action=status : show, status, flush, rollup, export, attest, ack, verify, rebuild, checkin, rekey, new-env, install or repair}
                             {--from= : First day (YYYY-MM-DD)}
                             {--to= : Last day (YYYY-MM-DD)}
                             {--month= : Month (YYYY-MM)}
@@ -56,7 +55,6 @@ class Stats extends Command
                             {--line= : ack: an acknowledgement line}
                             {--from-journal : rebuild: restore days from the journal}
                             {--dry-run : rebuild, checkin: show what would be done}
-                            {--confirm : purge: confirm the removal of all request statistics}
                             {--json : print JSON}
                             {--scheduled : (set by the scheduler entry)}';
 
@@ -78,11 +76,6 @@ class Stats extends Command
         }
         $scheduled = (bool)$this->option('scheduled');
         try {
-            if ($action !== 'status' && !Config::enabled()) {
-                $this->line('Request statistics are turned off (DF_STATS_ENABLED=false); nothing was done.');
-
-                return 0;
-            }
             $this->guardRoot();
             if (in_array(trim((string)@ini_get('memory_limit')), ['-1', ''], true)) {
                 @ini_set('memory_limit', '1G');
@@ -198,7 +191,6 @@ class Stats extends Command
     {
         [$declared, $alias] = Config::declaration();
         $rows = [
-            ['enabled', Config::enabled() ? 'yes' : 'no'],
             ['environment', $declared . ($alias === 'other' ? ' (the DF_STATS_ENVIRONMENT value is not recognised)' :
                 ($alias !== '' ? ' (given as ' . $alias . ')' : ''))],
             ['this node', NodeIdentity::key() . ' (' . PHP_SAPI . ')'],
@@ -660,46 +652,6 @@ class Stats extends Command
         return 0;
     }
 
-    protected function doPurge(): int
-    {
-        if (!$this->option('confirm')) {
-            $this->error('This removes all request statistics tables and files. Run with --confirm to proceed.');
-
-            return 2;
-        }
-        $c = Sql::connection();
-        $schema = $c->getSchemaBuilder();
-        foreach (Sql::TABLES as $t) {
-            $schema->dropIfExists($t);
-        }
-        // only statistics files are removed: a configured path may be shared with other data
-        foreach (array_unique(SegmentWriter::roots()) as $root) {
-            foreach ((@scandir($root) ?: []) as $f) {
-                $node = $root . DIRECTORY_SEPARATOR . $f;
-                if (preg_match(self::NODE_DIR, $f) && is_dir($node) && !is_link($node)) {
-                    $this->removeFiles($node, self::NODE_FILES);
-                    @rmdir($node);
-                }
-            }
-            if ($root === SegmentWriter::tempRoot()) {
-                @rmdir($root);
-            }
-        }
-        $this->removeFiles(Journal::dir(), '/^journal-\d{6}\.jsonl$/');
-        @rmdir(Journal::dir());
-        $this->removeFiles(Checkin::sentDir(), '/^\d{8}\.json$/');
-        @rmdir(Checkin::sentDir());
-        // let migrate create the tables again on a later run if wanted
-        try {
-            $c->table('migrations')->whereIn('migration', ['2026_12_20_000001_create_stat_tables',
-                '2026_12_20_000002_add_stat_node_env'])->delete();
-        } catch (\Throwable $e) {
-        }
-        $this->info('Request statistics tables and files removed.');
-
-        return 0;
-    }
-
     // ---- helpers ----------------------------------------------------------------------------------------------
 
     private function lease(): ?Lease
@@ -780,25 +732,5 @@ class Stats extends Command
     private function short(\Throwable $e): string
     {
         return substr(preg_replace('/\s+/', ' ', $e->getMessage()), 0, 160);
-    }
-
-    /** Node directories under a buffer root (with those adopted from another node). */
-    private const NODE_DIR = '/^[0-9a-f]{16}(\.adopt\.[0-9a-f]{16})?$/';
-    /** Files the statistics keep in a node directory. */
-    private const NODE_FILES = '/^(\d{12}(-\d+)?\.(seg|try)|\d{12}(-\d+)?\.\d+(-[0-9a-f]+)?\.(ing|bad|stale)|' .
-        'dropped(\.[0-9a-f]+)?|\.(claim|tick|next|full|run|backoff|env-facts)|\.log-[0-9a-f]{12}|.+\.[0-9a-f]{6}\.tmp)$/';
-
-    /** Removes the plain files of $dir whose names match $pattern (no links followed, no sub-directories). */
-    private function removeFiles(string $dir, string $pattern): void
-    {
-        if ($dir === '' || !is_dir($dir) || is_link($dir)) {
-            return;
-        }
-        foreach ((@scandir($dir) ?: []) as $f) {
-            $p = $dir . DIRECTORY_SEPARATOR . $f;
-            if (preg_match($pattern, $f) && (is_file($p) || is_link($p))) {
-                @unlink($p);
-            }
-        }
     }
 }

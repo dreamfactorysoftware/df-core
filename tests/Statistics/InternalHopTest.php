@@ -131,15 +131,6 @@ class InternalHopTest extends StatsTestCase
         $this->assertSame(LineFormat::HOP_UNTRUSTED_BASE, $snap['flags']);
     }
 
-    public function testNoHopWhileStatisticsAreTurnedOff()
-    {
-        $this->setConfig(['df.stats.enabled' => false]);
-        $this->useTrace('entry-trace-000003');
-        $h = InternalHop::headersFor('mcp', 'https://df.example.com/api/v2/db', 7);
-        $this->assertSame([TraceId::HEADER => 'entry-trace-000003'], $h);
-        $this->assertSame('', StatContext::snapshot()['trace8']);
-    }
-
     public function testInvalidOriginNamesAreNotMinted()
     {
         $h = InternalHop::headersFor('Bad-Origin', 'https://df.example.com/api/v2/db');

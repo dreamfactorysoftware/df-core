@@ -69,9 +69,6 @@ final class Rollup
     {
         $b ??= Budget::unlimited();
         $now = (int)($opts['now'] ?? time());
-        if (!Config::enabled()) {
-            return null;
-        }
         $hint = isset($opts['hint_dir']) ? $opts['hint_dir'] . DIRECTORY_SEPARATOR . self::NEXT_FILE : null;
         $force = !empty($opts['force']);
         if (empty($opts['ignore_backoff']) &&

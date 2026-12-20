@@ -23,14 +23,11 @@ final class Statistics
      */
     public static function refresh(int $budgetMs = 2000): void
     {
-        if (!Config::enabled()) {
-            return;
-        }
         try {
             Sql::withDeadline(max(200, $budgetMs) / 1000 + 1.0, function () use ($budgetMs) {
                 $half = max(200, intdiv($budgetMs, 2));
                 $rep = Flusher::run(new Budget($half), ['current' => true]);
-                if (!in_array($rep['stopped'], ['disabled', 'backoff', 'db_unavailable', 'tables_missing', 'db_busy',
+                if (!in_array($rep['stopped'], ['backoff', 'db_unavailable', 'tables_missing', 'db_busy',
                     'error'], true)) {
                     // the administrator waits for this read: the licence report is left to the other runs
                     Rollup::maybeRun(new Budget(max(200, $budgetMs - $half)), ['force' => true, 'no_send' => true]);

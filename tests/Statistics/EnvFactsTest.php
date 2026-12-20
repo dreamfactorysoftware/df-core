@@ -207,8 +207,6 @@ class EnvFactsTest extends StatsDbTestCase
         try {
             $m = require __DIR__ . '/../../database/migrations/2026_12_20_000002_add_stat_node_env.php';
             $m->up();   // no table: nothing to do
-            $this->setConfig(['df.stats.enabled' => false]);
-            $m->up();
         } finally {
             DB::setDefaultConnection($prev);
         }

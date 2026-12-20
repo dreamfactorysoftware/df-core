@@ -151,7 +151,7 @@ final class Tick
     public static function handle(Request $request): Response
     {
         try {
-            if (!Config::enabled() || !self::valid((string)$request->header(self::HEADER, ''))) {
+            if (!self::valid((string)$request->header(self::HEADER, ''))) {
                 return new Response('', 404);
             }
         } catch (\Throwable $e) {

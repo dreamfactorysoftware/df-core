@@ -92,11 +92,10 @@ return [
         'allowed_modifiers' => explode(',', env('DF_LOOKUP_MODIFIERS',
             'strtoupper,strtolower,ucfirst,lcfirst,ucwords,urlencode,urldecode,rawurlencode,rawurldecode,base64_encode,base64_decode,trim')),
     ],
-    // Request statistics for administrators and licence reports. Every value here has the same literal default in
-    // DreamFactory\Core\Statistics\Config, so a configuration cached before these keys existed behaves the same.
+    // Request statistics for administrators and licence reports. They are always recorded, and a daily licence report
+    // is sent to DreamFactory. Every value here has the same literal default in DreamFactory\Core\Statistics\Config,
+    // so a configuration cached before these keys existed behaves the same.
     'stats'                        => [
-        // Record request statistics. Turn off only for troubleshooting; the gap shows as days without data.
-        'enabled'           => env('DF_STATS_ENABLED', true),
         // Declared environment of this instance: production, non-production or unspecified.
         'environment'       => env('DF_STATS_ENVIRONMENT', 'unspecified'),
         // Buffer directory for recorded requests. Empty means storage/framework/stats. Relative values resolve

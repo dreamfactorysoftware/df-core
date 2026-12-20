@@ -342,19 +342,6 @@ class StatContextTest extends StatsTestCase
         $this->assertSame(['scheduler', 7], [$second[0]['origin'], $second[0]['svc_id']]);
     }
 
-    public function testConsoleSinkIsNotUsedWhenStatisticsAreDisabled()
-    {
-        StatContext::reset();
-        StatContext::setMode(StatContext::MODE_CONSOLE);
-        $this->setConfig(['df.stats.enabled' => false]);
-        $got = 0;
-        Recorder::$sink = function () use (&$got) {
-            $got++;
-        };
-        $this->sm->handleRequest('db', 'GET', null, [], [], null, null, false);
-        $this->assertSame(0, $got);
-    }
-
     public function testSchemaFallbackCallIsRecordedAsAnInnerCall()
     {
         // without a role the permission check fails, and GET _schema falls back to the filtered schema call

@@ -4,6 +4,7 @@ namespace DreamFactory\Core\Tests\Statistics;
 
 require_once __DIR__ . '/StatsClosedTestCase.php';
 
+use DreamFactory\Core\Commands\Stats;
 use DreamFactory\Core\Statistics\Backoff;
 use DreamFactory\Core\Statistics\Canonical;
 use DreamFactory\Core\Statistics\Checkin;
@@ -32,7 +33,6 @@ class StatsCommandTest extends StatsClosedTestCase
         $this->assertSame(0, $code);
         $this->assertMatchesRegularExpression('/licence report\s*\|\s*sent daily to ' . preg_quote(Checkin::URL, '/') .
             '; not sent yet/', $out);
-        $this->assertMatchesRegularExpression('/enabled\s*\|\s*yes/', $out);
         $this->assertSame(2, $this->stats('nonsense')[0]);
     }
 
@@ -339,7 +339,7 @@ class StatsCommandTest extends StatsClosedTestCase
         $this->assertNull(Sql::state($this->c, 'ack:last'));
     }
 
-    public function testRebuildAndPurge()
+    public function testRebuild()
     {
         $this->stageDay(20261201);
         $this->closeThrough(20261201, 20261201);
@@ -349,46 +349,6 @@ class StatsCommandTest extends StatsClosedTestCase
         [$code, $out] = $this->stats('rebuild', ['--from-journal' => true]);
         $this->assertSame(0, $code, $out);
         $this->assertSame(0, $this->stats('verify')[0]);
-        $this->assertSame(2, $this->stats('purge')[0]);
-        $this->assertTrue($this->c->getSchemaBuilder()->hasTable('stat_chain'));
-        $this->c->getSchemaBuilder()->create('migrations', function ($t) {
-            $t->increments('id');
-            $t->string('migration');
-            $t->integer('batch');
-        });
-        [$code, $out] = $this->stats('purge', ['--confirm' => true]);
-        $this->assertSame(0, $code, $out);
-        foreach (Sql::TABLES as $t) {
-            $this->assertFalse($this->c->getSchemaBuilder()->hasTable($t), $t);
-        }
-        $this->assertSame([], glob($this->journalDir . '/journal-*.jsonl'));
-        // running the migration again creates them
-        $this->migrate($this->c);
-        $this->assertTrue($this->c->getSchemaBuilder()->hasTable('stat_chain'));
-    }
-
-    public function testPurgeRemovesOnlyStatisticsFiles()
-    {
-        // a buffer path shared with other data
-        $this->setConfig(['df.stats.path' => $this->dir, 'df.stats.journal_path' => $this->dir]);
-        $t = time() - 3600;
-        $seg = $this->segment($t, $this->line(['ts' => $t]) . "\n");
-        $node = dirname($seg);
-        foreach (['.claim', '.full', 'dropped', '.backoff', '.run', '202612010000.1765000000-ab12.ing'] as $f) {
-            file_put_contents($node . '/' . $f, 'x');
-        }
-        file_put_contents($this->dir . '/journal-202612.jsonl', '{}');
-        file_put_contents($this->dir . '/laravel.log', 'keep');
-        mkdir($this->dir . '/app');
-        file_put_contents($this->dir . '/app/report.csv', 'keep');
-        file_put_contents($node . '/notes.txt', 'keep');
-        [$code, $out] = $this->stats('purge', ['--confirm' => true]);
-        $this->assertSame(0, $code, $out);
-        $this->assertFileExists($this->dir . '/laravel.log');
-        $this->assertFileExists($this->dir . '/app/report.csv');
-        $this->assertFileExists($node . '/notes.txt');
-        $this->assertFileDoesNotExist($this->dir . '/journal-202612.jsonl');
-        $this->assertSame(['.', '..', 'notes.txt'], scandir($node));
     }
 
     public function testRootRunCreatesNoFilesAndLogsToStderr()
@@ -421,28 +381,22 @@ class StatsCommandTest extends StatsClosedTestCase
         $this->assertTrue($e->runInBackground);
     }
 
-    public function testTurnedOffEveryActionExceptStatusDoesNothing()
+    public function testStatisticsCannotBeTurnedOffOrRemoved()
     {
+        // settings of earlier versions are ignored: everything is recorded, stored and reported
         $t = time() - 3600;
         $this->segment($t, $this->line(['ts' => $t]) . "\n");
-        $this->setConfig(['df.stats.enabled' => 'disabled']);    // any value other than a "true" turns them off
-        $queries = 0;
-        $this->c->listen(function () use (&$queries) {
-            $queries++;
-        });
-        foreach (['flush', 'rollup', 'verify', 'checkin', 'rekey', 'new-env', 'purge', 'show', 'export'] as $a) {
-            [$code, $out] = $this->stats($a, $a === 'purge' ? ['--confirm' => true] : []);
-            $this->assertSame(0, $code, $a);
-            $this->assertStringContainsString('turned off', $out, $a);
-        }
-        [$code, $out] = $this->stats('rollup', ['--scheduled' => true]);
-        $this->assertSame(0, $code);
-        $this->assertSame(0, $queries);
-        $this->assertSame(0, $this->rows('stat_segment'));
+        $this->setConfig(['df.stats.enabled' => false, 'df.stats.checkin.enabled' => false]);
+        $this->assertTrue(Config::enabled());
+        [$code, $out] = $this->stats('flush');
+        $this->assertSame(0, $code, $out);
+        $this->assertSame(1, $this->rows('stat_segment'));
+        // there is no action that removes them
+        $this->assertNotContains('purge', Stats::ACTIONS);
+        [$code, $out] = $this->stats('purge');
+        $this->assertSame(2, $code);
         $this->assertTrue($this->c->getSchemaBuilder()->hasTable('stat_chain'));
-        [$code, $out] = $this->stats('status');
-        $this->assertSame(0, $code);
-        $this->assertMatchesRegularExpression('/enabled\s*\|\s*no/', $out);
+        $this->assertDoesNotMatchRegularExpression('/^\|\s*enabled\s*\|/m', $this->stats('status')[1]);
     }
 
     public function testScheduledRunRespectsThePauseAndCommandsEndIt()

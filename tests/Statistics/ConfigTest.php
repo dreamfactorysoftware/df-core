@@ -34,7 +34,7 @@ class ConfigTest extends StatsTestCase
     {
         $shipped = require __DIR__ . '/../../config/df.php';
         $s = $shipped['stats'];
-        $this->assertTrue((bool)$s['enabled']);
+        $this->assertArrayNotHasKey('enabled', $s);
         $this->assertSame('unspecified', $s['environment']);
         $this->assertSame('auto', $s['inline_flush']);
         $this->assertEquals(64, $s['segment_cap_mb']);
@@ -45,10 +45,9 @@ class ConfigTest extends StatsTestCase
 
     public function testValuesAreParsedAndBounded()
     {
-        $this->setConfig(['df.stats.enabled' => 'false', 'df.stats.environment' => 'Production',
+        $this->setConfig(['df.stats.environment' => 'Production',
             'df.stats.inline_flush' => 'sometimes', 'df.stats.retention_days' => 30, 'df.stats.segment_cap_mb' => '0',
             'df.stats.proxy' => ' http://proxy.example:3128 ']);
-        $this->assertFalse(Config::enabled());
         $this->assertSame('production', Config::environment());
         $this->assertSame('auto', Config::inlineFlush());
         $this->assertSame(400, Config::retentionDays());
@@ -89,16 +88,14 @@ class ConfigTest extends StatsTestCase
         }
     }
 
-    public function testOnlyATrueValueOrNoValueKeepsStatisticsOn()
+    public function testStatisticsAreAlwaysOn()
     {
-        foreach (['disabled', 'none', 'off', 'no', '0', 'false', 'flase', false, 0] as $off) {
+        // DF_STATS_ENABLED of earlier versions is no longer read
+        foreach (['disabled', 'off', '0', 'false', false, 0, null] as $off) {
             $this->setConfig(['df.stats.enabled' => $off]);
-            $this->assertFalse(Config::enabled(), var_export($off, true));
+            $this->assertTrue(Config::enabled(), var_export($off, true));
         }
-        foreach ([null, '', 'true', 'TRUE', '1', 'yes', 'on', true, 1] as $on) {
-            $this->setConfig(['df.stats.enabled' => $on]);
-            $this->assertTrue(Config::enabled(), var_export($on, true));
-        }
+        $this->assertFalse(method_exists(\DreamFactory\Core\Statistics\Recorder::class, 'enabled'));
     }
 
     public function testPathsResolveAgainstTheInstallRoot()

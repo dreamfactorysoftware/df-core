@@ -248,6 +248,52 @@ class StatsCommandTest extends StatsClosedTestCase
         $this->assertStringContainsString('disabled', $out);
     }
 
+    public function testExportAfterARekeyCarriesTheStatementUntilAnAcknowledgementCoversALaterDay()
+    {
+        if (!Keys::sodium()) {
+            $this->markTestSkipped('ext-sodium');
+        }
+        $ackKp = sodium_crypto_sign_keypair();
+        $this->setConfig(['df.stats.checkin.ack_keys' => ['test-ack' => base64_encode(sodium_crypto_sign_publickey($ackKp))]]);
+        foreach ([20261201, 20261202] as $d) {
+            $this->stageDay($d);
+        }
+        $this->closeThrough(20261201, 20261201);
+        $old = Keys::installPublicKey($this->c);
+        [$code, $out] = $this->stats('rekey');
+        $this->assertSame(0, $code, $out);
+        $this->assertMatchesRegularExpression('/cross_signed\s*\|\s*true/', $out);
+        $this->closeThrough(20261201, 20261202);
+        $file = $this->dir . '/after-rekey.json';
+        $this->assertSame(0, $this->stats('export', ['--from' => '2026-12-01', '--to' => '2026-12-02', '--out' => $file])[0]);
+        $p = json_decode(file_get_contents($file), true);
+        $this->assertSame($old, $p['install_pk_change']['parent_pk']);
+        $this->assertSame($p['install_pk'], $p['install_pk_change']['new_pk']);
+        [$code, $out] = $this->stats('verify', ['--file' => $file]);
+        $this->assertSame(0, $code, $out);
+        $this->assertStringContainsString('key change ok', $out);
+        $ack = function (int $day) use ($ackKp) {
+            $a = ['ack_day' => $day, 'ack_head' => (string)$this->c->table('stat_chain')->where('day', $day)->value('head'),
+                'plaintext_sha256' => str_repeat('0', 64), 'server_time' => time(), 'kid' => 'test-ack',
+                'env_id' => Sql::state($this->c, 'env_id')];
+            $a['sig'] = base64_encode(sodium_crypto_sign_detached(Canonical::encode($a), sodium_crypto_sign_secretkey($ackKp)));
+            $f = $this->dir . '/ack-' . $day . '.json';
+            file_put_contents($f, json_encode($a));
+
+            return $f;
+        };
+        // an acknowledgement of the day closed before the rekey leaves the statement in place
+        [$code, $out] = $this->stats('ack', ['--file' => $ack(20261201)]);
+        $this->assertSame(0, $code, $out);
+        $this->assertNotNull(Keys::changeStatement($this->c));
+        // one of a day closed after it settles it
+        [$code, $out] = $this->stats('ack', ['--file' => $ack(20261202)]);
+        $this->assertSame(0, $code, $out);
+        $this->assertNull(Keys::changeStatement($this->c));
+        $this->assertSame(0, $this->stats('export', ['--from' => '2026-12-01', '--to' => '2026-12-02', '--out' => $file])[0]);
+        $this->assertArrayNotHasKey('install_pk_change', json_decode(file_get_contents($file), true));
+    }
+
     public function testSealedExportAndAcknowledgementImportUseTheShippedKeys()
     {
         if (!function_exists('sodium_crypto_box_seal')) {

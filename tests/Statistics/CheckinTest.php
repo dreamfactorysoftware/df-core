@@ -516,6 +516,23 @@ class CheckinTest extends StatsClosedTestCase
         $this->assertSame(20261202, Checkin::state($this->c)['last_day_sent']);
     }
 
+    public function testAKeyChangeStatementIsSentUntilAReportWithItIsAcknowledged()
+    {
+        $lease = $this->closedThenEnabled([20261201, 20261202], fn(string $plain) => [503, '']);
+        $old = \DreamFactory\Core\Statistics\Keys::installPublicKey($this->c);
+        \DreamFactory\Core\Statistics\Keys::rekey($this->c);
+        $this->assertFalse(Checkin::send($lease, time())['sent']);
+        $p = json_decode($this->calls[0][4], true);
+        $this->assertSame($old, $p['install_pk_change']['parent_pk']);
+        $this->assertSame('ok', Verifier::verifyPayload($p)['key_change']);
+        $this->assertNotNull(\DreamFactory\Core\Statistics\Keys::changeStatement($this->c), 'kept after a failure');
+        $this->enable(fn(string $plain) => [200, $this->ack($plain)]);
+        $this->assertTrue(Checkin::send($lease, time() + 86400)['sent']);
+        $this->assertArrayHasKey('install_pk_change', json_decode($this->calls[1][4], true));
+        $this->assertNull(\DreamFactory\Core\Statistics\Keys::changeStatement($this->c), 'settled by the acknowledgement');
+        $this->assertNull(Sql::state($this->c, \DreamFactory\Core\Statistics\Keys::CHANGE_SK));
+    }
+
     public function testBacklogIsSentInBatchesOf31Days()
     {
         $this->enable(fn(string $plain) => [200, $this->ack($plain)]);

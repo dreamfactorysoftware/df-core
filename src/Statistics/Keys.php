@@ -22,6 +22,14 @@ final class Keys
 {
     public const INSTALL_SK = 'install_sk';
     public const INSTALL_PK = 'install_pk';
+    /** The key change statement of the last rekey, until a report carrying it is acknowledged (see rekey()). */
+    public const CHANGE = 'install_pk_change';
+    /** The key that signed CHANGE (wrapped like INSTALL_SK), kept for a further rekey before the acknowledgement. */
+    public const CHANGE_SK = 'install_sk_prev';
+    /** Prefix of the signed key change message: prefix|env_id|parent_head|at|new_pk. */
+    public const CHANGE_DOMAIN = 'df-stat-rekey-v2|';
+    /** The members of the statement as reports carry it. */
+    public const CHANGE_FIELDS = ['parent_pk', 'new_pk', 'env', 'parent_head', 'at', 'sig'];
 
     /** stat_state rows that make up the installation identity. */
     public const IDENTITY = ['env_id', 'name_salt', 'first_day'];
@@ -139,7 +147,11 @@ final class Keys
     /** [private key, public key] of the stored install key, or null when there is none or it cannot be opened. */
     private static function storedPair(Connection $c): ?array
     {
-        $wrapped = Sql::state($c, self::INSTALL_SK);
+        return self::unwrapPair($c, Sql::state($c, self::INSTALL_SK));
+    }
+
+    private static function unwrapPair(Connection $c, ?string $wrapped): ?array
+    {
         if ($wrapped === null || $wrapped === '') {
             return null;
         }
@@ -176,11 +188,17 @@ final class Keys
     }
 
     /**
-     * Replaces the install key pair. The new public key is signed with the old private key when it is available
-     * (stat_state 'install_pk_change': old key, new key, signature), so a recipient that knew the old key can
-     * accept the new one.
+     * Replaces the install key pair. When the previous key can be opened, it signs a key change statement for the
+     * new key (stat_state 'install_pk_change'), which the next reports carry (changeStatement()) until one of them is
+     * acknowledged (settleChange()):
+     *   {parent_pk, new_pk, env, parent_head, at, sig}, sig = Ed25519(parent key,
+     *   'df-stat-rekey-v2|' . env . '|' . parent_head . '|' . at . '|' . new_pk)
+     * parent_head is the head of the last closed day (the genesis value of the env before the first close). A rekey
+     * before that acknowledgement is signed again with the key that signed the pending statement, so the statement
+     * always comes from the key the receiving side last saw. Without a previous key (lost, or never created) no
+     * statement is made. Making the statement never stops the rekey.
      *
-     * @param array|null $old [private key, public key] to sign with, when it was read before the salt changed
+     * @param array|null $old [private key, public key] of the current key, when it was read before the salt changed
      * @return array ['public_key' => base64, 'previous' => base64|null, 'cross_signed' => bool]
      */
     public static function rekey(Connection $c, ?array $old = null): array
@@ -189,23 +207,34 @@ final class Keys
             throw new \RuntimeException('ext-sodium is not available.');
         }
         $old ??= self::storedPair($c);
+        $signer = $old;
+        try {
+            $pending = self::storedChange($c);
+            if ($pending !== null && $pending['new_pk'] === Sql::state($c, self::INSTALL_PK)) {
+                $prev = self::unwrapPair($c, Sql::state($c, self::CHANGE_SK));
+                if ($prev !== null && base64_encode($prev[1]) === $pending['parent_pk']) {
+                    $signer = $prev;
+                }
+            }
+        } catch (\Throwable $e) {
+        }
         $kp = sodium_crypto_sign_keypair();
         $sk = sodium_crypto_sign_secretkey($kp);
         $pk = sodium_crypto_sign_publickey($kp);
         $change = null;
-        if ($old !== null) {
-            $change = Canonical::encode([
-                'old' => base64_encode($old[1]),
-                'new' => base64_encode($pk),
-                'at'  => time(),
-                'sig' => base64_encode(sodium_crypto_sign_detached('df-stat-rekey:' . base64_encode($pk), $old[0])),
-            ]);
+        try {
+            $change = $signer === null ? null : self::makeChange($c, $signer, base64_encode($pk), time());
+        } catch (\Throwable $e) {
+            $change = null;
         }
-        $c->transaction(function () use ($c, $sk, $pk, $change) {
+        $c->transaction(function () use ($c, $sk, $pk, $change, $signer) {
             Sql::setState($c, self::INSTALL_SK, self::wrap($c, $sk));
             Sql::setState($c, self::INSTALL_PK, base64_encode($pk));
             if ($change !== null) {
-                Sql::setState($c, 'install_pk_change', $change);
+                Sql::setState($c, self::CHANGE, Canonical::encode($change));
+                Sql::setState($c, self::CHANGE_SK, self::wrap($c, $signer[0]));
+            } else {
+                $c->table('stat_state')->whereIn('name', [self::CHANGE, self::CHANGE_SK])->delete();
             }
         });
 
@@ -214,6 +243,93 @@ final class Keys
             'previous'     => $old === null ? null : base64_encode($old[1]),
             'cross_signed' => $change !== null,
         ];
+    }
+
+    /** The signed message of a key change statement. */
+    public static function changeMessage(string $env, string $parentHead, int $at, string $newPk): string
+    {
+        return self::CHANGE_DOMAIN . $env . '|' . $parentHead . '|' . $at . '|' . $newPk;
+    }
+
+    /** A key change statement from $signer to $newPk, with the local 'parent_day' (not sent); null without an env. */
+    private static function makeChange(Connection $c, array $signer, string $newPk, int $at): ?array
+    {
+        $env = (string)Sql::state($c, 'env_id');
+        if ($env === '') {
+            return null;
+        }
+        $last = $c->table('stat_chain')->orderBy('day', 'desc')->first(['day', 'head']);
+        $last = $last === null ? null : (array)$last;
+        $head = $last === null ? Canonical::genesis($env) : (string)$last['head'];
+
+        return [
+            'parent_pk'   => base64_encode($signer[1]),
+            'new_pk'      => $newPk,
+            'env'         => $env,
+            'parent_head' => $head,
+            'at'          => $at,
+            'sig'         => base64_encode(sodium_crypto_sign_detached(self::changeMessage($env, $head, $at, $newPk),
+                $signer[0])),
+            'parent_day'  => $last === null ? 0 : Dims::int($last['day']),
+        ];
+    }
+
+    /** The stored statement (with parent_day), or null when there is none or it is not of this form. */
+    private static function storedChange(Connection $c): ?array
+    {
+        $ch = json_decode((string)Sql::state($c, self::CHANGE), true);
+        if (!is_array($ch)) {
+            return null;
+        }
+        foreach (self::CHANGE_FIELDS as $f) {
+            if (!isset($ch[$f]) || ($f === 'at' ? !is_int($ch[$f]) : !is_string($ch[$f]))) {
+                return null;   // missing, or the earlier form {old, new, at, sig}
+            }
+        }
+
+        return $ch;
+    }
+
+    /**
+     * The key change statement a report carries now: the stored one when it hands over to the current install key of
+     * the current env, else null. Never throws.
+     */
+    public static function changeStatement(Connection $c): ?array
+    {
+        try {
+            $ch = self::storedChange($c);
+            if ($ch === null || $ch['new_pk'] !== Sql::state($c, self::INSTALL_PK) ||
+                $ch['env'] !== Sql::state($c, 'env_id')) {
+                return null;
+            }
+            $out = [];
+            foreach (self::CHANGE_FIELDS as $f) {
+                $out[$f] = $ch[$f];
+            }
+
+            return $out;
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    /**
+     * Drops the pending statement and its signing key once the receiving side has seen a report carrying it: a report
+     * that carried it was acknowledged ($carried), or an acknowledgement covers a day closed after the rekey (every
+     * report with such a day carried it). Never throws.
+     */
+    public static function settleChange(Connection $c, int $ackDay, bool $carried = false): void
+    {
+        try {
+            $ch = self::storedChange($c);
+            if ($ch === null && Sql::state($c, self::CHANGE_SK) === null) {
+                return;
+            }
+            if ($ch === null || $carried || $ackDay > Dims::int($ch['parent_day'] ?? 0)) {
+                $c->table('stat_state')->whereIn('name', [self::CHANGE, self::CHANGE_SK])->delete();
+            }
+        } catch (\Throwable $e) {
+        }
     }
 
     /**

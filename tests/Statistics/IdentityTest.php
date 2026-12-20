@@ -152,7 +152,9 @@ class IdentityTest extends StatsClosedTestCase
             $this->assertNotNull(Keys::installKeyPair($this->c));
             $this->assertNotSame($oldPk, Keys::installPublicKey($this->c));
             $change = json_decode((string)Sql::state($this->c, 'install_pk_change'), true);
-            $this->assertSame($oldPk, $change['old']);
+            $this->assertSame($oldPk, $change['parent_pk']);
+            $this->assertSame(Keys::installPublicKey($this->c), $change['new_pk']);
+            $this->assertSame($r['env_id'], $change['env']);
         }
 
         // after a close the salt is kept

@@ -818,6 +818,44 @@
       ],
       "pattern": "^(DF-STAT v1 [0-9a-f]{12} \\d{4}-\\d{2} rv=\\d+ days=\\d+/\\d+ requests=\\d+ calls=\\d+ head=[0-9a-f]{16}( open=\\d+)? chk=[0-9a-f]{4}|DF-STAT v2 [0-9a-f]{12} \\d{4}-\\d{2} rv=\\d+ days=\\d+/\\d+ requests=\\d+ calls=\\d+ env=[pnum] site=([0-9a-f]{6}|-) head=[0-9a-f]{16}( open=\\d+)? chk=[0-9a-f]{4})$"
     },
+    "install_pk_change": {
+      "description": "Present after the install key changed (df:stats rekey) while the previous key was still available: the previous key's statement handing over to install_pk. sig is the base64 Ed25519 signature by parent_pk over the bytes 'df-stat-rekey-v2|' + env + '|' + parent_head + '|' + at + '|' + new_pk (at in decimal).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "parent_pk",
+        "new_pk",
+        "env",
+        "parent_head",
+        "at",
+        "sig"
+      ],
+      "properties": {
+        "parent_pk": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9+/]{43}=$"
+        },
+        "new_pk": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9+/]{43}=$"
+        },
+        "env": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "parent_head": {
+          "$ref": "#/definitions/hex64"
+        },
+        "at": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sig": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9+/]{86}==$"
+        }
+      }
+    },
     "signature": {
       "type": "string",
       "pattern": "^[A-Za-z0-9+/]{86}==$",

@@ -586,6 +586,12 @@ final class Report
             $att = self::attestationFor((string)$p['env_id'], intdiv($to, 100), $days, true, $c, $now);
             $p['attestation'] = $att['line'];
         }
+        // after df:stats rekey: the previous key's statement for the current key, until a report with it is
+        // acknowledged (Keys::rekey())
+        $change = Keys::changeStatement($c);
+        if ($change !== null && $change['new_pk'] === $p['install_pk']) {
+            $p['install_pk_change'] = $change;
+        }
         $sig = Keys::sign($c, self::signedMessage($p));
         if ($sig !== null) {
             $p['signature'] = $sig;

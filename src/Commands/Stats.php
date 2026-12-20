@@ -516,6 +516,7 @@ class Stats extends Command
         }
         Sql::setState($c, 'ack:last', Canonical::encode(['ack_day' => Dims::int($data['ack_day']),
             'ack_head' => $data['ack_head'], 'imported_at' => time()]));
+        Keys::settleChange($c, Dims::int($data['ack_day']));
         $this->info('Acknowledgement imported: day ' . $data['ack_day'] . ' head ' . substr($data['ack_head'], 0, 16));
 
         return 0;
@@ -554,7 +555,8 @@ class Stats extends Command
             $this->line(strtoupper($r['status']) . ': ' . $r['days'] . ' day(s)' .
                 (!empty($r['head']) ? ', head ' . substr((string)$r['head'], 0, 16) : '') .
                 (isset($r['journal']) ? ', journal ' . $r['journal'] : '') .
-                (isset($r['signature']) ? ', signature ' . $r['signature'] : ''));
+                (isset($r['signature']) ? ', signature ' . $r['signature'] : '') .
+                (($r['key_change'] ?? 'absent') !== 'absent' ? ', key change ' . $r['key_change'] : ''));
             foreach ($r['problems'] as $p) {
                 $this->line('  problem ' . $p['day'] . ' ' . $p['code']);
             }

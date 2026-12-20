@@ -283,6 +283,7 @@ final class Checkin
             $digests[] = ['day' => $st['last_day_sent'], 'sha256' => $digest, 'at' => $now];
             $st['sent'] = array_slice($digests, -self::KEEP_DIGESTS);
             self::saveState($lease, $st, $now);
+            Keys::settleChange($c, $ack['ack_day'], isset($plain['install_pk_change']));
             try {
                 Log::info('stat report sent day=' . $st['last_day_sent'] . ' head=' . substr($ack['ack_head'], 0, 16));
             } catch (\Throwable $e) {

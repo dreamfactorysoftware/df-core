@@ -227,13 +227,54 @@ final class Verifier
             }
         }
 
+        $change = 'absent';
+        if (array_key_exists('install_pk_change', $p)) {
+            $change = self::verifyChange($p);
+            if ($change === 'invalid') {
+                $problems[] = ['day' => 0, 'code' => 'key_change_invalid'];
+            }
+        }
+
         return [
-            'status'    => $problems === [] ? 'ok' : 'mismatch',
-            'days'      => count((array)($p['days'] ?? [])),
-            'head'      => $prev,
-            'signature' => $sig,
-            'problems'  => $problems,
+            'status'     => $problems === [] ? 'ok' : 'mismatch',
+            'days'       => count((array)($p['days'] ?? [])),
+            'head'       => $prev,
+            'signature'  => $sig,
+            'key_change' => $change,
+            'problems'   => $problems,
         ];
+    }
+
+    /**
+     * The report's key change statement (Keys::rekey()): 'ok' when it hands over from parent_pk to the report's
+     * install_pk for its env_id and the signature verifies, 'invalid' otherwise, 'sodium_unavailable' without
+     * ext-sodium. Whether parent_pk is a key the receiving side knows is for that side to decide.
+     */
+    public static function verifyChange(array $p): string
+    {
+        if (!function_exists('sodium_crypto_sign_verify_detached')) {
+            return 'sodium_unavailable';
+        }
+        $ch = $p['install_pk_change'] ?? null;
+        if (!is_array($ch) || array_diff(Keys::CHANGE_FIELDS, array_keys($ch)) !== [] ||
+            count($ch) !== count(Keys::CHANGE_FIELDS) || !is_int($ch['at']) ||
+            ($ch['new_pk'] ?? null) !== ($p['install_pk'] ?? null) || ($ch['env'] ?? null) !== ($p['env_id'] ?? null)) {
+            return 'invalid';
+        }
+        foreach (['parent_pk', 'new_pk', 'env', 'parent_head', 'sig'] as $f) {
+            if (!is_string($ch[$f])) {
+                return 'invalid';
+            }
+        }
+        $ppk = base64_decode($ch['parent_pk'], true);
+        $sig = base64_decode($ch['sig'], true);
+        if ($ppk === false || strlen($ppk) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES || $sig === false ||
+            strlen($sig) !== SODIUM_CRYPTO_SIGN_BYTES) {
+            return 'invalid';
+        }
+
+        return sodium_crypto_sign_verify_detached($sig,
+            Keys::changeMessage($ch['env'], $ch['parent_head'], $ch['at'], $ch['new_pk']), $ppk) ? 'ok' : 'invalid';
     }
 
     // ---- acknowledgements -------------------------------------------------------------------------------------

@@ -156,7 +156,7 @@ final class Flusher
                 $hasWork = true;
             }
         }
-        $dirtyDropped = self::hasDropped($myKey);
+        $dirtyDropped = self::hasDropped($myKey) || Pauses::pending($myKey);
         if (!$hasWork && !$dirtyDropped && $rep['stale'] === 0) {
             self::touchClaim($myKey, $noFiles);
 
@@ -211,6 +211,10 @@ final class Flusher
                     }
                     self::finishAdopted($c, $nodeId, $dir);
                 }
+            }
+            // self-pauses noted on this node, for the quality block of their days
+            if (Pauses::pending($myKey)) {
+                $rep['pauses'] = Pauses::fold($c, $myKey, $myId, $now);
             }
             $dropped = self::collectDropped($myKey);
             if ($dropped > 0) {

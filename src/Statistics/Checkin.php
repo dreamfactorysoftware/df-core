@@ -107,7 +107,8 @@ final class Checkin
             return !$force && self::due(self::state($c), $now) && self::pendingDays($c, $now) !== []
                 ? ['sent' => false, 'reason' => 'root_run'] : null;
         }
-        if (!$force && (!self::due(self::state($c), $now) || (self::limited() && self::schedulerRuns($c, $now)))) {
+        if (!$force && (!self::due(self::state($c), $now) || Backoff::active('send', $now) !== null ||
+                (self::limited() && self::schedulerRuns($c, $now)))) {
             return null;
         }
 
@@ -228,6 +229,7 @@ final class Checkin
             return ['sent' => false, 'reason' => 'no_time'];
         }
         $st = self::state($c);
+        $attempted = false;
         try {
             if (!function_exists('sodium_crypto_box_seal')) {
                 throw new CheckinError('sodium_unavailable');
@@ -269,6 +271,7 @@ final class Checkin
                 'User-Agent'                   => 'DreamFactory/' . (string)(config('app.version') ?: ''),
                 'X-DreamFactory-Report-Digest' => $digest,
             ];
+            $attempted = true;
             [$status, $resp] = self::post(self::URL, $body, $headers, $timeout, $connect);
             if ($status === 413) {
                 // too large for the receiving side or a proxy: later pages carry about half as much
@@ -294,6 +297,7 @@ final class Checkin
             $digests[] = ['day' => $st['last_day_sent'], 'sha256' => $digest, 'at' => $now];
             $st['sent'] = array_slice($digests, -self::KEEP_DIGESTS);
             self::saveState($lease, $st, $now);
+            Backoff::succeeded('send');
             Keys::settleChange($c, $ack['ack_day'], isset($plain['install_pk_change']));
             try {
                 Log::info('stat report sent day=' . $st['last_day_sent'] . ' head=' . substr($ack['ack_head'], 0, 16));
@@ -302,7 +306,11 @@ final class Checkin
 
             return ['sent' => true, 'days' => count($days), 'sha256' => $digest, 'ack_day' => $ack['ack_day']];
         } catch (LeaseLost|DeadlineReached $e) {
-            // the run ended (another runner, or its time limit): nothing is stored, a later run continues
+            // the run ended (another runner, or its time limit): nothing is stored, a later run continues; after an
+            // attempt the node waits before the next one, since the outcome could not be stored
+            if ($attempted) {
+                Backoff::failed('send', $e instanceof DeadlineReached ? 'deadline' : 'lease_lost', null, $now);
+            }
             throw $e;
         } catch (\Throwable $e) {
             $fails = Dims::int($st['fails'] ?? 0) + 1;
@@ -311,6 +319,8 @@ final class Checkin
             $st['last_error'] = self::reason($e);
             $st['last_error_at'] = $now;
             self::saveState($lease, $st, $now);
+            // the day's quality block shows how long sending waited (see Pauses)
+            Pauses::note('send', $st['last_error'], $now, $st['backoff_until']);
             // at most one line per attempt, and attempts are an hour to a day apart
             Guard::log('report-' . $st['last_error'], 'Request statistics: the licence report could not be sent to ' .
                 'DreamFactory (' . $st['last_error'] . '); next attempt after ' .

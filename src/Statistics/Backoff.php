@@ -6,12 +6,16 @@ namespace DreamFactory\Core\Statistics;
  * Per-node pause after a failure, so a database or file system in trouble is not retried by every trigger.
  *
  * Channels: 'db' (connecting, missing tables, timeouts, any failed write) stops every statistics database run of the
- * node; 'rollup' (a rollup that failed for another reason) stops only the rollup. The first failure pauses the channel
- * for one minute, each further failure after the pause ended doubles it, up to one hour. The first run that works
- * again clears it. The state is a small JSON file in the node directory (.backoff), read at most every few seconds,
- * and also kept in memory for processes that cannot write it.
+ * node; 'rollup' (a rollup that failed for another reason) stops only the rollup; 'close' (closing a day failed)
+ * stops only closing days, so the rollup still stores, keeps the journal and sends reports of days already closed;
+ * 'send' (a licence report attempt that ended without storing its outcome) stops only sending. The first failure
+ * pauses the channel for one minute, each further failure after the pause ended doubles it, up to one hour. The first
+ * run that works again clears it. Each pause is noted for the quality block of its day (see Pauses). The state is
+ * a small JSON file in the node directory (.backoff), read at most every few seconds, and also kept in memory for
+ * processes that cannot write it.
  *
- * Recording requests into the buffer never looks at the backoff: it does not use the database.
+ * Recording requests into the buffer never looks at the backoff: it does not use the database, and pauses itself
+ * only when writing the buffer keeps failing or is slow (see Recorder::fault()).
  */
 final class Backoff
 {
@@ -45,6 +49,7 @@ final class Backoff
         try {
             $all = self::load($now, true);
             $prev = is_array($all[$channel] ?? null) ? $all[$channel] : null;
+            $started = false;
             if ($prev !== null && (int)$prev['until'] > $now) {
                 // another process recorded a failure during the current pause: keep its length
                 $level = (int)$prev['level'];
@@ -52,6 +57,7 @@ final class Backoff
             } else {
                 $level = min(7, (int)($prev['level'] ?? 0) + 1);
                 $until = $now + min(self::MAX, self::FIRST * (2 ** ($level - 1)));
+                $started = true;
             }
             $s = [
                 'until'    => $until,
@@ -63,6 +69,10 @@ final class Backoff
             ];
             $all[$channel] = $s;
             self::save($all);
+            if ($started) {
+                // the day's quality block shows the pause (see Pauses)
+                Pauses::note($channel, $reason, $now, $until);
+            }
             Guard::log('backoff-' . $channel . '-' . $reason, 'Request statistics: ' . $channel . ' work paused until ' .
                 gmdate('Y-m-d H:i:s', $until) . 'Z (' . $reason . ($e !== null ? ', ' . Guard::describe($e) : '') .
                 '). Requests are recorded in the buffer meanwhile.', $now);

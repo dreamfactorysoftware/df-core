@@ -153,6 +153,19 @@ final class Recorder
     /** Laravel's local-disk file route name. */
     public const EXCLUDED_ROUTE_NAMES = ['storage.local', 'storage.local.upload'];
 
+    /**
+     * Self-pause of recording (see fault()): files in the node directory under the configured root. PAUSE_FILE's
+     * modification time is the end of the pause; FAULT_FILE counts recent faults.
+     */
+    public const PAUSE_FILE = '.pause-record';
+    public const FAULT_FILE = '.record-faults';
+    /** Faults within FAULT_WINDOW seconds that pause (an error counts 1, a slow write 2, a very slow write all). */
+    public const FAULT_LIMIT = 10;
+    public const FAULT_WINDOW = 60;
+    /** The first pause lasts PAUSE_FIRST seconds, each further one (within an hour of the last) twice as long. */
+    public const PAUSE_FIRST = 60;
+    public const PAUSE_MAX = 3600;
+
     // ---- state ---------------------------------------------------------------------------------------------------
 
     private static bool $armed = false;
@@ -172,6 +185,10 @@ final class Recorder
 
     /** Errors swallowed at shutdown (for tests and diagnostics). */
     public static int $errors = 0;
+
+    /** Seconds of recording work (capture to the end of the write) that count as slow and as very slow. */
+    public static float $slow = 0.25;
+    public static float $verySlow = 2.0;
 
     /** Windows file locking rules apply (see appendIn()); a property so that tests can use either. */
     public static bool $windows = PHP_OS_FAMILY === 'Windows';
@@ -348,6 +365,7 @@ final class Recorder
             if (connection_status() & CONNECTION_TIMEOUT) {
                 return;
             }
+            $t0 = hrtime(true);
             $now = time();
             $req = self::$req;
             $res = self::$res;
@@ -361,12 +379,17 @@ final class Recorder
             if ($cap === null || $cap['channel'] === null) {
                 return;
             }
+            if (self::pausedUntil($now) > 0) {
+                // the pause is noted for the day's quality block (see fault())
+                return;
+            }
             $cap = self::finalise($cap, http_response_code(), function_exists('headers_list') ? headers_list() : []);
             // Laravel sends the response (and on php-fpm finishes it) right after RequestHandled; a request that never
             // got there (exit, fatal error) may still have the client waiting
-            self::write(self::buildLines($cap, StatContext::snapshot(), $now), $now, $req !== null);
+            self::write(self::buildLines($cap, StatContext::snapshot(), $now), $now, $req !== null, $t0);
         } catch (\Throwable $e) {
             self::$errors++;
+            self::fault('error', 1, time());
         } finally {
             if (is_string($display)) {
                 @ini_set('display_errors', $display);
@@ -923,7 +946,7 @@ final class Recorder
             ? self::CLIENT_PRIVATE : self::CLIENT_PUBLIC;
     }
 
-    private static function write(string $lines, int $now, bool $responseSent = true): void
+    private static function write(string $lines, int $now, bool $responseSent = true, int $t0 = 0): void
     {
         if (self::$sink !== null) {
             (self::$sink)($lines, $now);
@@ -931,6 +954,13 @@ final class Recorder
             return;
         }
         self::$lastWrite = self::append($lines, $now);
+        // the storing below has its own time limits and backoff, so only the recording itself is timed
+        $spent = $t0 > 0 ? (hrtime(true) - $t0) / 1e9 : 0.0;
+        if ($spent >= self::$verySlow) {
+            self::fault('very_slow', self::FAULT_LIMIT, $now);
+        } elseif ($spent >= self::$slow) {
+            self::fault('slow', 2, $now);
+        }
         if (self::$lastWrite[0] === self::CREATED || self::$lastWrite[0] === self::DROPPED_FLUSH) {
             // the first write of a new segment (or, while the backlog marker exists, one dropped request a minute)
             // moves closed segments into the database and re-checks the backlog cap (see Flusher)
@@ -938,6 +968,74 @@ final class Recorder
         } elseif (self::$lastWrite[0] === self::FAILED) {
             // no buffer directory took the line: it is dropped and counted where possible (never stored inline)
             SegmentWriter::countFailed();
+        }
+    }
+
+    /**
+     * End of the current pause of recording on this node, 0 when recording is not paused. One stat() of PAUSE_FILE; a
+     * time more than PAUSE_MAX ahead is not a pause this code set, and is ignored.
+     */
+    public static function pausedUntil(?int $now = null): int
+    {
+        $now ??= time();
+        $p = self::root() . DIRECTORY_SEPARATOR . self::nodeKey() . DIRECTORY_SEPARATOR . self::PAUSE_FILE;
+        clearstatcache(true, $p);
+        $t = @filemtime($p);
+
+        return ($t !== false && $t > $now && $t <= $now + self::PAUSE_MAX) ? (int)$t : 0;
+    }
+
+    /**
+     * Counts a fault of recording (an error, or a write that took $slow or $verySlow seconds) and, when FAULT_LIMIT is
+     * reached within FAULT_WINDOW seconds, pauses recording on this node: PAUSE_FIRST seconds, doubling for each
+     * further pause within an hour of the last one, at most PAUSE_MAX. Requests in a pause are not recorded; the pause
+     * and its reason are noted for the quality block of the day (Pauses) and logged once. Workers that find the
+     * count locked by another skip it. Never throws.
+     */
+    private static function fault(string $reason, int $weight, int $now): void
+    {
+        try {
+            $dir = self::root() . DIRECTORY_SEPARATOR . self::nodeKey();
+            $fh = @fopen($dir . DIRECTORY_SEPARATOR . self::FAULT_FILE, 'c+');
+            if ($fh === false) {
+                return;
+            }
+            try {
+                if (!@flock($fh, LOCK_EX | LOCK_NB)) {
+                    return;
+                }
+                $v = json_decode((string)stream_get_contents($fh), true);
+                $v = is_array($v) ? $v : [];
+                $start = (int)($v['s'] ?? 0);
+                $w = (int)($v['w'] ?? 0);
+                $level = (int)($v['l'] ?? 0);
+                $end = (int)($v['e'] ?? 0);
+                if ($now - $start >= self::FAULT_WINDOW || $start > $now) {
+                    $start = $now;
+                    $w = 0;
+                }
+                $w += $weight;
+                if ($w >= self::FAULT_LIMIT && $end <= $now) {
+                    $level = ($end > 0 && $now - $end > self::PAUSE_MAX) ? 1 : min(7, $level + 1);
+                    $end = $now + min(self::PAUSE_MAX, self::PAUSE_FIRST * (2 ** ($level - 1)));
+                    @touch($dir . DIRECTORY_SEPARATOR . self::PAUSE_FILE, $end);
+                    $start = $now;
+                    $w = 0;
+                    Pauses::note('record', $reason, $now, $end, $dir);
+                    $why = ['error' => 'repeated errors', 'slow' => 'repeated slow writes',
+                            'very_slow' => 'a very slow write'][$reason] ?? $reason;
+                    Guard::log('record-paused', 'Request statistics: recording paused until ' .
+                        gmdate('Y-m-d H:i:s', $end) . 'Z after ' . $why . ' in ' . $dir . '. Requests are not ' .
+                        'affected; the pause is noted in the day\'s report.', $now);
+                }
+                @ftruncate($fh, 0);
+                @rewind($fh);
+                @fwrite($fh, json_encode(['s' => $start, 'w' => $w, 'l' => $level, 'e' => $end]));
+            } finally {
+                @flock($fh, LOCK_UN);
+                @fclose($fh);
+            }
+        } catch (\Throwable $e) {
         }
     }
 
@@ -1341,6 +1439,8 @@ final class Recorder
         self::$handledAt = 0.0;
         self::$start = 0.0;
         self::$errors = 0;
+        self::$slow = 0.25;
+        self::$verySlow = 2.0;
         self::$sink = null;
         self::$lastWrite = [];
         self::$parts = [];

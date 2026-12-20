@@ -60,8 +60,8 @@ final class Rollup
      * seconds ahead, the check returns without connecting to the database), 'inline' (run by a web worker after the
      * response or by the tick: no pruning, which the scheduled task, df:stats and administrator reads do),
      * 'ignore_backoff' (an administrator's command), 'lock_required' (skip when the node's run lock cannot be used;
-     * default: true in web workers, false in the console), 'lock_wait' (console only: seconds to wait for the run lock),
-     * 'no_send' (a client waits for this run: the licence report is left to another run).
+     * default: true in web workers, false in the console), 'lock_wait' (console only: seconds to wait for the run
+     * lock), 'no_send' (a client waits for this run: the licence report is left to another run).
      *
      * Returns null when nothing ran.
      */
@@ -217,7 +217,7 @@ final class Rollup
                     method_exists(Snapshot::class, 'takeIfMissing')) {
                     Snapshot::takeIfMissing($lease, $now);
                 }
-                $rep['closed'] = $canClose ? self::closeDays($lease, $b, $now) : [];
+                $rep['closed'] = $canClose ? self::closeDaysOrPause($lease, $b, $now, $opts, $rep) : [];
                 if (class_exists(Journal::class) && method_exists(Journal::class, 'appendClosed')) {
                     // also catches up days a run that could not create the journal file left pending
                     $rep['journal'] = Journal::appendClosed($lease, $rep['closed'], $now);
@@ -775,8 +775,41 @@ final class Rollup
 
     // ---- day close --------------------------------------------------------------------------------------------
 
-    /** Closes every due day in order; stops at the first day that cannot close yet. Returns the closed days. */
-    public static function closeDays(Lease $lease, Budget $b, int $now): array
+    /**
+     * closeDays() behind the 'close' backoff: a day close that fails for a reason other than the database pauses
+     * closing only, and the rest of the run (journal, pruning, the licence report of days already closed) goes on.
+     * Database trouble ends the run as before.
+     */
+    private static function closeDaysOrPause(Lease $lease, Budget $b, int $now, array $opts, array &$rep): array
+    {
+        if (empty($opts['ignore_backoff']) && Backoff::active('close', $now) !== null) {
+            $rep['day_close'] = 'paused';
+
+            return [];
+        }
+        $closed = [];
+        try {
+            self::closeDays($lease, $b, $now, $closed);
+            Backoff::succeeded('close');
+        } catch (LeaseLost $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            if (Sql::isTransient($e) || Sql::isMissingTable($e)) {
+                throw $e;
+            }
+            Backoff::failed('close', 'error', $e, $now);
+            $rep['day_close'] = 'error';
+            $rep['close_error'] = substr($e->getMessage(), 0, 300);
+        }
+
+        return $closed;
+    }
+
+    /**
+     * Closes every due day in order; stops at the first day that cannot close yet. Returns the closed days; $closed
+     * receives each day as it closes, also when a later one fails.
+     */
+    public static function closeDays(Lease $lease, Budget $b, int $now, array &$closed = []): array
     {
         $c = $lease->connection();
         $first = Dims::int(Sql::state($c, 'first_day'));
@@ -790,7 +823,6 @@ final class Rollup
         }
         $day = $last === null ? $first : Sql::nextDay(Dims::int($last));
         $dbNow = self::$dbNow ?? Sql::dbEpoch($c);
-        $closed = [];
         while (!$b->spent() && DayCloser::due($day, $now, $dbNow)) {
             if (DayCloser::staged($c, $day)) {
                 break;

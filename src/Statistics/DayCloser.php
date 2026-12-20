@@ -36,6 +36,9 @@ final class DayCloser
     /** Node counters whose growth since the previous close is reported in the quality block. */
     public const NODE_COUNTERS = ['bad_segments', 'stale_segments', 'adopted_segments', 'dropped_lines'];
 
+    /** Test hook: called with the day at the start of close(). */
+    public static ?\Closure $beforeClose = null;
+
     /** True when day $day may close at PHP time $now and database time $dbNow. */
     public static function due(int $day, int $now, int $dbNow): bool
     {
@@ -167,6 +170,9 @@ final class DayCloser
         if ($c->table('stat_chain')->where('day', $day)->exists()) {
             return (array)$c->table('stat_chain')->where('day', $day)->first();
         }
+        if (self::$beforeClose !== null) {
+            (self::$beforeClose)($day);
+        }
         $nameKey = self::nameKey($c);
         $apps = self::builtinApps($c);
 
@@ -203,7 +209,8 @@ final class DayCloser
         $canon = Canonical::rows($rows);
         $canonAdjust = Canonical::adjustRows($adjust);
         $counters = self::counters($c);
-        $quality = self::quality($c, $day, $rows, $adjust, $now, $counters);
+        [$paused, $pausedRows] = Pauses::forDay($c, $day);
+        $quality = self::quality($c, $day, $rows, $adjust, $now, $counters, $paused);
         $snapshot = $c->table('stat_snapshot')->where('day', $day)->value('digest');
         $snapshot = ($snapshot === null || $snapshot === '') ? null : (string)$snapshot;
         $envId = Keys::envFor($c, $day);
@@ -234,7 +241,8 @@ final class DayCloser
         unset($canon, $canonAdjust);
 
         // 6. writes only: head and MAC link to the previous day, one chain row per day
-        return $lease->transaction(function (Connection $c) use ($day, $now, $rows, $ids, $chain, $envId, $counters) {
+        return $lease->transaction(function (Connection $c) use ($day, $now, $rows, $ids, $chain, $envId, $counters,
+            $pausedRows) {
             if ($c->table('stat_chain')->where('day', $day)->exists()) {
                 return (array)$c->table('stat_chain')->where('day', $day)->first();
             }
@@ -252,6 +260,9 @@ final class DayCloser
             }
             $c->table('stat_chain')->insert($chain);
             Sql::setState($c, 'quality:counters', Canonical::encode($counters), $now);
+            foreach (Sql::inChunks($pausedRows) as $chunk) {
+                $c->table('stat_state')->whereIn('name', $chunk)->delete();
+            }
 
             return $chain;
         }, $now);
@@ -259,10 +270,12 @@ final class DayCloser
 
     /**
      * Quality block of a closed day. Counters kept per node (bad, stale, adopted segments, dropped lines, console
-     * drops) are reported as their growth since the previous close.
+     * drops) are reported as their growth since the previous close. $paused (Pauses::forDay()) lists the self-pauses
+     * of this day and of earlier days stored after those closed, as "paused" (only when there are any);
+     * enabled_all_day is 0 when recording paused during the day.
      */
     public static function quality(Connection $c, int $day, array $rows, array $adjust, int $now,
-                                   ?array $counters = null): array
+                                   ?array $counters = null, array $paused = []): array
     {
         $q = array_fill_keys(array_keys(self::QUALITY_FLAGS), 0);
         $noData = true;
@@ -344,13 +357,25 @@ final class DayCloser
                 'sapis'                    => $sapis,
                 'cache_store'              => (string)config('cache.default', ''),
                 'db_driver'                => Sql::driver($c),
-                'enabled_all_day'          => 1,
+                'enabled_all_day'          => self::recordedAllDay($day, $paused) ? 1 : 0,
                 'journal'                  => ($journal !== null && $journal !== '') ? $journal :
                     (Config::journal() ? 'on' : 'off'),
                 'no_data'                  => ($noData && $adjust === []) ? 1 : 0,
                 'version_changes'          => $versions,
                 'clone_hint'               => substr(hash('sha256', implode(',', $keys)), 0, 16),
-            ];
+            ] + ($paused === [] ? [] : ['paused' => array_values($paused)]);
+    }
+
+    /** False when recording paused on some node during $day. */
+    private static function recordedAllDay(int $day, array $paused): bool
+    {
+        foreach ($paused as $p) {
+            if ($p['path'] === 'record' && $p['day'] === $day) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /** Current totals of the per-node counters and console drops. */

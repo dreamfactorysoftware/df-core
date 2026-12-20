@@ -13,6 +13,7 @@ use DreamFactory\Core\Statistics\Guard;
 use DreamFactory\Core\Statistics\Journal;
 use DreamFactory\Core\Statistics\Keys;
 use DreamFactory\Core\Statistics\Lease;
+use DreamFactory\Core\Statistics\Recorder;
 use DreamFactory\Core\Statistics\NodeIdentity;
 use DreamFactory\Core\Statistics\Report;
 use DreamFactory\Core\Statistics\Rollup;
@@ -206,6 +207,10 @@ class Stats extends Command
                 $rows[] = ['buffer ' . basename($dir) . ($root === SegmentWriter::tempRoot() ? ' (temp dir)' : ''), count($files) . ' file(s), ' . $bytes . ' bytes' .
                     ($tick ? ', last tick ' . gmdate('Y-m-d H:i:s', $tick) . 'Z' : '')];
             }
+        }
+        if (($until = Recorder::pausedUntil()) > 0) {
+            $rows[] = ['paused (record)', 'until ' . gmdate('Y-m-d\TH:i:s\Z', $until) . ' after repeated faults ' .
+                'writing the buffer (see the log); requests meanwhile are not recorded'];
         }
         foreach (Backoff::status() as $ch => $b) {
             $rows[] = ['paused (' . $ch . ')', $b['active'] ?

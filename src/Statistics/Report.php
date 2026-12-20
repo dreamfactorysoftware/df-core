@@ -487,6 +487,15 @@ final class Report
         return $out;
     }
 
+    /**
+     * First day of the retention period at $now: the rows of earlier days are removed (Rollup::prune()), while their
+     * chain rows stay, so such a day could no longer be exported as it was closed.
+     */
+    public static function keptFrom(int $now): int
+    {
+        return Sql::day($now - Config::retentionDays() * 86400);
+    }
+
     /** Closed days in [$from, $to] in export form, oldest first. */
     public static function exportDays(Connection $c, int $from, int $to): array
     {
@@ -531,12 +540,13 @@ final class Report
 
     /**
      * The report document for closed days in [$from, $to] (the export file, the admin API "report" and the body of
-     * the licence report submission). Signed with the install key when ext-sodium is available.
+     * the licence report submission). Signed with the install key when ext-sodium is available. Days before the
+     * retention period (keptFrom()) are left out: their rows are no longer kept.
      */
     public static function payload(Connection $c, int $from, int $to, ?int $now = null, ?array $days = null): array
     {
         $now ??= time();
-        $days ??= self::exportDays($c, $from, $to);
+        $days ??= self::exportDays($c, max($from, self::keptFrom($now)), $to);
         $edition = null;
         try {
             $edition = Snapshot::edition();

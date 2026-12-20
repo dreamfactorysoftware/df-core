@@ -60,7 +60,7 @@ final class Verifier
         $from = isset($opts['from']) ? (int)$opts['from'] : null;
         $to = isset($opts['to']) ? (int)$opts['to'] : null;
         $statKey = Keys::statKey();
-        $keep = Sql::day(time() - Config::retentionDays() * 86400);
+        $keep = Report::keptFrom(time());   // older days no longer have their rows
         $problems = [];
         $warnings = [];
         $macOk = [];

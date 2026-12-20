@@ -81,19 +81,24 @@ final class Checkin
         return self::send($lease, $now);
     }
 
-    /** The days a send would carry now: closed days after the last day sent, oldest first, at most 31. */
-    public static function pendingDays(Connection $c): array
+    /**
+     * The days a send would carry now: closed days after the last day sent and inside the retention period (days
+     * before it no longer have their rows, see Report::keptFrom()), oldest first, at most 32 (one more than a page,
+     * to tell whether a backlog remains).
+     */
+    public static function pendingDays(Connection $c, ?int $now = null): array
     {
         $after = Dims::int(self::state($c)['last_day_sent'] ?? 0);
 
-        return array_map('intval', $c->table('stat_chain')->where('day', '>', $after)->orderBy('day')
+        return array_map('intval', $c->table('stat_chain')->where('day', '>', $after)
+            ->where('day', '>=', Report::keptFrom($now ?? time()))->orderBy('day')
             ->limit(self::MAX_DAYS + 1)->pluck('day')->all());
     }
 
     /** The plaintext document a send would carry now, or null when no closed day is pending. */
     public static function plaintext(Connection $c, int $now): ?array
     {
-        $days = self::pendingDays($c);
+        $days = self::pendingDays($c, $now);
         if ($days === []) {
             return null;
         }
@@ -140,7 +145,7 @@ final class Checkin
             if ($key === null) {
                 throw new CheckinError('no_key');
             }
-            $pending = self::pendingDays($c);
+            $pending = self::pendingDays($c, $now);
             if ($pending === []) {
                 return ['sent' => false, 'reason' => 'nothing_pending'];
             }

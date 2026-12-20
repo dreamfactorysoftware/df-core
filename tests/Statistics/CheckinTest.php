@@ -162,6 +162,49 @@ class CheckinTest extends StatsClosedTestCase
         $this->assertSame('ack_head_mismatch', $r['reason']);
     }
 
+    public function testDaysPastTheRetentionPeriodAreLeftOut()
+    {
+        // 35 days closed while submission was off, then turned on more than 400 days later
+        for ($d = 20261101; $d <= 20261130; $d++) {
+            $this->bucket([], $d, 1);
+        }
+        for ($d = 20261201; $d <= 20261205; $d++) {
+            $this->bucket([], $d, 1);
+        }
+        $this->assertCount(35, $this->closeThrough(20261101, 20261205)['closed']);
+        $now = Sql::dayStart(20261120) + 400 * 86400 + 3600;
+        $this->assertSame(20261120, \DreamFactory\Core\Statistics\Report::keptFrom($now));
+        $lease = Lease::acquire($this->c, $now);
+        \DreamFactory\Core\Statistics\Rollup::prune($lease, $now);
+        $this->assertSame(0, (int)$this->c->table('stat_day')->where('day', '<', 20261120)->count());
+        $this->assertSame(16, (int)$this->c->table('stat_day')->count());
+        $this->assertSame(35, $this->rows('stat_chain'));
+
+        // the report starts at the retention period and every day in it verifies
+        $p = \DreamFactory\Core\Statistics\Report::payload($this->c, 20261101, 20261205, $now);
+        $this->assertSame(['from' => 20261101, 'to' => 20261205], $p['period']);
+        $this->assertSame(20261120, $p['days'][0]['day']);
+        $this->assertCount(16, $p['days']);
+        $this->assertSame('ok', Verifier::verifyPayload($p)['status']);
+        $this->assertSame(16, $p['summary']['requests']);
+
+        // the first page starts there too, linked to the last day before it
+        $this->enable(fn(string $plain) => [200, $this->ack($plain)]);
+        $this->assertSame(20261120, Checkin::pendingDays($this->c, $now)[0]);
+        $r = Checkin::send($lease, $now);
+        $this->assertTrue($r['sent'], json_encode($r));
+        $sent = json_decode($this->calls[0][4], true);
+        $this->assertSame(['from' => 20261120, 'to' => 20261205], $sent['period']);
+        $this->assertSame('ok', Verifier::verifyPayload($sent)['status']);
+        $this->assertSame($this->c->table('stat_chain')->where('day', 20261119)->value('head'),
+            $sent['days'][0]['prev_head']);
+        $this->assertSame(20261205, Checkin::state($this->c)['last_day_sent']);
+
+        // an installation whose last report is older than the retention period continues at its start
+        Sql::setState($this->c, Checkin::STATE, Canonical::encode(['last_day_sent' => 20261110]));
+        $this->assertSame(20261120, Checkin::pendingDays($this->c, $now)[0]);
+    }
+
     public function testBacklogIsSentInBatchesOf31Days()
     {
         $this->enable(fn(string $plain) => [200, $this->ack($plain)]);

@@ -47,10 +47,44 @@ final class Statistics
 
     public static function summary(?int $now = null): array
     {
-        $s = self::with(fn() => Report::summary(Sql::connection(), $now ?? time()));
+        $s = self::with(function () use ($now) {
+            $c = Sql::connection();
+            $problem = self::tablesProblem($c);
+            if ($problem !== null) {
+                throw new \RuntimeException('Request statistics ' . $problem . '.');
+            }
+
+            return Report::summary($c, $now ?? time());
+        });
         $s['health'] = self::health();
 
         return $s;
+    }
+
+    /**
+     * Null when the statistics tables are usable, else "tables missing or different (run php artisan df:stats status
+     * for details): <tables>" naming the tables that are missing or have a different layout (see Tables::diagnose()).
+     * Throws when the database cannot be reached.
+     */
+    public static function tablesProblem(?\Illuminate\Database\Connection $c = null): ?string
+    {
+        $run = function () use ($c) {
+            $c ??= Sql::connection();
+            if (Sql::check($c) === 'ok') {
+                return null;
+            }
+            $names = [];
+            try {
+                $diag = Tables::diagnose($c);
+                $names = array_merge(array_keys($diag['different']), $diag['missing']);
+            } catch (\Throwable $e) {
+            }
+
+            return 'tables missing or different (run php artisan df:stats status for details)' .
+                ($names !== [] ? ': ' . implode(', ', $names) : '');
+        };
+
+        return $c === null ? self::with($run) : $run();
     }
 
     /** This node's statistics health: database work paused after failures (see Backoff), by channel. */

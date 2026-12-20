@@ -68,6 +68,61 @@ class StatsCommandTest extends StatsClosedTestCase
             Statistics::summary()['environments']['warnings']);
     }
 
+    public function testTablesWithADifferentLayoutAreNamedInStatusShowAndTheSummary()
+    {
+        // a table of the same name that belongs to something else; the installation could not finish
+        $schema = $this->c->getSchemaBuilder();
+        $schema->drop('stat_bucket');
+        $schema->create('stat_bucket', function ($t) {
+            $t->increments('id');
+            $t->string('label');
+        });
+        $this->c->table('stat_state')->where('name', Sql::SCHEMA_STATE)->delete();
+        $diag = \DreamFactory\Core\Statistics\Tables::diagnose($this->c);
+        $this->assertSame([], $diag['missing']);
+        $this->assertSame(['stat_bucket'], array_keys($diag['different']));
+        $this->assertContains('dims_key', $diag['different']['stat_bucket']);
+
+        [$code, $out] = $this->stats('status');
+        $this->assertSame(0, $code);
+        $this->assertMatchesRegularExpression('/database\s*\|\s*tables missing or different: stat_bucket ' .
+            '\(different: no column [a-z_]+, [a-z_]+, [a-z_]+, \.\.\.\)/', $out);
+        $this->assertMatchesRegularExpression('/next step\s*\|\s*a table with a different layout/', $out);
+        $this->assertStringNotContainsString('tables missing (', $out);
+
+        $text = 'missing or different (run php artisan df:stats status for details): stat_bucket';
+        [$code, $out] = $this->stats('show');
+        $this->assertSame(1, $code);
+        $this->assertStringContainsString('Request statistics tables ' . $text, $out);
+        try {
+            Statistics::summary();
+            $this->fail('a summary from tables with a different layout');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('Request statistics tables ' . $text . '.', $e->getMessage());
+        }
+        $this->assertSame('tables ' . $text, Statistics::tablesProblem());
+
+        // a missing table is named too
+        $schema->drop('stat_hop');
+        [, $out] = $this->stats('status');
+        $this->assertMatchesRegularExpression('/stat_bucket \(different: .*\), stat_hop \(missing\)/', $out);
+        $this->assertSame('tables ' . $text . ', stat_hop', Statistics::tablesProblem());
+    }
+
+    public function testCompleteTablesWithoutTheSchemaRowShowAsIncomplete()
+    {
+        $this->c->table('stat_state')->where('name', Sql::SCHEMA_STATE)->delete();
+        $this->assertSame(['missing' => [], 'different' => []], \DreamFactory\Core\Statistics\Tables::diagnose($this->c));
+        [$code, $out] = $this->stats('status');
+        $this->assertSame(0, $code);
+        $this->assertMatchesRegularExpression('/database\s*\|\s*tables incomplete \(run php artisan df:stats install\)/',
+            $out);
+        $this->assertSame('tables missing or different (run php artisan df:stats status for details)',
+            Statistics::tablesProblem());
+        [$code] = $this->stats('show');
+        $this->assertSame(1, $code);
+    }
+
     public function testStatusNotesACopiedDatabaseOnlyWithoutContinuityAndAfterAGap()
     {
         $day = Sql::day(time() - 3 * 86400);

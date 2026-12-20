@@ -164,6 +164,60 @@ final class Tables
         }
     }
 
+    /**
+     * Which statistics tables keep the runtime from using them: ['missing' => [table], 'different' => [table =>
+     * [columns it lacks]]]. A table is different when it exists without a column of its definition (columns of
+     * ADDED_COLUMNS excepted: install() adds those): most likely a table of the same name that belongs to something
+     * else. Both lists empty while Sql::check() is not 'ok' means the installation was not finished (install() does
+     * that). Throws when the database cannot be asked. Not used on the request path (two queries per table).
+     */
+    public static function diagnose(Connection $c): array
+    {
+        $out = ['missing' => [], 'different' => []];
+        $schema = $c->getSchemaBuilder();
+        foreach (self::definitions() as $table => $define) {
+            if (!$schema->hasTable($table)) {
+                $out['missing'][] = $table;
+                continue;
+            }
+            $bp = new Blueprint($c, $table);
+            $define($bp);
+            $have = array_map('strtolower', $schema->getColumnListing($table));
+            $lacks = [];
+            foreach ($bp->getColumns() as $col) {
+                $name = (string)$col->get('name');
+                if (!in_array(strtolower($name), $have, true) &&
+                    !in_array($name, self::ADDED_COLUMNS[$table] ?? [], true)) {
+                    $lacks[] = $name;
+                }
+            }
+            if ($lacks !== []) {
+                $out['different'][$table] = $lacks;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * Short text naming the tables of a diagnose() result, e.g. "stat_bucket (different: no column day, hour),
+     * stat_hop (missing)"; '' when it names none.
+     */
+    public static function describe(array $diag, int $maxColumns = 3): string
+    {
+        $parts = [];
+        foreach ((array)($diag['different'] ?? []) as $table => $cols) {
+            $more = count($cols) > $maxColumns ? ', ...' : '';
+            $parts[] = $table . ' (different: no column ' . implode(', ', array_slice($cols, 0, $maxColumns)) . $more .
+                ')';
+        }
+        foreach ((array)($diag['missing'] ?? []) as $table) {
+            $parts[] = $table . ' (missing)';
+        }
+
+        return implode(', ', $parts);
+    }
+
     /** Adds the unique keys of $table that are missing; true when it added one. */
     private static function addMissingKeys(Connection $c, string $table): bool
     {

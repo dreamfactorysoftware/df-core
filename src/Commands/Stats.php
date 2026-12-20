@@ -205,7 +205,16 @@ class Stats extends Command
         try {
             $c = Sql::connection();
             if (Sql::check($c) !== 'ok') {
-                $rows[] = ['database', 'tables missing (run php artisan df:stats install)'];
+                $diag = Tables::diagnose($c);
+                $what = Tables::describe($diag);
+                if ($what === '') {
+                    $rows[] = ['database', 'tables incomplete (run php artisan df:stats install)'];
+                } else {
+                    $rows[] = ['database', 'tables missing or different: ' . $what];
+                    $rows[] = ['next step', $diag['different'] === [] ? 'run php artisan df:stats install' :
+                        'a table with a different layout most likely belongs to something else: rename or move it, ' .
+                        'then run php artisan df:stats install (it creates the missing tables)'];
+                }
             } else {
                 $lease = (array)$c->table('stat_state')->where('name', Lease::NAME)->first();
                 $last = Dims::int(Sql::state($c, 'rollup:last_ok_at'));
@@ -305,6 +314,12 @@ class Stats extends Command
 
     protected function doShow(): int
     {
+        $problem = Statistics::tablesProblem();
+        if ($problem !== null) {
+            $this->error('Request statistics ' . $problem . '.');
+
+            return 1;
+        }
         if ($this->option('view') === null && $this->option('by') === null && $this->option('from') === null) {
             $s = Statistics::summary();
             if ($this->option('json')) {

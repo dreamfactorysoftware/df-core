@@ -395,8 +395,14 @@ class Stats extends Command
         $manual = ['ignore_backoff' => !$scheduled, 'lock_required' => false, 'lock_wait' => $scheduled ? 0 : 10];
         $flush = Flusher::run($scheduled ? new Budget(self::SCHEDULED_FLUSH_MS) : Budget::unlimited(),
             ['force' => true] + $manual);
+        $force = (bool)$this->option('force') || !$scheduled;
+        // while report submission is on, the scheduled run sends a due report (runs started from web requests leave
+        // it to the scheduler); the rollup sends at its end
+        if (!$force && Checkin::scheduledRun(time())) {
+            $force = true;
+        }
         $rep = Rollup::maybeRun($scheduled ? new Budget(self::SCHEDULED_ROLLUP_MS) : Budget::unlimited(),
-            ['force' => (bool)$this->option('force') || !$scheduled] + $manual);
+            ['force' => $force] + $manual);
         if ($scheduled && $rep !== null && Backoff::active('db') === null) {
             try {
                 Sql::setState(Sql::connection(), 'schedule:last_at', (string)time());
@@ -607,6 +613,10 @@ class Stats extends Command
             $lease->release(time());
         }
         $this->printReport($r);
+        if (($r['reason'] ?? '') === 'root_run') {
+            $this->warn('Nothing was sent: as root, df:stats creates no files, and every report sent is kept in a ' .
+                'file. Run it as the user of the web server.');
+        }
 
         return $r['sent'] || ($r['reason'] ?? '') === 'nothing_pending' ? 0 : 1;
     }

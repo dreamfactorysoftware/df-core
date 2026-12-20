@@ -9,12 +9,18 @@ use Illuminate\Support\Facades\Log;
  * Submission of the licence report to DreamFactory. Disabled in this release: it runs only when DF_STATS_CHECKIN is
  * true AND DF_STATS_CHECKIN_URL is set, and no URL is configured by default.
  *
- * When enabled, the rollup runner sends the closed days not yet sent (at most 31 per request, at most once a day
- * unless a backlog remains): the report document (counts and keyed hashes only, see Report::payload()) sealed to the
- * configured public key, with the sha256 of the plaintext in a header. Every plaintext sent is kept under
- * storage/framework/stats-sent so administrators can read exactly what left the instance. The answer is an
- * acknowledgement signed by DreamFactory that echoes the plaintext's sha256 and the chain head; it is checked before
- * the days count as sent. Failures back off from one hour to one day.
+ * When enabled, the rollup runner sends the closed days not yet sent (at most 31 and about PAGE_BYTES of plaintext
+ * per request, at least one day; at most once a day unless a backlog remains): the report document (counts and keyed
+ * hashes only, see Report::payload()) sealed to the configured public key, with the sha256 of the plaintext in a
+ * header. Every plaintext sent is kept under storage/framework/stats-sent so administrators can read exactly what
+ * left the instance. The answer is an acknowledgement signed by DreamFactory that echoes the plaintext's sha256 and
+ * the chain head; it is checked before the days count as sent. Failures back off from one hour to one day.
+ *
+ * Runs with a time limit (started from a web request or an administrator's read, see Sql::withDeadline()) leave the
+ * sending to the scheduled run while one runs (see scheduledRun()). Without a scheduler they send smaller pages, and
+ * the request gets only the time left in the run minus RESERVE, so its outcome is always stored within the run's
+ * limit. A root console run creates no files (Journal::mayCreate()), so it cannot keep the sent copy: it sends
+ * nothing and leaves the sending to the other runs.
  */
 final class Checkin
 {
@@ -26,6 +32,18 @@ final class Checkin
     public const BACKOFF_MIN = 3600;
     public const BACKOFF_MAX = 86400;
     public const KEEP_DIGESTS = 62;
+    /** Plaintext bytes per request (about, at least one day), and in runs with a time limit. */
+    public const PAGE_BYTES = 4194304;
+    public const PAGE_BYTES_LIMITED = 524288;
+    /** Seconds a run with a time limit keeps after the request, to check the answer and store the outcome. */
+    public const RESERVE = 1.0;
+    /** Shortest request a run with a time limit starts, in seconds; building the page needs START_LEFT first. */
+    public const MIN_REQUEST = 0.5;
+    public const START_LEFT = 1.0;
+    /** stat_state row: when the scheduled run last looked for a due report (written only while submission is on). */
+    public const SCHEDULED = 'checkin:scheduled_at';
+    /** Seconds after a scheduled run during which runs with a time limit leave the sending to the scheduler. */
+    public const SCHEDULER_WINDOW = 3600;
 
     /**
      * Test hook replacing the HTTP request: fn(string $url, string $body, array $headers, array $options): array
@@ -33,8 +51,12 @@ final class Checkin
      */
     public static ?\Closure $sender = null;
 
-    /** Seconds the HTTP request may take (admin reads use 5). */
+    /** Seconds the HTTP request may take (admin reads use 5; a run with a time limit gives it at most the time left). */
     public static int $timeout = 20;
+
+    /** Page sizes in use (PAGE_BYTES, PAGE_BYTES_LIMITED; tests lower them). */
+    public static int $pageBytes = self::PAGE_BYTES;
+    public static int $pageBytesLimited = self::PAGE_BYTES_LIMITED;
 
     /** True only when both settings allow it. */
     public static function enabled(): bool
@@ -56,29 +78,75 @@ final class Checkin
     }
 
     /**
-     * Called by the rollup runner (under the lease). Does nothing unless enabled, due and not backing off.
+     * Called by the rollup runner (under the lease). Does nothing unless enabled, due and not backing off, and in a
+     * run with a time limit nothing while a scheduler runs.
      *
      * @return array|null result of the attempt, null when nothing was attempted
      */
     public static function maybeSend(Lease $lease, int $now, bool $force = false): ?array
     {
-        if (!self::enabled()) {
+        if (!self::enabled() || !Journal::mayCreate()) {
             return null;
         }
         $c = $lease->connection();
-        $st = self::state($c);
-        if (!$force) {
-            if (Dims::int($st['backoff_until'] ?? 0) > $now) {
-                return null;
-            }
-            $lastOk = Dims::int($st['last_ok_at'] ?? 0);
-            $wait = !empty($st['backlog']) ? self::BACKLOG_NEXT : self::INTERVAL;
-            if ($lastOk > 0 && $now < $lastOk + $wait) {
-                return null;
-            }
+        if (!$force && (!self::due(self::state($c), $now) || (self::limited() && self::schedulerRuns($c, $now)))) {
+            return null;
         }
 
         return self::send($lease, $now);
+    }
+
+    /** Due by the schedule (a day after the last success, 10 minutes while a backlog remains) and not backing off. */
+    public static function due(array $st, int $now): bool
+    {
+        if (Dims::int($st['backoff_until'] ?? 0) > $now) {
+            return false;
+        }
+        $lastOk = Dims::int($st['last_ok_at'] ?? 0);
+        $wait = !empty($st['backlog']) ? self::BACKLOG_NEXT : self::INTERVAL;
+
+        return $lastOk <= 0 || $now >= $lastOk + $wait;
+    }
+
+    /**
+     * Called by the scheduled run (df:stats rollup --scheduled) before its rollup; does nothing while submission is
+     * off, or when this run cannot keep the sent copy (a root run, see Journal::mayCreate()). Notes that a scheduler
+     * runs, so runs with a time limit leave the sending to it, and says whether a report is due with days to send, so
+     * the rollup runs now (it sends at its end).
+     */
+    public static function scheduledRun(int $now): bool
+    {
+        if (!self::enabled() || !Journal::mayCreate() || Backoff::active('db', $now) !== null) {
+            return false;
+        }
+        try {
+            $c = Sql::connection();
+            Sql::setState($c, self::SCHEDULED, (string)$now, $now);
+
+            return self::due(self::state($c), $now) && self::pendingDays($c, $now) !== [];
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /** A scheduled run looked for due reports within SCHEDULER_WINDOW. */
+    private static function schedulerRuns(Connection $c, int $now): bool
+    {
+        $at = Dims::int(Sql::state($c, self::SCHEDULED));
+
+        return $at > 0 && $at >= $now - self::SCHEDULER_WINDOW;
+    }
+
+    /** Inside a run with a time limit (Sql::withDeadline()). */
+    private static function limited(): bool
+    {
+        return Sql::$deadline > 0;
+    }
+
+    /** Seconds a request may take now in a run with a time limit (its time left minus RESERVE), else null. */
+    private static function requestTime(): ?float
+    {
+        return self::limited() ? Sql::$deadline - self::RESERVE - microtime(true) : null;
     }
 
     /**
@@ -98,13 +166,10 @@ final class Checkin
     /** The plaintext document a send would carry now, or null when no closed day is pending. */
     public static function plaintext(Connection $c, int $now): ?array
     {
-        $days = self::pendingDays($c, $now);
-        if ($days === []) {
-            return null;
-        }
-        $days = array_slice($days, 0, self::MAX_DAYS);
+        $days = self::page($c, self::state($c), self::pendingDays($c, $now));
 
-        return Report::payload($c, $days[0], $days[count($days) - 1], $now);
+        return $days === [] ? null : Report::payload($c, Dims::int($days[0]['day']),
+            Dims::int($days[count($days) - 1]['day']), $now, $days);
     }
 
     /** Seals a plaintext to a public key: {"kid","alg","ct"}. */
@@ -131,11 +196,19 @@ final class Checkin
     }
 
     /**
-     * One send attempt (the caller checked enabled()).
+     * One send attempt (the caller checked enabled()). Without enough time left in a run with a time limit it returns
+     * 'no_time', and in a run that creates no files 'root_run', without sending or storing anything; another run
+     * sends.
      */
     public static function send(Lease $lease, int $now): array
     {
         $c = $lease->connection();
+        if (!Journal::mayCreate()) {
+            return ['sent' => false, 'reason' => 'root_run'];
+        }
+        if (self::limited() && self::requestTime() < self::START_LEFT) {
+            return ['sent' => false, 'reason' => 'no_time'];
+        }
         $st = self::state($c);
         try {
             if (!function_exists('sodium_crypto_box_seal')) {
@@ -149,11 +222,26 @@ final class Checkin
             if ($pending === []) {
                 return ['sent' => false, 'reason' => 'nothing_pending'];
             }
-            $days = array_slice($pending, 0, self::MAX_DAYS);
-            $plain = Report::payload($c, $days[0], $days[count($days) - 1], $now);
+            $days = self::page($c, $st, $pending);
+            if ($days === []) {
+                return ['sent' => false, 'reason' => 'nothing_pending'];
+            }
+            $first = Dims::int($days[0]['day']);
+            $last = Dims::int($days[count($days) - 1]['day']);
+            $plain = Report::payload($c, $first, $last, $now, $days);
             $json = Canonical::encode($plain);
             $digest = hash('sha256', $json);
-            $copy = self::writeSentCopy($days[count($days) - 1], $json);
+            $timeout = (float)self::$timeout;
+            $connect = 5.0;
+            if (self::limited()) {
+                $left = (float)self::requestTime();
+                if ($left < self::MIN_REQUEST) {
+                    return ['sent' => false, 'reason' => 'no_time'];
+                }
+                $timeout = min($timeout, $left);
+                $connect = min($connect, $left);
+            }
+            $copy = self::writeSentCopy($last, $json);
             if ($copy === null) {
                 throw new CheckinError('sent_copy_unwritable');
             }
@@ -163,16 +251,20 @@ final class Checkin
                 'User-Agent'                   => 'DreamFactory/' . (string)(config('app.version') ?: ''),
                 'X-DreamFactory-Report-Digest' => $digest,
             ];
-            [$status, $resp] = self::post(Config::checkinUrl(), $body, $headers);
+            [$status, $resp] = self::post(Config::checkinUrl(), $body, $headers, $timeout, $connect);
+            if ($status === 413) {
+                // too large for the receiving side or a proxy: later pages carry about half as much
+                $st['page_bytes'] = max(1, intdiv(strlen($json), 2));
+            }
             if ($status !== 200) {
                 throw new CheckinError('http_' . $status);
             }
             $ack = self::checkAck($c, json_decode($resp, true), $digest, $plain);
             $st['last_ok_at'] = $now;
-            $st['last_day_sent'] = $days[count($days) - 1];
+            $st['last_day_sent'] = $last;
             $st['ack_day'] = $ack['ack_day'];
             $st['ack_head'] = $ack['ack_head'];
-            $st['backlog'] = count($pending) > self::MAX_DAYS ? 1 : 0;
+            $st['backlog'] = count($pending) > count($days) ? 1 : 0;
             $st['fails'] = 0;
             $st['backoff_until'] = 0;
             $st['last_error'] = null;
@@ -186,7 +278,8 @@ final class Checkin
             }
 
             return ['sent' => true, 'days' => count($days), 'sha256' => $digest, 'ack_day' => $ack['ack_day']];
-        } catch (LeaseLost $e) {
+        } catch (LeaseLost|DeadlineReached $e) {
+            // the run ended (another runner, or its time limit): nothing is stored, a later run continues
             throw $e;
         } catch (\Throwable $e) {
             $fails = Dims::int($st['fails'] ?? 0) + 1;
@@ -200,15 +293,55 @@ final class Checkin
         }
     }
 
+    /**
+     * The days of the next page in export form: the first of the pending days that fit in about PAGE_BYTES of
+     * canonical plaintext (PAGE_BYTES_LIMITED in a run with a time limit, at most half the last page answered with
+     * 413), at least one day.
+     */
+    private static function page(Connection $c, array $st, array $pending): array
+    {
+        if ($pending === []) {
+            return [];
+        }
+        $cap = self::limited() ? self::$pageBytesLimited : self::$pageBytes;
+        if (Dims::int($st['page_bytes'] ?? 0) > 0) {
+            $cap = min($cap, Dims::int($st['page_bytes']));
+        }
+
+        return self::pageDays($c, array_slice($pending, 0, self::MAX_DAYS), $cap);
+    }
+
+    /**
+     * The export form of the first of $days (consecutive closed days, oldest first) that fit in about $cap bytes of
+     * canonical plaintext; at least one day.
+     */
+    private static function pageDays(Connection $c, array $days, int $cap): array
+    {
+        $out = [];
+        $bytes = 0;
+        foreach ($c->table('stat_chain')->whereBetween('day', [$days[0], $days[count($days) - 1]])->orderBy('day')
+                     ->get()->all() as $row) {
+            $d = Report::exportDay($c, (array)$row);
+            $n = strlen(Canonical::encode($d)) + 1;
+            if ($out !== [] && $bytes + $n > $cap) {
+                break;
+            }
+            $out[] = $d;
+            $bytes += $n;
+        }
+
+        return $out;
+    }
+
     private static function saveState(Lease $lease, array $st, int $now): void
     {
         $lease->transaction(fn(Connection $c) => Sql::setState($c, self::STATE, Canonical::encode($st), $now), $now);
     }
 
     /** @return array [status, body] */
-    private static function post(string $url, string $body, array $headers): array
+    private static function post(string $url, string $body, array $headers, float $timeout, float $connect): array
     {
-        $opts = ['verify' => true, 'connect_timeout' => 5, 'timeout' => self::$timeout];
+        $opts = ['verify' => true, 'connect_timeout' => $connect, 'timeout' => $timeout];
         if (($proxy = Config::checkinProxy()) !== '') {
             $opts['proxy'] = $proxy;
         }
@@ -296,6 +429,8 @@ final class Checkin
     {
         self::$sender = null;
         self::$timeout = 20;
+        self::$pageBytes = self::PAGE_BYTES;
+        self::$pageBytesLimited = self::PAGE_BYTES_LIMITED;
     }
 }
 

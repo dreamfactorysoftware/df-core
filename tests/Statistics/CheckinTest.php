@@ -10,6 +10,7 @@ use DreamFactory\Core\Statistics\Config;
 use DreamFactory\Core\Statistics\Lease;
 use DreamFactory\Core\Statistics\Sql;
 use DreamFactory\Core\Statistics\Verifier;
+use Illuminate\Support\Facades\Artisan;
 
 class CheckinTest extends StatsClosedTestCase
 {
@@ -203,6 +204,258 @@ class CheckinTest extends StatsClosedTestCase
         // an installation whose last report is older than the retention period continues at its start
         Sql::setState($this->c, Checkin::STATE, Canonical::encode(['last_day_sent' => 20261110]));
         $this->assertSame(20261120, Checkin::pendingDays($this->c, $now)[0]);
+    }
+
+    /** Closes $days while submission is off, then turns it on with $server; returns a lease at time(). */
+    private function closedThenEnabled(array $days, callable $server): Lease
+    {
+        foreach ($days as $d) {
+            $this->stageDay($d);
+        }
+        $this->closeThrough($days[0], $days[count($days) - 1]);
+        $this->assertSame([], $this->calls);
+        $this->enable($server);
+        Sql::connection();   // statements of this connection respect the run's time limit
+
+        return Lease::acquire($this->c, time());
+    }
+
+    public function testRunsWithATimeLimitLeaveTheSendingToTheScheduler()
+    {
+        $lease = $this->closedThenEnabled([20261201, 20261202], fn(string $plain) => [200, $this->ack($plain)]);
+        $now = time();
+        // a scheduled run looked a few minutes ago: a run started from a web request sends nothing
+        Sql::setState($this->c, Checkin::SCHEDULED, (string)($now - 600));
+        $this->assertNull(Sql::withDeadline(Sql::WEB_RUN_SECONDS, fn() => Checkin::maybeSend($lease, $now)));
+        $this->assertSame([], $this->calls);
+        // the scheduled run notes itself and asks for the rollup, which sends without a time limit
+        $this->assertTrue(Checkin::scheduledRun($now + 60));
+        $this->assertSame((string)($now + 60), Sql::state($this->c, Checkin::SCHEDULED));
+        $r = Checkin::maybeSend($lease, $now + 60);
+        $this->assertTrue($r['sent']);
+        $this->assertSame(20261202, Checkin::state($this->c)['last_day_sent']);
+        // nothing due any more: the scheduled run does not ask for a rollup
+        $this->assertFalse(Checkin::scheduledRun($now + 120));
+        // no scheduled run for more than an hour: runs with a time limit send again
+        $this->stageDay(20261203);
+        \DreamFactory\Core\Statistics\DayCloser::close($lease, 20261203, $now + 120);
+        $later = $now + 120 + Checkin::INTERVAL;
+        $r = Sql::withDeadline(Sql::WEB_RUN_SECONDS, fn() => Checkin::maybeSend($lease, $later));
+        $this->assertTrue($r['sent'], json_encode($r));
+        $this->assertCount(2, $this->calls);
+    }
+
+    public function testScheduledRunSendsADueReportAndWritesNothingWhileSubmissionIsOff()
+    {
+        if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
+            // a scheduler that may create files: as root, only on a storage tree root owns
+            @mkdir($this->dir . '/storage/framework', 0775, true);
+            $this->app->useStoragePath($this->dir . '/storage');
+        }
+        foreach ([20261201, 20261202] as $d) {
+            $this->stageDay($d);
+        }
+        $this->closeThrough(20261201, 20261202);
+        // the rollup itself is not due for a while
+        Sql::setState($this->c, Lease::NEXT_AT, (string)(time() + 240));
+        $this->assertSame(0, Artisan::call('df:stats', ['action' => 'rollup', '--scheduled' => true]));
+        $this->assertNull(Sql::state($this->c, Checkin::SCHEDULED));
+        $this->assertNull(Sql::state($this->c, Checkin::STATE));
+        $this->assertSame([], $this->calls);
+        $this->enable(fn(string $plain) => [200, $this->ack($plain)]);
+        $this->assertSame(0, Artisan::call('df:stats', ['action' => 'rollup', '--scheduled' => true]));
+        $this->assertCount(1, $this->calls);
+        $this->assertSame(20261202, Checkin::state($this->c)['last_day_sent']);
+        $this->assertNotNull(Sql::state($this->c, Checkin::SCHEDULED));
+        $this->assertFileExists($this->dir . '/storage/framework/stats-sent/20261202.json');
+        // the next scheduled run finds nothing due and leaves the rollup to its schedule
+        Sql::setState($this->c, Lease::NEXT_AT, (string)(time() + 240));
+        $this->assertSame(0, Artisan::call('df:stats', ['action' => 'rollup', '--scheduled' => true]));
+        $this->assertCount(1, $this->calls);
+    }
+
+    public function testRootScheduledRunLeavesTheSendingToWebRuns()
+    {
+        if (!function_exists('posix_geteuid') || posix_geteuid() !== 0 || @fileowner(storage_path()) === 0) {
+            $this->markTestSkipped('needs a root run on a storage tree owned by another user');
+        }
+        // the Docker image: cron runs the scheduler as root, the web server owns storage
+        foreach ([20261201, 20261202] as $d) {
+            $this->stageDay($d);
+        }
+        $this->closeThrough(20261201, 20261202);
+        $this->enable(fn(string $plain) => [200, $this->ack($plain)]);
+        Sql::setState($this->c, Lease::NEXT_AT, (string)(time() + 240));
+        $this->assertSame(0, Artisan::call('df:stats', ['action' => 'rollup', '--scheduled' => true]));
+        $this->assertFalse(\DreamFactory\Core\Statistics\Journal::mayCreate());
+        $this->assertSame(0, Artisan::call('df:stats', ['action' => 'rollup', '--force' => true]));
+        // neither run sent, counted a failure or noted itself as the scheduler
+        $this->assertSame([], $this->calls);
+        $this->assertNull(Sql::state($this->c, Checkin::STATE));
+        $this->assertNull(Sql::state($this->c, Checkin::SCHEDULED));
+        [$code] = [Artisan::call('df:stats', ['action' => 'checkin'])];
+        $this->assertSame(1, $code);
+        $this->assertStringContainsString('Run it as the user of the web server', Artisan::output());
+        $this->assertNull(Sql::state($this->c, Checkin::STATE));
+        // a web worker sends within its time limit
+        \DreamFactory\Core\Statistics\Journal::$mayCreate = true;
+        $lease = Lease::acquire($this->c, time());
+        $r = Sql::withDeadline(Sql::WEB_RUN_SECONDS, fn() => Checkin::maybeSend($lease, time()));
+        $this->assertTrue($r['sent'], json_encode($r));
+        $this->assertSame(20261202, Checkin::state($this->c)['last_day_sent']);
+    }
+
+    public function testRequestInARunWithATimeLimitGetsOnlyTheTimeLeft()
+    {
+        $lease = $this->closedThenEnabled([20261201, 20261202, 20261203],
+            fn(string $plain) => [200, $this->ack($plain)]);
+        Checkin::$pageBytesLimited = 1;   // one day per page in such runs
+        $t0 = microtime(true);
+        $r = Sql::withDeadline(Sql::WEB_RUN_SECONDS, fn() => Checkin::maybeSend($lease, time()));
+        $this->assertTrue($r['sent'], json_encode($r));
+        $this->assertSame(1, $r['days']);
+        $opts = $this->calls[0][3];
+        $this->assertLessThanOrEqual(Sql::WEB_RUN_SECONDS - Checkin::RESERVE, $opts['timeout']);
+        $this->assertGreaterThanOrEqual(Checkin::MIN_REQUEST, $opts['timeout']);
+        $this->assertLessThanOrEqual($opts['timeout'], $opts['connect_timeout']);
+        $this->assertLessThan(Sql::WEB_RUN_SECONDS, microtime(true) - $t0);
+        $st = Checkin::state($this->c);
+        $this->assertSame(20261201, $st['last_day_sent']);
+        $this->assertSame(1, $st['backlog']);
+        // without a time limit: the configured timeout and a full page
+        $r = Checkin::send($lease, time());
+        $this->assertSame(2, $r['days']);
+        $this->assertSame(20.0, $this->calls[1][3]['timeout']);
+        $this->assertSame(5.0, $this->calls[1][3]['connect_timeout']);
+        $this->assertSame(0, Checkin::state($this->c)['backlog']);
+    }
+
+    public function testSlowAnswerInARunWithATimeLimitIsStoredAsAFailureWithinTheLimit()
+    {
+        $lease = $this->closedThenEnabled([20261201], function () {
+            return [200, ''];
+        });
+        // the receiving side answers after the client gave up: the request ends when the time left is used
+        Checkin::$sender = function (string $url, string $body, array $headers, array $opts) {
+            $this->calls[] = [$url, $body, $headers, $opts];
+            usleep((int)($opts['timeout'] * 1e6));
+            throw new \RuntimeException('Operation timed out');
+        };
+        $now = time();
+        $t0 = microtime(true);
+        $r = Sql::withDeadline(2.5, fn() => Checkin::maybeSend($lease, $now));
+        $elapsed = microtime(true) - $t0;
+        $this->assertFalse($r['sent']);
+        $this->assertSame('RuntimeException', $r['reason']);
+        $this->assertLessThanOrEqual(2.5 - Checkin::RESERVE + 0.2, $elapsed);
+        $st = Checkin::state($this->c);
+        $this->assertSame(1, $st['fails']);
+        $this->assertSame($now + Checkin::BACKOFF_MIN, $st['backoff_until']);
+        // backing off: the next runs do not try
+        $this->assertNull(Sql::withDeadline(2.5, fn() => Checkin::maybeSend($lease, $now + 300)));
+        $this->assertCount(1, $this->calls);
+    }
+
+    public function testSlowReceiverOverHttpIsGivenUpWithinTheRunLimit()
+    {
+        if (!function_exists('proc_open') || !function_exists('fsockopen')) {
+            $this->markTestSkipped('proc_open');
+        }
+        $lease = $this->closedThenEnabled([20261201], fn(string $plain) => [200, $this->ack($plain)]);
+        // a receiving side on the loopback address that answers after 8 seconds
+        $router = $this->dir . '/slow.php';
+        file_put_contents($router, '<?php usleep(8000000); echo "{}";');
+        $port = random_int(20000, 60000);
+        $proc = proc_open([PHP_BINARY, '-S', '127.0.0.1:' . $port, $router],
+            [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
+        $up = false;
+        for ($i = 0; $i < 60 && !$up; $i++) {
+            $fp = @fsockopen('127.0.0.1', $port, $errno, $errstr, 0.1);
+            $up = $fp !== false;
+            $up ? fclose($fp) : usleep(50000);
+        }
+        try {
+            if (!$up) {
+                $this->markTestSkipped('no local HTTP server');
+            }
+            Checkin::$sender = null;   // the real HTTP client
+            $this->setConfig(['df.stats.checkin.url' => 'http://127.0.0.1:' . $port . '/stat-report']);
+            $now = time();
+            $t0 = microtime(true);
+            $r = Sql::withDeadline(2.5, fn() => Checkin::maybeSend($lease, $now));
+            $elapsed = microtime(true) - $t0;
+            $this->assertFalse($r['sent']);
+            $this->assertStringStartsWith('GuzzleHttp', $r['reason']);
+            $this->assertLessThan(2.5 - Checkin::RESERVE + 0.3, $elapsed);
+            $st = Checkin::state($this->c);
+            $this->assertSame(1, $st['fails']);
+            $this->assertSame($now + Checkin::BACKOFF_MIN, $st['backoff_until']);
+        } finally {
+            proc_terminate($proc, 9);
+            proc_close($proc);
+        }
+    }
+
+    public function testTooLittleTimeLeftSendsAndStoresNothing()
+    {
+        $lease = $this->closedThenEnabled([20261201], fn(string $plain) => [200, $this->ack($plain)]);
+        $r = Sql::withDeadline(Checkin::RESERVE + Checkin::START_LEFT - 0.2,
+            fn() => Checkin::maybeSend($lease, time()));
+        $this->assertSame(['sent' => false, 'reason' => 'no_time'], $r);
+        $this->assertSame([], $this->calls);
+        $this->assertNull(Sql::state($this->c, Checkin::STATE));
+        $this->assertDirectoryDoesNotExist($this->sentDir());
+    }
+
+    public function testPagesAreCutBySizeAndLinked()
+    {
+        $days = [20261201, 20261202, 20261203, 20261204, 20261205];
+        $lease = $this->closedThenEnabled($days, fn(string $plain) => [200, $this->ack($plain)]);
+        $one = strlen(Canonical::encode(\DreamFactory\Core\Statistics\Report::exportDay($this->c,
+            (array)$this->c->table('stat_chain')->where('day', 20261201)->first())));
+        Checkin::$pageBytes = (int)($one * 2.5);
+        // the dry run shows the page a send carries
+        $this->assertSame([20261201, 20261202], array_column(Checkin::plaintext($this->c, time())['days'], 'day'));
+        $sent = [];
+        for ($i = 0; $i < 5 && ($r = Checkin::send($lease, time()))['sent']; $i++) {
+            $p = json_decode($this->calls[count($this->calls) - 1][4], true);
+            $this->assertSame('ok', Verifier::verifyPayload($p)['status']);
+            $sent[] = array_column($p['days'], 'day');
+            if (count($sent) > 1) {
+                $prev = json_decode($this->calls[count($this->calls) - 2][4], true);
+                $this->assertSame($prev['days'][count($prev['days']) - 1]['head'], $p['days'][0]['prev_head']);
+            }
+        }
+        $this->assertSame([[20261201, 20261202], [20261203, 20261204], [20261205]], $sent);
+        $this->assertSame('nothing_pending', $r['reason']);
+        // a day larger than the page is sent on its own
+        Sql::setState($this->c, Checkin::STATE, Canonical::encode(['last_day_sent' => 0]));
+        Checkin::$pageBytes = 1;
+        $this->assertSame(1, Checkin::send($lease, time())['days']);
+    }
+
+    public function testATooLargeAnswerHalvesThePages()
+    {
+        $limit = 0;
+        $lease = $this->closedThenEnabled([20261201, 20261202, 20261203, 20261204],
+            function (string $plain) use (&$limit) {
+                $limit = $limit ?: (int)(strlen($plain) * 0.6);
+
+                return strlen($plain) > $limit ? [413, ''] : [200, $this->ack($plain)];
+            });
+        $now = time();
+        $r = Checkin::send($lease, $now);
+        $this->assertSame('http_413', $r['reason']);
+        $st = Checkin::state($this->c);
+        $full = strlen($this->calls[0][4]);
+        $this->assertSame(intdiv($full, 2), $st['page_bytes']);
+        $this->assertSame(1, $st['fails']);
+        $r = Checkin::maybeSend($lease, (int)$st['backoff_until'] + 1);
+        $this->assertTrue($r['sent'], json_encode($r));
+        $this->assertLessThan(4, $r['days']);
+        $this->assertLessThanOrEqual(intdiv($full, 2) + 2048, strlen($this->calls[1][4]));
+        // the smaller size stays
+        $this->assertSame(intdiv($full, 2), Checkin::state($this->c)['page_bytes']);
     }
 
     public function testBacklogIsSentInBatchesOf31Days()

@@ -13,7 +13,8 @@ use Illuminate\Http\Response;
  * cap), sends POST /_internal/stats/tick with X-DF-Stat-Tick: <segment name>.<HMAC> and closes the socket without
  * reading. The tick request then stores closed segments, runs the rollup and sends a due licence report, so no client
  * waits for that work. A request that came in over HTTPS sends its tick over TLS to the same address and port
- * (handshake capped at 50 ms), so HTTPS-only bindings get ticks too.
+ * (handshake, request and the read of the server's session tickets capped at 50 ms together), so HTTPS-only
+ * bindings get ticks too.
  *
  * The address is always this server's own (SERVER_ADDR or LOCAL_ADDR, set by the web server for the connection it
  * accepted) or the configured internal base URL, and only IP addresses are used (no name lookups). The request's host
@@ -30,7 +31,10 @@ final class Tick
     /** A tick header is accepted only for a segment name within this many seconds of now. */
     public const WINDOW = 900;
     public const CONNECT_TIMEOUT = 0.05;
-    /** Seconds the TLS handshake of a tick over HTTPS may take (after the connection is open). */
+    /**
+     * Seconds the TLS part of a tick over HTTPS may take after the connection is open: handshake, request, and reading
+     * what the server sends right after the handshake.
+     */
     public const TLS_TIMEOUT = 0.05;
 
     /**
@@ -122,9 +126,16 @@ final class Tick
             $r = null;
             $w = [$s];
             $e = null;
-            if (@stream_select($r, $w, $e, 0, (int)(self::CONNECT_TIMEOUT * 1000000)) > 0 &&
-                (!$tls || self::handshake($s, microtime(true) + self::TLS_TIMEOUT))) {
-                $ok = @fwrite($s, $request) > 0;
+            if (@stream_select($r, $w, $e, 0, (int)(self::CONNECT_TIMEOUT * 1000000)) > 0) {
+                if (!$tls) {
+                    $ok = @fwrite($s, $request) > 0;
+                } else {
+                    $until = microtime(true) + self::TLS_TIMEOUT;
+                    $ok = self::handshake($s, $until) && @fwrite($s, $request) > 0;
+                    if ($ok) {
+                        self::drain($s, $until);
+                    }
+                }
             }
         } finally {
             @fclose($s);
@@ -151,6 +162,30 @@ final class Tick
             $e = null;
             if (@stream_select($r, $w, $e, 0, max(1, (int)($left * 1000000))) === false) {
                 return false;
+            }
+        }
+    }
+
+    /**
+     * Reads and drops what the server sends right after the handshake (TLS 1.3 session tickets), waiting at most
+     * 10 ms for it and then until it has been quiet for 2 ms, never after $until. Closing a connection with unread
+     * data resets it, and some web servers (Apache) then drop the request without reading it.
+     */
+    private static function drain($s, float $until): void
+    {
+        $seen = false;
+        while (($left = $until - microtime(true)) > 0) {
+            $r = [$s];
+            $w = null;
+            $e = null;
+            $n = @stream_select($r, $w, $e, 0, max(1, (int)(min($left, $seen ? 0.002 : 0.01) * 1000000)));
+            if ($n === false || $n === 0) {
+                return;
+            }
+            $seen = true;
+            $b = @fread($s, 8192);
+            if ($b === false || @feof($s)) {
+                return;
             }
         }
     }

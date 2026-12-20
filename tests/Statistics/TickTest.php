@@ -153,7 +153,9 @@ class TickTest extends StatsDbTestCase
         if (!function_exists('openssl_pkey_new') || !function_exists('proc_open')) {
             $this->markTestSkipped('openssl and proc_open');
         }
-        // a self-signed certificate for df.test, and a one-connection TLS server in another process
+        // a self-signed certificate for df.test, and a one-connection TLS server in another process that, as Apache
+        // does, writes after the handshake (its session tickets) and gives the connection up when that write fails,
+        // which it does when the client has already closed; otherwise it reads the request a little later
         $key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
         $cert = openssl_csr_sign(openssl_csr_new(['commonName' => 'df.test'], $key), null, $key, 1);
         openssl_x509_export($cert, $pem);
@@ -163,7 +165,9 @@ class TickTest extends StatsDbTestCase
         $script = '$ctx = stream_context_create(["ssl" => ["local_cert" => $argv[1], "verify_peer" => false]]);' .
             '$s = stream_socket_server("tls://127.0.0.1:0", $en, $es, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $ctx);' .
             'echo parse_url("tcp://" . stream_socket_get_name($s, false), PHP_URL_PORT), "\n";' .
-            '$c = @stream_socket_accept($s, 10); $d = "";' .
+            '$c = @stream_socket_accept($s, 10); usleep(1000);' .
+            'if (@fwrite($c, str_repeat("t", 200)) !== 200) { file_put_contents($argv[2], "gave up"); exit; }' .
+            'usleep(100000); $d = "";' .
             'while ($c && !str_contains($d, "\r\n\r\n") && ($b = fread($c, 4096)) !== false && $b !== "") { $d .= $b; }' .
             'file_put_contents($argv[2], $d);';
         $p = proc_open([PHP_BINARY, '-r', $script, $this->dir . '/server.pem', $out],

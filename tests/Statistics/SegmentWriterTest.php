@@ -279,6 +279,27 @@ class SegmentWriterTest extends StatsTestCase
         }
     }
 
+    public function testTheTempRootIsMadeWithoutChangingTheProcessUmask()
+    {
+        // every thread of a threaded server shares the umask: no statistics code may change it, even for a moment
+        foreach (glob(dirname(__DIR__, 2) . '/src/Statistics/*.php') as $file) {
+            $this->assertDoesNotMatchRegularExpression('/\bumask\s*\(/', (string)file_get_contents($file),
+                basename($file));
+        }
+        $this->rmrf(SegmentWriter::tempRoot());
+        $old = umask(0277);
+        try {
+            $root = SegmentWriter::usableTempRoot();
+            $this->assertSame(0277, umask());
+            $this->assertSame(SegmentWriter::tempRoot(), $root);
+            clearstatcache();
+            $this->assertSame(0700, fileperms($root) & 0777);
+        } finally {
+            umask($old);
+            $this->rmrf(SegmentWriter::tempRoot());
+        }
+    }
+
     public static function unsafeTempRoots(): array
     {
         return [

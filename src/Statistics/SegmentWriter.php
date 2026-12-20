@@ -109,9 +109,11 @@ final class SegmentWriter
             if (!$create) {
                 return null;
             }
-            $old = @umask(0077);
-            @mkdir($p, 0700);
-            @umask($old);
+            // the process umask is left as it is, since every thread of a threaded server shares it: mkdir() can only
+            // narrow 0700, and chmod() restores the owner's bits that a strict umask removed
+            if (@mkdir($p, 0700)) {
+                @chmod($p, 0700);
+            }
             clearstatcache(true, $p);
             $st = @lstat($p);
             if ($st === false) {

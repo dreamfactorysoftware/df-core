@@ -260,11 +260,15 @@ final class Checkin
                 throw new CheckinError('http_' . $status);
             }
             $ack = self::checkAck($c, json_decode($resp, true), $digest, $plain);
+            // the days up to the acknowledged one count as sent; it must be a day of this page
+            if ($ack['ack_day'] < $first || $ack['ack_day'] > $last) {
+                throw new CheckinError('ack_day_mismatch');
+            }
             $st['last_ok_at'] = $now;
-            $st['last_day_sent'] = $last;
+            $st['last_day_sent'] = $ack['ack_day'];
             $st['ack_day'] = $ack['ack_day'];
             $st['ack_head'] = $ack['ack_head'];
-            $st['backlog'] = count($pending) > count($days) ? 1 : 0;
+            $st['backlog'] = ($ack['ack_day'] < $last || count($pending) > count($days)) ? 1 : 0;
             $st['fails'] = 0;
             $st['backoff_until'] = 0;
             $st['last_error'] = null;

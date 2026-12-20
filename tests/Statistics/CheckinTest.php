@@ -458,6 +458,27 @@ class CheckinTest extends StatsClosedTestCase
         $this->assertSame(intdiv($full, 2), Checkin::state($this->c)['page_bytes']);
     }
 
+    public function testOnlyTheAcknowledgedDaysCountAsSent()
+    {
+        $lease = $this->closedThenEnabled([20261201, 20261202, 20261203], function (string $plain) {
+            $p = json_decode($plain, true);
+            $mid = $p['days'][1] ?? $p['days'][0];
+
+            return [200, $this->ack($plain, ['ack_day' => $mid['day'], 'ack_head' => $mid['head']])];
+        });
+        $r = Checkin::send($lease, time());
+        $this->assertTrue($r['sent']);
+        $st = Checkin::state($this->c);
+        $this->assertSame(20261202, $st['last_day_sent']);
+        $this->assertSame(1, $st['backlog']);
+        $this->assertSame([20261203], Checkin::pendingDays($this->c));
+        // an acknowledgement of a day outside the page is refused
+        $old = $this->c->table('stat_chain')->where('day', 20261201)->value('head');
+        $this->enable(fn(string $plain) => [200, $this->ack($plain, ['ack_day' => 20261201, 'ack_head' => $old])]);
+        $this->assertSame('ack_day_mismatch', Checkin::send($lease, time())['reason']);
+        $this->assertSame(20261202, Checkin::state($this->c)['last_day_sent']);
+    }
+
     public function testBacklogIsSentInBatchesOf31Days()
     {
         $this->enable(fn(string $plain) => [200, $this->ack($plain)]);

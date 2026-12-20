@@ -28,7 +28,9 @@ use Illuminate\Console\Command;
  * php artisan df:stats {action}: request statistics for administrators and licence reports.
  *
  * Run as root on a storage tree owned by the web server user, the command logs to stderr and creates no new
- * directories, so it never leaves files the web server cannot open later.
+ * directories, so it never leaves files the web server cannot open later. The scheduler entry started that way (cron
+ * as root, as in the Docker image) instead continues as the owner of the storage tree, so it works and sends a due
+ * licence report like a run as the web server user (see Flusher::becomeStorageOwner()).
  *
  * Request statistics are always recorded. The scheduler entry (--scheduled) works within fixed time limits,
  * respects the node's backoff after failures and always exits 0; the actions an administrator runs ignore the
@@ -78,6 +80,10 @@ class Stats extends Command
         }
         $scheduled = (bool)$this->option('scheduled');
         try {
+            if ($scheduled && $action === 'rollup' && $this->ownProcess()) {
+                // cron as root (Docker image): the run continues as the web server's user, so it can send the report
+                Flusher::becomeStorageOwner();
+            }
             $this->guardRoot();
             if (in_array(trim((string)@ini_get('memory_limit')), ['-1', ''], true)) {
                 @ini_set('memory_limit', '1G');
@@ -171,6 +177,17 @@ class Stats extends Command
         }
 
         return $rows;
+    }
+
+    /**
+     * True when this process was started for this command (php artisan df:stats ...), not called from another command
+     * or a test in the same process.
+     */
+    protected function ownProcess(): bool
+    {
+        $argv = array_values(array_filter((array)($_SERVER['argv'] ?? []), 'is_string'));
+
+        return count($argv) >= 2 && basename($argv[0]) === 'artisan' && $argv[1] === 'df:stats';
     }
 
     /** As root on a storage tree owned by another user: log to stderr and create no files. */

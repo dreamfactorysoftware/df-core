@@ -46,6 +46,9 @@ final class Flusher
     /** Test hook: overrides whether the SAPI finishes responses early (php-fpm). */
     public static ?bool $early = null;
 
+    /** Test hook replacing the change of user in becomeStorageOwner(): fn(int $uid, int $gid): bool. */
+    public static ?\Closure $setUser = null;
+
     /** Test hook: replaces the flusher's non-blocking flock on a claimed file; returns bool or 'busy'. */
     public static ?\Closure $lock = null;
 
@@ -1384,6 +1387,62 @@ final class Flusher
         return $owner !== false && $owner !== 0;
     }
 
+    /**
+     * Continues this console process as the owner (user and group) of the storage tree when it runs as root on a tree
+     * that belongs to another user (see noNewFiles()), as cron runs the scheduler in the Docker image. The run can then
+     * create the files it needs (segments, journal, the sent copy of the licence report) with the web server's owner,
+     * and send a due report itself instead of waiting for a web request. The change cannot be undone, so it is only
+     * for a process started for one scheduled run (df:stats rollup --scheduled). The user needs an entry in the user
+     * database (for its groups); otherwise, and where the POSIX functions are missing, the process stays as it is.
+     * Returns true when the user was changed. Never throws.
+     */
+    public static function becomeStorageOwner(): bool
+    {
+        try {
+            if (!self::noNewFiles()) {
+                return false;
+            }
+            $p = Config::path();
+            if (@fileowner($p) === false) {
+                $p = dirname($p);
+            }
+            $uid = @fileowner($p);
+            $gid = @filegroup($p);
+            if (!is_int($uid) || !is_int($gid) || $uid === 0) {
+                return false;
+            }
+            $ok = self::$setUser !== null ? (bool)(self::$setUser)($uid, $gid) : self::setUser($uid, $gid);
+            if ($ok) {
+                self::$noNewFiles = null;
+            }
+
+            return $ok;
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /** Sets group, supplementary groups and user; back to group 0 when the user cannot be set. */
+    private static function setUser(int $uid, int $gid): bool
+    {
+        if (!function_exists('posix_setuid') || !function_exists('posix_setgid') ||
+            !function_exists('posix_initgroups') || !function_exists('posix_getpwuid')) {
+            return false;
+        }
+        $pw = @posix_getpwuid($uid);
+        if (!is_array($pw) || !isset($pw['name']) || !@posix_setgid($gid)) {
+            return false;
+        }
+        if (!@posix_initgroups((string)$pw['name'], $gid) || !@posix_setuid($uid)) {
+            @posix_initgroups('root', 0);
+            @posix_setgid(0);
+
+            return false;
+        }
+
+        return posix_geteuid() === $uid && posix_getegid() === $gid;
+    }
+
     // ---- request-path triggers --------------------------------------------------------------------------------
 
     /**
@@ -1448,6 +1507,7 @@ final class Flusher
         self::$afterClaim = null;
         self::$beforeStore = null;
         self::$early = null;
+        self::$setUser = null;
         self::$lock = null;
         self::$freeSpace = null;
     }

@@ -367,6 +367,85 @@ class StatsCommandTest extends StatsClosedTestCase
         $this->assertSame('pending', Sql::state($this->c, Journal::STATUS));
     }
 
+    public function testScheduledRunStartedAsRootContinuesAsTheStorageOwner()
+    {
+        if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
+            // the web server's user owns the buffer directory, as in the Docker image
+            chown($this->dir, 33);
+            chgrp($this->dir, 33);
+        }
+        $calls = [];
+        $argv = $_SERVER['argv'] ?? null;
+        try {
+            // only a process started for the scheduled run changes its user: not a call from another command or test
+            foreach ([['rollup', ['--scheduled' => true]], ['rollup', []], ['status', []]] as [$action, $opts]) {
+                Flusher::$noNewFiles = true;
+                Flusher::$setUser = function (int $uid, int $gid) use (&$calls) {
+                    $calls[] = [$uid, $gid];
+
+                    return true;
+                };
+                $this->stats($action, $opts);
+            }
+            $this->assertSame([], $calls);
+            $_SERVER['argv'] = ['artisan', 'df:stats', 'rollup', '--scheduled'];
+            $counts = [];
+            foreach ([['rollup', ['--scheduled' => true]], ['rollup', []], ['status', []]] as [$action, $opts]) {
+                Flusher::$noNewFiles = true;
+                $this->stats($action, $opts);
+                $counts[] = count($calls);
+            }
+            $this->assertSame([1, 1, 1], $counts);
+            $this->assertSame([[fileowner($this->dir), filegroup($this->dir)]], $calls);
+            // a run that may create files (not root, or root on its own tree) stays as it is
+            Flusher::$noNewFiles = false;
+            $this->assertFalse(Flusher::becomeStorageOwner());
+            $this->assertCount(1, $calls);
+            // a refused change leaves the run as it was
+            Flusher::$noNewFiles = true;
+            Flusher::$setUser = fn() => false;
+            $this->assertFalse(Flusher::becomeStorageOwner());
+            $this->assertTrue(Flusher::$noNewFiles);
+        } finally {
+            if ($argv === null) {
+                unset($_SERVER['argv']);
+            } else {
+                $_SERVER['argv'] = $argv;
+            }
+        }
+    }
+
+    public function testStorageOwnerChangeSetsUserAndGroups()
+    {
+        if (!function_exists('posix_geteuid') || posix_geteuid() !== 0 || !function_exists('pcntl_fork') ||
+            !is_array(posix_getpwuid(33))) {
+            $this->markTestSkipped('needs root, pcntl and a user 33');
+        }
+        chown($this->dir, 33);
+        chgrp($this->dir, 33);
+        $out = $this->dir . '/user.json';
+        $pid = pcntl_fork();
+        if ($pid === 0) {
+            // the child changes its user and reports; it ends without running any shutdown code
+            Flusher::$noNewFiles = null;
+            $ok = Flusher::becomeStorageOwner();
+            @file_put_contents($out, json_encode(['ok' => $ok, 'uid' => posix_getuid(), 'euid' => posix_geteuid(),
+                'gid' => posix_getgid(), 'egid' => posix_getegid(), 'groups' => posix_getgroups(),
+                'no_new_files' => Flusher::noNewFiles(), 'may_create' => Journal::mayCreate()]));
+            posix_kill(posix_getpid(), SIGKILL);
+        }
+        pcntl_waitpid($pid, $status);
+        $r = json_decode((string)@file_get_contents($out), true);
+        $this->assertIsArray($r);
+        $this->assertTrue($r['ok']);
+        $this->assertSame([33, 33, 33, 33], [$r['uid'], $r['euid'], $r['gid'], $r['egid']]);
+        $this->assertNotContains(0, $r['groups']);
+        $this->assertFalse($r['no_new_files']);
+        $this->assertTrue($r['may_create']);
+        // this process is unchanged
+        $this->assertSame(0, posix_geteuid());
+    }
+
     public function testSchedulerEntry()
     {
         $events = array_map(fn($e) => $e->command, app(Schedule::class)->events());

@@ -416,7 +416,7 @@ class CheckinTest extends StatsClosedTestCase
                 $this->markTestSkipped('no local HTTP server');
             }
             Checkin::$sender = null;   // the real HTTP client
-            $this->setConfig(['df.stats.checkin.url' => 'http://127.0.0.1:' . $port . '/stat-report']);
+            $this->setConfig(['df.stats.checkin.url' => 'http://127.0.0.1:' . $port . '/in']);
             $now = time();
             $t0 = microtime(true);
             $r = Sql::withDeadline(2.5, fn() => Checkin::maybeSend($lease, $now));

@@ -17,8 +17,15 @@ final class ConsoleSink
 {
     public const MAX_LINES = 500;
     public const MAX_AGE = 60;
-    /** Statement timeout (seconds) of a console write: a scheduled task or job is never held longer. */
+    /** Statement timeout (seconds) of a console write. */
     public const TIMEOUT = 5;
+
+    /**
+     * Seconds after which a console write starts no further statement (see Sql::withDeadline()): a scheduled task or
+     * a queued job is held at most this long plus one statement already running; the lines are counted as dropped and
+     * the node pauses its database work.
+     */
+    public const RUN_SECONDS = 3.0;
 
     /** Lines dropped by this process and not counted anywhere yet. */
     private static int $dropped = 0;
@@ -96,7 +103,11 @@ final class ConsoleSink
 
                 return;
             }
-            if (!Sql::withTimeout(self::TIMEOUT, fn() => self::store($lines, $count, $now))) {
+            $stored = Sql::withTimeout(
+                self::TIMEOUT,
+                fn() => Sql::withDeadline(self::RUN_SECONDS, fn() => self::store($lines, $count, $now))
+            );
+            if (!$stored) {
                 self::$dropped += $count;
                 Backoff::failed('db', 'tables_missing', null, $now);
             }

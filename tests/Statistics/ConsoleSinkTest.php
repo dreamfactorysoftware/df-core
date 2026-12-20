@@ -41,6 +41,30 @@ class ConsoleSinkTest extends StatsDbTestCase
         $this->assertSame(ConsoleSink::MAX_LINES, $this->sum('stat_bucket', 'n'));
     }
 
+    public function testWriteOnASlowDatabaseEndsAtItsDeadlineAndPausesTheNode()
+    {
+        ConsoleSink::$manual = true;
+        $t = time();
+        // lines of 40 services and hours
+        for ($i = 0; $i < 40; $i++) {
+            ConsoleSink::add($this->line(['ts' => $t - $i * 3600, 'svc_id' => 100 + $i, 'svc_name' => 'svc' . $i]), $t);
+        }
+        $statements = 0;
+        $this->c->beforeExecuting(function () use (&$statements) {
+            $statements++;
+            usleep(600000);
+        });
+        $start = microtime(true);
+        ConsoleSink::flush();
+        $took = microtime(true) - $start;
+        // each write is 9 statements here (5.4 s at 600 ms each); none starts after RUN_SECONDS, one running may finish
+        $this->assertLessThan(ConsoleSink::RUN_SECONDS + 1.0, $took, "$statements statements");
+        $this->assertSame('db_busy', Backoff::active('db')['reason']);
+        $this->assertSame(0.0, Sql::$deadline);
+        $this->assertSame(40, ConsoleSink::droppedPending());
+        $this->assertSame(0, $this->rows('stat_segment'));
+    }
+
     public function testDatabaseFailureCountsDroppedLinesWithTheNextWrite()
     {
         ConsoleSink::$manual = true;

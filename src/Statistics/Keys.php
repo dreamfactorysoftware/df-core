@@ -193,7 +193,8 @@ final class Keys
      * acknowledged (settleChange()):
      *   {parent_pk, new_pk, env, parent_head, at, sig}, sig = Ed25519(parent key,
      *   'df-stat-rekey-v2|' . env . '|' . parent_head . '|' . at . '|' . new_pk)
-     * parent_head is the head of the last closed day (the genesis value of the env before the first close). A rekey
+     * parent_head is the acknowledged head when it is a closed day of this env, else the head of the last closed day
+     * (the genesis value of the env before the first close). A rekey
      * before that acknowledgement is signed again with the key that signed the pending statement, so the statement
      * always comes from the key the receiving side last saw. Without a previous key (lost, or never created) no
      * statement is made. Making the statement never stops the rekey.
@@ -261,6 +262,16 @@ final class Keys
         $last = $c->table('stat_chain')->orderBy('day', 'desc')->first(['day', 'head']);
         $last = $last === null ? null : (array)$last;
         $head = $last === null ? Canonical::genesis($env) : (string)$last['head'];
+        // the acknowledged head, when it is a closed day of this env: DreamFactory holds it, while the days after it
+        // may reach DreamFactory over several pages, the first of which need not contain the last closed day
+        try {
+            $ack = Report::ack($c);
+            if ($ack !== null && $ack['ack_head'] !== $head && self::envFor($c, $ack['ack_day']) === $env &&
+                $c->table('stat_chain')->where('day', $ack['ack_day'])->value('head') === $ack['ack_head']) {
+                $head = $ack['ack_head'];
+            }
+        } catch (\Throwable $e) {
+        }
 
         return [
             'parent_pk'   => base64_encode($signer[1]),

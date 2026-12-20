@@ -64,6 +64,45 @@ class KeysTest extends StatsClosedTestCase
         }
     }
 
+    public function testTheStatementNamesTheAcknowledgedHead()
+    {
+        foreach ([20261201, 20261202, 20261203] as $d) {
+            $this->stageDay($d);
+        }
+        $this->closeThrough(20261201, 20261203);
+        $heads = $this->c->table('stat_chain')->orderBy('day')->pluck('head', 'day')->all();
+        $env = (string)Sql::state($this->c, 'env_id');
+        Keys::installPublicKey($this->c);
+        $ack = fn(int $day, string $head) => Sql::setState($this->c, 'ack:last',
+            Canonical::encode(['ack_day' => $day, 'ack_head' => $head, 'imported_at' => time()]));
+        // acknowledged up to day 1, days 2 and 3 not sent yet: the statement names the head DreamFactory holds
+        $ack(20261201, $heads[20261201]);
+        Keys::rekey($this->c);
+        $ch = Keys::changeStatement($this->c);
+        $this->assertSame($heads[20261201], $ch['parent_head']);
+        $this->assertSame('ok', Verifier::verifyChange(['install_pk' => $ch['new_pk'], 'env_id' => $env,
+            'install_pk_change' => $ch]));
+        // an acknowledgement of a day closed before the rekey still does not settle it
+        Keys::settleChange($this->c, 20261202);
+        $this->assertNotNull(Keys::changeStatement($this->c));
+        Keys::settleChange($this->c, 0, true);
+        // an acknowledged head that is not the closed day's head, or a day of another env: the last closed day
+        $ack(20261202, str_repeat('ab', 32));
+        Keys::rekey($this->c);
+        $this->assertSame($heads[20261203], Keys::changeStatement($this->c)['parent_head']);
+        Keys::settleChange($this->c, 0, true);
+        Sql::setState($this->c, 'env_history', Canonical::encode([['env' => Keys::uuid4(), 'from' => 0],
+            ['env' => $env, 'from' => 20261203]]));
+        $ack(20261202, $heads[20261202]);
+        Keys::rekey($this->c);
+        $this->assertSame($heads[20261203], Keys::changeStatement($this->c)['parent_head']);
+        // a damaged acknowledgement changes nothing else
+        Keys::settleChange($this->c, 0, true);
+        Sql::setState($this->c, 'ack:last', '{');
+        $this->assertTrue(Keys::rekey($this->c)['cross_signed']);
+        $this->assertSame($heads[20261203], Keys::changeStatement($this->c)['parent_head']);
+    }
+
     public function testReportsCarryTheStatementUntilOneIsAcknowledged()
     {
         foreach ([20261201, 20261202] as $d) {

@@ -486,6 +486,17 @@ class CheckinTest extends StatsClosedTestCase
             $this->assertSame([Checkin::class, 'checkHeaders'], $o['on_headers']);
             $this->assertSame(Checkin::MAX_ANSWER, $o['curl'][CURLOPT_MAXFILESIZE]);
             $this->assertArrayNotHasKey('proxy', $o);
+            // certificates: the CA file of the system, and on Windows (no CA file in PHP) the Windows store
+            Checkin::$windows = false;
+            $this->assertArrayNotHasKey(CURLOPT_SSL_OPTIONS, Checkin::requestOptions(Checkin::URL, 2, 1)['curl']);
+            Checkin::$windows = true;
+            $this->assertSame('', trim((string)ini_get('curl.cainfo')));
+            $o = Checkin::requestOptions(Checkin::URL, 2, 1);
+            $this->assertTrue($o['verify']);
+            $this->assertSame(CURLSSLOPT_NATIVE_CA, $o['curl'][CURLOPT_SSL_OPTIONS]);
+            $this->assertSame(Checkin::MAX_ANSWER, $o['curl'][CURLOPT_MAXFILESIZE]);
+            Checkin::reset();
+            $this->assertSame(PHP_OS_FAMILY === 'Windows', Checkin::$windows);
             // the standard variables of the environment
             $_SERVER['HTTPS_PROXY'] = 'http://proxy.corp.example:3128';
             $this->assertSame('http://proxy.corp.example:3128', Checkin::requestOptions(Checkin::URL, 2, 1)['proxy']);

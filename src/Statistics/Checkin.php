@@ -80,6 +80,9 @@ final class Checkin
     public static int $pageBytes = self::PAGE_BYTES;
     public static int $pageBytesLimited = self::PAGE_BYTES_LIMITED;
 
+    /** Windows rules apply to certificate checks (see requestOptions()); a property so that tests can use either. */
+    public static bool $windows = PHP_OS_FAMILY === 'Windows';
+
     public static function state(Connection $c): array
     {
         $s = json_decode((string)Sql::state($c, self::STATE), true);
@@ -395,7 +398,8 @@ final class Checkin
      * Options of the HTTP request: certificate checks on, the given time limits, no redirects (the destination is
      * fixed; a redirect is answered as a failure), at most MAX_ANSWER bytes of answer, an answer 200 only as JSON
      * (anything else, such as a sign-in page of a network that intercepts requests, fails at once), and the proxy
-     * (see proxyFor()).
+     * (see proxyFor()). PHP for Windows ships without a CA file, so on Windows, unless curl.cainfo names one, the
+     * certificate is checked against the Windows certificate store.
      */
     public static function requestOptions(string $url, float $timeout, float $connect): array
     {
@@ -406,8 +410,16 @@ final class Checkin
             'allow_redirects' => false,
             'on_headers'      => [self::class, 'checkHeaders'],
         ];
+        $curl = [];
         if (defined('CURLOPT_MAXFILESIZE')) {
-            $opts['curl'] = [CURLOPT_MAXFILESIZE => self::MAX_ANSWER];
+            $curl[CURLOPT_MAXFILESIZE] = self::MAX_ANSWER;
+        }
+        if (self::$windows && defined('CURLOPT_SSL_OPTIONS') && defined('CURLSSLOPT_NATIVE_CA') &&
+            trim((string)ini_get('curl.cainfo')) === '') {
+            $curl[CURLOPT_SSL_OPTIONS] = CURLSSLOPT_NATIVE_CA;
+        }
+        if ($curl !== []) {
+            $opts['curl'] = $curl;
         }
         $proxy = self::proxyFor((string)parse_url($url, PHP_URL_HOST));
         if ($proxy !== null) {
@@ -596,6 +608,7 @@ final class Checkin
         self::$timeout = 20;
         self::$pageBytes = self::PAGE_BYTES;
         self::$pageBytesLimited = self::PAGE_BYTES_LIMITED;
+        self::$windows = PHP_OS_FAMILY === 'Windows';
     }
 }
 

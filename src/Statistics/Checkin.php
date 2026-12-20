@@ -31,8 +31,9 @@ final class Checkin
     public const URL = 'https://updates.dreamfactory.com/stat-report/v1';
 
     /** What an administrator does when this server cannot reach URL (status, df:stats checkin, the log). */
-    public const OFFLINE_HINT = 'Without internet access, write the report with php artisan df:stats export --sealed ' .
-        '--out=<file> and send the file to DreamFactory (support@dreamfactory.com or your DreamFactory contact).';
+    public const OFFLINE_HINT = 'Without internet access, write last month\'s report with php artisan df:stats export ' .
+        '--sealed --out=<file> (add --month=YYYY-MM for another month) and send the file to DreamFactory ' .
+        '(support@dreamfactory.com or your DreamFactory contact).';
 
     /** Printed after df:stats export --sealed has written a file. */
     public const SEND_FILE_HINT = 'Send this file to DreamFactory (support@dreamfactory.com or your DreamFactory ' .
@@ -129,9 +130,9 @@ final class Checkin
 
     /**
      * Called by the scheduled run (df:stats rollup --scheduled) before its rollup; does nothing when this run cannot
-     * keep the sent copy (a root run, see Journal::mayCreate()) or the database work of the node is paused. Notes that a scheduler
-     * runs, so runs with a time limit leave the sending to it, and says whether a report is due with days to send, so
-     * the rollup runs now (it sends at its end).
+     * keep the sent copy (a root run, see Journal::mayCreate()) or the database work of the node is paused. Notes
+     * that a scheduler runs, so runs with a time limit leave the sending to it, and says whether a report is due with
+     * days to send, so the rollup runs now (it sends at its end).
      */
     public static function scheduledRun(int $now): bool
     {
@@ -460,7 +461,8 @@ final class Checkin
         $host = strtolower(trim($host, '[]'));
         foreach (preg_split('/[\s,]+/', strtolower($list), -1, PREG_SPLIT_NO_EMPTY) as $entry) {
             $entry = ltrim(preg_replace('/:\d+$/', '', $entry), '.');
-            if ($entry === '*' || $entry === $host || ($entry !== '' && str_ends_with($host, '.' . ltrim($entry, '*.')))) {
+            if ($entry === '*' || $entry === $host ||
+                ($entry !== '' && str_ends_with($host, '.' . ltrim($entry, '*.')))) {
                 return true;
             }
         }
@@ -506,10 +508,12 @@ final class Checkin
             $errno === 28 && str_contains($msg, 'resolving')    => 'dns_timeout',
             $errno === 28 && str_contains($msg, 'connect')      => 'connect_timeout',
             $errno === 28                                        => 'timeout',
+            in_array($errno, [55, 56], true) && preg_match('/proxy|tunnel/', $msg) === 1 => 'proxy',
             in_array($errno, [52], true)                         => 'empty_reply',
+            in_array($errno, [35, 55, 56], true) && str_contains($msg, 'reset by peer') => 'reset',
             in_array($errno, [55, 56], true)                     => 'reset',
             in_array($errno, [35, 51, 53, 54, 58, 59, 60, 64, 66, 77, 80, 82, 83, 90, 91], true) => 'tls',
-            in_array($errno, [97], true)                         => 'proxy',
+            $errno === 97                                        => 'proxy',
             $errno === 63                                        => 'answer_too_large',
             default                                              => 'network',
         };

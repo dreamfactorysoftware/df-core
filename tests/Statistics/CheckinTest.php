@@ -87,7 +87,8 @@ class CheckinTest extends StatsClosedTestCase
         [$url, $body, $headers] = $this->calls[0];
         $this->assertSame(Checkin::URL, $url);
         $envelope = json_decode($body, true);
-        $this->assertSame(['kid' => 'df-stat-seal-2026-12', 'alg' => Checkin::ALG], array_diff_key($envelope, ['ct' => 1]));
+        $this->assertSame(['kid' => 'df-stat-seal-2026-12', 'alg' => Checkin::ALG],
+            array_diff_key($envelope, ['ct' => 1]));
         $this->assertSame(64, strlen($headers['X-DreamFactory-Report-Digest']));
         $this->assertFileExists($this->sentDir() . '/20261203.json');
         // the answer here was 500: a failure, retried after the backoff
@@ -516,12 +517,14 @@ class CheckinTest extends StatsClosedTestCase
     {
         $r = fn(int $status, array $h) => new \GuzzleHttp\Psr7\Response($status, $h);
         Checkin::checkHeaders($r(200, ['Content-Type' => 'application/json']));
-        Checkin::checkHeaders($r(200, ['Content-Type' => 'application/json; charset=utf-8', 'Content-Length' => '900']));
+        Checkin::checkHeaders($r(200, ['Content-Type' => 'application/json; charset=utf-8',
+            'Content-Length' => '900']));
         Checkin::checkHeaders($r(503, ['Content-Type' => 'text/html']));
         foreach ([[200, ['Content-Type' => 'text/html; charset=utf-8'], 'answer_not_json'],
                      [200, [], 'answer_not_json'],
                      [200, ['Content-Type' => 'application/json', 'Content-Length' => '70000'], 'answer_too_large'],
-                     [503, ['Content-Length' => (string)(Checkin::MAX_ANSWER + 1)], 'answer_too_large']] as [$st, $h, $why]) {
+                     [503, ['Content-Length' => (string)(Checkin::MAX_ANSWER + 1)], 'answer_too_large'],
+                 ] as [$st, $h, $why]) {
             try {
                 Checkin::checkHeaders($r($st, $h));
                 $this->fail(json_encode([$st, $h]));
@@ -546,12 +549,16 @@ class CheckinTest extends StatsClosedTestCase
             'empty_reply'      => $c(52, 'cURL error 52: Empty reply from server'),
             'tls'              => $c(60, 'cURL error 60: SSL certificate problem: self-signed certificate'),
             'proxy_dns'        => $c(5, 'cURL error 5: Could not resolve proxy: proxy.corp.example'),
+            'proxy'            => $c(56, 'cURL error 56: CONNECT tunnel failed, response 403'),
             'answer_too_large' => $c(63, 'cURL error 63: Maximum file size exceeded'),
             'network'          => $c(1, 'cURL error 1: Unsupported protocol'),
         ];
         foreach ($cases as $reason => $e) {
             $this->assertSame($reason, Checkin::reason($e), $reason);
         }
+        // a connection closed during the TLS handshake is a reset, not a certificate problem
+        $tlsReset = $c(35, 'cURL error 35: OpenSSL SSL_connect: Connection reset by peer');
+        $this->assertSame('reset', Checkin::reason($tlsReset));
         $headers = new \GuzzleHttp\Exception\RequestException('An error was encountered during the on_headers event',
             $req, null, new \DreamFactory\Core\Statistics\CheckinError('answer_not_json'));
         $this->assertSame('answer_not_json', Checkin::reason($headers));

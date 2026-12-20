@@ -30,8 +30,9 @@ use Illuminate\Console\Command;
  * Run as root on a storage tree owned by the web server user, the command logs to stderr and creates no new
  * directories, so it never leaves files the web server cannot open later.
  *
- * Request statistics are always recorded. The scheduler entry (--scheduled) works within fixed time limits, respects the node's backoff after failures and always exits 0; the
- * actions an administrator runs ignore the backoff and clear it when they work.
+ * Request statistics are always recorded. The scheduler entry (--scheduled) works within fixed time limits,
+ * respects the node's backoff after failures and always exits 0; the actions an administrator runs ignore the
+ * backoff and clear it when they work.
  */
 class Stats extends Command
 {

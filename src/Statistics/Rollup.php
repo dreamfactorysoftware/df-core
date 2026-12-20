@@ -61,7 +61,8 @@ final class Rollup
      * response or by the tick: no pruning, which the scheduled task, df:stats and administrator reads do),
      * 'ignore_backoff' (an administrator's command), 'lock_required' (skip when the node's run lock cannot be used;
      * default: true in web workers, false in the console), 'lock_wait' (console only: seconds to wait for the run
-     * lock), 'no_send' (a client waits for this run: the licence report is left to another run).
+     * lock), 'no_send' (a client waits for this run: the licence report is left to another run), 'send_overdue' (with
+     * no_send: an overdue licence report is sent all the same, see Checkin::overdue()).
      *
      * Returns null when nothing ran.
      */
@@ -225,9 +226,10 @@ final class Rollup
                 if (!$b->spent() && empty($opts['inline'])) {
                     $rep['pruned'] = self::prune($lease, $now, $b);
                 }
-                if (!$b->spent() && empty($opts['no_send']) && class_exists(Checkin::class) &&
+                $noSend = !empty($opts['no_send']);
+                if (!$b->spent() && (!$noSend || !empty($opts['send_overdue'])) && class_exists(Checkin::class) &&
                     method_exists(Checkin::class, 'maybeSend')) {
-                    $sent = Checkin::maybeSend($lease, $now);
+                    $sent = Checkin::maybeSend($lease, $now, false, $noSend);
                     // a run that cannot send (as root) leaves a due report to the next run: the rollup is due at once
                     $handOff = is_array($sent) && ($sent['reason'] ?? null) === 'root_run';
                 }

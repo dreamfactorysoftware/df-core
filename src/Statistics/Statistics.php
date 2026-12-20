@@ -16,10 +16,13 @@ final class Statistics
 
     /**
      * Brings the numbers up to date before a read: stores this node's buffered requests (including the segment being
-     * written) and runs the rollup (including day close and the inventory snapshot) within the budget; the licence
-     * report is left to the other runs, so the read never waits for it. Skipped while
-     * the node's backoff after a database failure is active. No statement starts later than one second after the
-     * budget (see Sql::withDeadline()), so a slow database cannot hold the read's worker much longer.
+     * written) and runs the rollup (including day close and the inventory snapshot) within the budget. The licence
+     * report is left to the other runs, except on a server API that cannot finish a response early (IIS php-cgi,
+     * Apache mod_php), where a report overdue by a day (see Checkin::overdue()) is sent within the same time limit:
+     * there no run after the response exists, and a server that cannot reach itself for a tick and has no scheduled
+     * task would otherwise never send. Skipped while the node's backoff after a database failure is active. No
+     * statement starts later than one second after the budget (see Sql::withDeadline()), so a slow database cannot
+     * hold the read's worker much longer.
      */
     public static function refresh(int $budgetMs = 2000): void
     {
@@ -29,8 +32,10 @@ final class Statistics
                 $rep = Flusher::run(new Budget($half), ['current' => true]);
                 if (!in_array($rep['stopped'], ['backoff', 'db_unavailable', 'tables_missing', 'db_busy',
                     'error'], true)) {
-                    // the administrator waits for this read: the licence report is left to the other runs
-                    Rollup::maybeRun(new Budget(max(200, $budgetMs - $half)), ['force' => true, 'no_send' => true]);
+                    // the administrator waits for this read: the licence report is left to the other runs unless it
+                    // is overdue where no run after the response exists
+                    Rollup::maybeRun(new Budget(max(200, $budgetMs - $half)), ['force' => true, 'no_send' => true,
+                        'send_overdue' => !(Flusher::$early ?? NodeIdentity::finishesEarly())]);
                 }
             });
         } catch (\Throwable $e) {

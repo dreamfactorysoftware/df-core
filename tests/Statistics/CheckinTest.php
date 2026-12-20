@@ -229,6 +229,9 @@ class CheckinTest extends StatsClosedTestCase
     {
         $lease = $this->closedThenEnabled([20261201, 20261202], fn(string $plain) => [200, $this->ack($plain)]);
         $now = time();
+        // the last report went out a day and 10 minutes ago, so this one is due but not overdue
+        Sql::setState($this->c, Checkin::STATE, Canonical::encode(['last_ok_at' => $now - Checkin::INTERVAL - 600,
+            'last_day_sent' => 20261130]));
         // a scheduled run looked a few minutes ago: a run started from a web request sends nothing
         Sql::setState($this->c, Checkin::SCHEDULED, (string)($now - 600));
         $this->assertNull(Sql::withDeadline(Sql::WEB_RUN_SECONDS, fn() => Checkin::maybeSend($lease, $now)));
@@ -248,6 +251,51 @@ class CheckinTest extends StatsClosedTestCase
         $r = Sql::withDeadline(Sql::WEB_RUN_SECONDS, fn() => Checkin::maybeSend($lease, $later));
         $this->assertTrue($r['sent'], json_encode($r));
         $this->assertCount(2, $this->calls);
+    }
+
+    public function testAScheduledRunThatDoesNotSendDoesNotHoldBackAnOverdueReport()
+    {
+        // a scheduler runs (for example as a user that cannot reach the destination) but no report left for two days
+        $lease = $this->closedThenEnabled([20261201, 20261202], fn(string $plain) => [200, $this->ack($plain)]);
+        $now = time();
+        Sql::setState($this->c, Checkin::STATE, Canonical::encode([
+            'last_ok_at' => $now - Checkin::INTERVAL - Checkin::OVERDUE_AFTER - 60, 'last_day_sent' => 20261130]));
+        Sql::setState($this->c, Checkin::SCHEDULED, (string)($now - 300));
+        $r = Sql::withDeadline(Sql::WEB_RUN_SECONDS, fn() => Checkin::maybeSend($lease, $now));
+        $this->assertTrue($r['sent'], json_encode($r));
+        $this->assertSame(20261202, Checkin::state($this->c)['last_day_sent']);
+        // the backoff still applies: an overdue report that fails is not tried again by every run
+        $this->stageDay(20261203);
+        \DreamFactory\Core\Statistics\DayCloser::close($lease, 20261203, $now);
+        $st = Checkin::state($this->c);
+        $st['last_ok_at'] = $now - Checkin::INTERVAL - Checkin::OVERDUE_AFTER - 60;
+        $st['backoff_until'] = $now + 600;
+        Sql::setState($this->c, Checkin::STATE, Canonical::encode($st));
+        $this->assertNull(Sql::withDeadline(Sql::WEB_RUN_SECONDS, fn() => Checkin::maybeSend($lease, $now)));
+        $this->assertNull(Sql::withDeadline(Sql::WEB_RUN_SECONDS, fn() => Checkin::maybeSend($lease, $now, false,
+            true)));
+        $this->assertCount(1, $this->calls);
+    }
+
+    public function testOverdueMeansDueForADayWithClosedDaysPending()
+    {
+        $lease = $this->closedThenEnabled([20261201, 20261202], fn(string $plain) => [200, $this->ack($plain)]);
+        $lease->release(time());
+        // never sent: due from the earliest close of the oldest pending day (two days after it ends), overdue a day later
+        $closes = \DreamFactory\Core\Statistics\Sql::dayStart(20261201) + 86400 +
+            \DreamFactory\Core\Statistics\DayCloser::CLOSE_AFTER;
+        $this->assertFalse(Checkin::overdue($this->c, [], $closes + Checkin::OVERDUE_AFTER - 1));
+        $this->assertTrue(Checkin::overdue($this->c, [], $closes + Checkin::OVERDUE_AFTER));
+        // sent before: from a day after the last success
+        $now = $closes + 10 * 86400;
+        $st = ['last_ok_at' => $now - Checkin::INTERVAL - Checkin::OVERDUE_AFTER + 1, 'last_day_sent' => 20261130];
+        $this->assertFalse(Checkin::overdue($this->c, $st, $now));
+        $st['last_ok_at'] -= 1;
+        $this->assertTrue(Checkin::overdue($this->c, $st, $now));
+        // backing off, or nothing pending: not overdue
+        $this->assertFalse(Checkin::overdue($this->c, $st + ['backoff_until' => $now + 1], $now));
+        Sql::setState($this->c, Checkin::STATE, Canonical::encode(['last_day_sent' => 20261202] + $st));
+        $this->assertFalse(Checkin::overdue($this->c, Checkin::state($this->c), $now));
     }
 
     public function testScheduledRunSendsADueReport()
@@ -605,12 +653,65 @@ class CheckinTest extends StatsClosedTestCase
 
     public function testAdministratorReadsNeverWaitForTheReport()
     {
+        // php-fpm: a run after the response sends, even an overdue report
+        \DreamFactory\Core\Statistics\Flusher::$early = true;
         $this->closedThenEnabled([20261201], fn(string $plain) => [200, $this->ack($plain)])->release(time());
         \DreamFactory\Core\Statistics\Statistics::refresh(2000);
         $this->assertSame([], $this->calls);
         // the next rollup of another kind sends it
         $this->assertNotNull(Rollup::maybeRun(Budget::unlimited(), ['force' => true]));
         $this->assertCount(1, $this->calls);
+    }
+
+    public function testAdministratorReadsSendAnOverdueReportWhereNoRunFollowsTheResponse()
+    {
+        // IIS php-cgi or Apache mod_php, with no tick reaching the server and no scheduled task
+        \DreamFactory\Core\Statistics\Flusher::$early = false;
+        $this->closedThenEnabled([20261201, 20261202], fn(string $plain) => [200, $this->ack($plain)])
+            ->release(time());
+        $now = time();
+        // due, but not overdue: the read leaves it to the other runs
+        Sql::setState($this->c, Checkin::STATE, Canonical::encode(['last_ok_at' => $now - Checkin::INTERVAL - 600,
+            'last_day_sent' => 20261130]));
+        \DreamFactory\Core\Statistics\Statistics::refresh(2000);
+        $this->assertSame([], $this->calls);
+        // overdue: the read sends it within its time limit
+        Sql::setState($this->c, Checkin::STATE, Canonical::encode([
+            'last_ok_at' => $now - Checkin::INTERVAL - Checkin::OVERDUE_AFTER - 60, 'last_day_sent' => 20261130]));
+        $t0 = microtime(true);
+        \DreamFactory\Core\Statistics\Statistics::refresh(2000);
+        $this->assertLessThan(3.5, microtime(true) - $t0);
+        $this->assertCount(1, $this->calls);
+        $this->assertSame(20261202, Checkin::state($this->c)['last_day_sent']);
+        // once sent, reads send nothing
+        \DreamFactory\Core\Statistics\Statistics::refresh(2000);
+        $this->assertCount(1, $this->calls);
+    }
+
+    public function testAnAdministratorReadGivesUpASlowReceiverWithinItsTimeLimit()
+    {
+        \DreamFactory\Core\Statistics\Flusher::$early = false;
+        $this->closedThenEnabled([20261201], fn(string $plain) => [200, $this->ack($plain)])->release(time());
+        $seen = [];
+        Checkin::$sender = function (string $url, string $body, array $headers, array $opts) use (&$seen) {
+            $seen[] = $opts['timeout'];
+            usleep((int)($opts['timeout'] * 1000000));
+            throw new \GuzzleHttp\Exception\ConnectException('Operation timed out after ' .
+                (int)($opts['timeout'] * 1000) . ' milliseconds',
+                new \GuzzleHttp\Psr7\Request('POST', $url), null, ['errno' => 28]);
+        };
+        $t0 = microtime(true);
+        \DreamFactory\Core\Statistics\Statistics::refresh(2000);
+        $spent = microtime(true) - $t0;
+        $this->assertCount(1, $seen);
+        $this->assertLessThanOrEqual(Sql::WEB_RUN_SECONDS - Checkin::RESERVE, $seen[0]);
+        $this->assertLessThan(3.5, $spent);
+        $st = Checkin::state($this->c);
+        $this->assertSame('timeout', $st['last_error']);
+        $this->assertGreaterThan(time(), $st['backoff_until']);
+        // the next read does not try again
+        \DreamFactory\Core\Statistics\Statistics::refresh(2000);
+        $this->assertCount(1, $seen);
     }
 
     public function testTooLittleTimeLeftSendsAndStoresNothing()

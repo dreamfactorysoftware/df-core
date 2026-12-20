@@ -18,12 +18,15 @@ use Illuminate\Support\Facades\Log;
  * instance. The answer is an acknowledgement signed by DreamFactory that echoes the plaintext's sha256 and the chain
  * head; it is checked before the days count as sent. Failures back off from one hour to one day.
  *
- * Runs with a time limit (started from a web request or an administrator's read, see Sql::withDeadline()) leave the
- * sending to the scheduled run while one runs (see scheduledRun()). Without a scheduler they send smaller pages, and
- * the request gets only the time left in the run minus RESERVE, so its outcome is always stored within the run's
- * limit. A root console run creates no files (Journal::mayCreate()), so it cannot keep the sent copy: it sends
- * nothing, and when a report is due it makes the rollup due at once, so the next run started from a web request
- * sends it.
+ * Runs with a time limit (started from a web request, see Sql::withDeadline()) leave the sending to the scheduled run
+ * while one runs (see scheduledRun()), unless the report is overdue (see overdue()): a scheduler that runs but does
+ * not get the report out does not hold it back. Without a scheduler they send smaller pages, and the request gets
+ * only the time left in the run minus RESERVE, so its outcome is always stored within the run's limit.
+ * Administrators' reads send only an overdue report, and only where no run after the response exists (see
+ * Statistics::refresh()). A root console run creates no files (Journal::mayCreate()), so it cannot keep the sent
+ * copy: it sends nothing, and when a report is due it makes the rollup due at once, so the next run started from a
+ * web request sends it (the scheduled run first continues as the owner of the storage tree where it can, see
+ * Flusher::becomeStorageOwner()).
  */
 final class Checkin
 {
@@ -60,6 +63,8 @@ final class Checkin
     public const SCHEDULED = 'checkin:scheduled_at';
     /** Seconds after a scheduled run during which runs with a time limit leave the sending to the scheduler. */
     public const SCHEDULER_WINDOW = 3600;
+    /** Seconds a report may stay due and unsent before it is overdue (see overdue()). */
+    public const OVERDUE_AFTER = 86400;
 
     /**
      * Test hook replacing the HTTP request: fn(string $url, string $body, array $headers, array $options): array
@@ -98,25 +103,54 @@ final class Checkin
 
     /**
      * Called by the rollup runner (under the lease). Does nothing unless due and not backing off, and in a run with a
-     * time limit nothing while a scheduler runs. A run that cannot keep the sent copy (a root console run,
+     * time limit nothing while a scheduler runs, unless the report is overdue. With $onlyOverdue (an administrator's
+     * read) it sends only an overdue report. A run that cannot keep the sent copy (a root console run,
      * see Journal::mayCreate()) sends nothing; when a report is due it answers 'root_run', and the rollup is then due
      * again at once (Rollup::run()), so the next run that can send (one started from a web request) does.
      *
      * @return array|null result of the attempt, null when nothing was attempted
      */
-    public static function maybeSend(Lease $lease, int $now, bool $force = false): ?array
+    public static function maybeSend(Lease $lease, int $now, bool $force = false, bool $onlyOverdue = false): ?array
     {
         $c = $lease->connection();
         if (!Journal::mayCreate()) {
-            return !$force && self::due(self::state($c), $now) && self::pendingDays($c, $now) !== []
+            return !$force && !$onlyOverdue && self::due(self::state($c), $now) && self::pendingDays($c, $now) !== []
                 ? ['sent' => false, 'reason' => 'root_run'] : null;
         }
-        if (!$force && (!self::due(self::state($c), $now) || Backoff::active('send', $now) !== null ||
-                (self::limited() && self::schedulerRuns($c, $now)))) {
+        if ($force) {
+            return self::send($lease, $now);
+        }
+        $st = self::state($c);
+        if (!self::due($st, $now) || Backoff::active('send', $now) !== null) {
+            return null;
+        }
+        if (($onlyOverdue || (self::limited() && self::schedulerRuns($c, $now))) && !self::overdue($c, $st, $now)) {
             return null;
         }
 
         return self::send($lease, $now);
+    }
+
+    /**
+     * True when a report has been due for more than OVERDUE_AFTER seconds and is still not sent: due (see due()), with
+     * closed days pending, since the later of its due time after the last success and the earliest close of the
+     * oldest pending day (DayCloser::CLOSE_AFTER after the day ends).
+     */
+    public static function overdue(Connection $c, array $st, int $now): bool
+    {
+        if (!self::due($st, $now)) {
+            return false;
+        }
+        $pending = self::pendingDays($c, $now);
+        if ($pending === []) {
+            return false;
+        }
+        $lastOk = Dims::int($st['last_ok_at'] ?? 0);
+        $wait = !empty($st['backlog']) ? self::BACKLOG_NEXT : self::INTERVAL;
+        $dueSince = max($lastOk > 0 ? $lastOk + $wait : 0,
+            Sql::dayStart($pending[0]) + 86400 + DayCloser::CLOSE_AFTER);
+
+        return $now >= $dueSince + self::OVERDUE_AFTER;
     }
 
     /** Due by the schedule (a day after the last success, 10 minutes while a backlog remains) and not backing off. */

@@ -15,6 +15,15 @@ final class Config
     public const INLINE_FLUSH = ['auto', 'always', 'never'];
     public const MIN_RETENTION_DAYS = 400;
 
+    /**
+     * DreamFactory's X25519 public keys for licence reports (key id => base64): a report is sealed to the first one.
+     * Kept for every key ever shipped by DreamFactory; a new key is added first.
+     */
+    public const REPORT_KEYS = ['df-stat-seal-2026-12' => 'C1RiSTTmXmK4H7GIyUUgZDjVs9Wr5GFIeHFe6MGOFiU='];
+
+    /** DreamFactory's Ed25519 public keys for acknowledgements of licence reports (key id => base64). */
+    public const ACK_KEYS = ['df-stat-ack-2026-12' => 'Fnsffic0uiW7pTgViJOsD8rzJNRUg6+R//NTGVa5ER8='];
+
     /** The df.stats block is read once per process (per request on php-fpm) and kept by Recorder. */
     public static function get(string $key, mixed $default = null): mixed
     {
@@ -165,20 +174,20 @@ final class Config
         return self::string('checkin.proxy', '');
     }
 
-    /** @return array<string,string> */
+    /** @return array<string,string> report keys (default: REPORT_KEYS) */
     public static function checkinKeys(): array
     {
-        $v = self::get('checkin.keys', []);
+        $v = self::get('checkin.keys', self::REPORT_KEYS);
 
-        return is_array($v) ? $v : [];
+        return is_array($v) ? $v : self::REPORT_KEYS;
     }
 
-    /** @return array<string,string> */
+    /** @return array<string,string> acknowledgement keys (default: ACK_KEYS) */
     public static function ackKeys(): array
     {
-        $v = self::get('checkin.ack_keys', []);
+        $v = self::get('checkin.ack_keys', self::ACK_KEYS);
 
-        return is_array($v) ? $v : [];
+        return is_array($v) ? $v : self::ACK_KEYS;
     }
 
     /**

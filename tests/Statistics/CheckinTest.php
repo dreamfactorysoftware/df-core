@@ -77,11 +77,11 @@ class CheckinTest extends StatsClosedTestCase
 
     public function testNothingIsSentByDefault()
     {
-        // the shipped defaults: both gates closed, no keys
+        // the shipped defaults: both gates closed (DreamFactory's public keys are shipped, see ReportKeysTest)
         $this->assertFalse(Config::checkinEnabled());
         $this->assertSame('', Config::checkinUrl());
-        $this->assertSame([], Config::checkinKeys());
-        $this->assertSame([], Config::ackKeys());
+        $this->assertSame(Config::REPORT_KEYS, Config::checkinKeys());
+        $this->assertSame(Config::ACK_KEYS, Config::ackKeys());
         $this->assertFalse(Checkin::enabled());
         foreach ([20261201, 20261202, 20261203] as $d) {
             $this->stageDay($d);

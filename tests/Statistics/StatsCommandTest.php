@@ -248,6 +248,48 @@ class StatsCommandTest extends StatsClosedTestCase
         $this->assertStringContainsString('disabled', $out);
     }
 
+    public function testSealedExportAndAcknowledgementImportUseTheShippedKeys()
+    {
+        if (!function_exists('sodium_crypto_box_seal')) {
+            $this->markTestSkipped('ext-sodium');
+        }
+        $this->setConfig(['df.stats.checkin' => null]);   // as shipped
+        $this->stageDay(20261201);
+        $this->closeThrough(20261201, 20261201);
+        $plain = $this->dir . '/plain.json';
+        $sealed = $this->dir . '/sealed.json';
+        $this->assertSame(0, $this->stats('export', ['--from' => '2026-12-01', '--to' => '2026-12-01',
+            '--out' => $plain])[0]);
+        [$code, $out] = $this->stats('export', ['--from' => '2026-12-01', '--to' => '2026-12-01', '--sealed' => true,
+            '--out' => $sealed]);
+        $this->assertSame(0, $code, $out);
+        $env = json_decode(file_get_contents($sealed), true);
+        $this->assertSame(['kid', 'alg', 'ct'], array_keys($env));
+        $this->assertSame('df-stat-seal-2026-12', $env['kid']);
+        $this->assertSame('x25519-sealedbox', $env['alg']);
+        // the same document (generated a moment apart), sealed: plaintext length plus 48 bytes
+        $this->assertEqualsWithDelta(strlen(file_get_contents($plain)) + SODIUM_CRYPTO_BOX_SEALBYTES,
+            strlen(base64_decode($env['ct'], true)), 4);
+        $this->assertStringContainsString('only be opened by its recipient', $this->stats('verify',
+            ['--file' => $sealed])[1]);
+
+        // an acknowledgement signed by DreamFactory verifies with the shipped key; this one is for another
+        // environment, so it is not imported
+        $fx = json_decode(file_get_contents(__DIR__ . '/../fixtures/stats/ack-production-kat.json'), true);
+        [$code, $out] = $this->stats('ack', ['--line' => $fx['line']]);
+        $this->assertSame(1, $code);
+        $this->assertStringContainsString('for another environment', $out);
+        $file = $this->dir . '/ack.json';
+        file_put_contents($file, json_encode($fx['ack']));
+        [$code, $out] = $this->stats('ack', ['--file' => $file]);
+        $this->assertSame(1, $code);
+        $this->assertStringContainsString('for another environment', $out);
+        [$code, $out] = $this->stats('ack', ['--line' => str_replace('day=20000101', 'day=20000102', $fx['line'])]);
+        $this->assertSame(1, $code);
+        $this->assertStringContainsString('does not verify', $out);
+        $this->assertNull(Sql::state($this->c, 'ack:last'));
+    }
+
     public function testRebuildAndPurge()
     {
         $this->stageDay(20261201);

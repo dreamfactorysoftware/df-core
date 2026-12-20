@@ -28,8 +28,8 @@ class ConfigTest extends StatsTestCase
         $this->assertFalse(Config::checkinEnabled());
         $this->assertSame('', Config::checkinUrl());
         $this->assertSame('', Config::checkinProxy());
-        $this->assertSame([], Config::checkinKeys());
-        $this->assertSame([], Config::ackKeys());
+        $this->assertSame(Config::REPORT_KEYS, Config::checkinKeys());
+        $this->assertSame(Config::ACK_KEYS, Config::ackKeys());
     }
 
     public function testShippedConfigMatchesTheLiteralDefaults()
@@ -43,6 +43,8 @@ class ConfigTest extends StatsTestCase
         $this->assertEquals(400, $s['retention_days']);
         $this->assertFalse((bool)$s['checkin']['enabled']);
         $this->assertSame('', $s['checkin']['url']);
+        $this->assertSame(Config::REPORT_KEYS, $s['checkin']['keys']);
+        $this->assertSame(Config::ACK_KEYS, $s['checkin']['ack_keys']);
     }
 
     public function testValuesAreParsedAndBounded()

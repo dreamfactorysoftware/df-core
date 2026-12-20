@@ -446,7 +446,7 @@ class CheckinTest extends StatsClosedTestCase
             $r = Sql::withDeadline(2.5, fn() => Checkin::maybeSend($lease, $now));
             $elapsed = microtime(true) - $t0;
             $this->assertFalse($r['sent']);
-            $this->assertStringStartsWith('GuzzleHttp', $r['reason']);
+            $this->assertSame('timeout', $r['reason']);
             $this->assertLessThan(2.5 - Checkin::RESERVE + 0.3, $elapsed);
             $st = Checkin::state($this->c);
             $this->assertSame(1, $st['fails']);
@@ -456,6 +456,143 @@ class CheckinTest extends StatsClosedTestCase
             proc_terminate($proc, 9);
             proc_close($proc);
         }
+    }
+
+    /** Runs $fn with $handler as the HTTP client's handler instead of the test stand-in. */
+    private function withHandler(callable $handler, callable $fn): mixed
+    {
+        Checkin::$sender = null;
+        Checkin::$handler = $handler;
+        try {
+            return $fn();
+        } finally {
+            \DreamFactory\Core\Testing\ReportStandIn::bind();
+        }
+    }
+
+    public function testRequestOptionsAndProxies()
+    {
+        $keep = [$_SERVER, $_ENV];
+        try {
+            foreach (['HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy'] as $k) {
+                unset($_SERVER[$k], $_ENV[$k]);
+                putenv($k);
+            }
+            $o = Checkin::requestOptions(Checkin::URL, 2.0, 1.0);
+            $this->assertTrue($o['verify']);
+            $this->assertFalse($o['allow_redirects']);
+            $this->assertSame([2.0, 1.0], [$o['timeout'], $o['connect_timeout']]);
+            $this->assertSame([Checkin::class, 'checkHeaders'], $o['on_headers']);
+            $this->assertSame(Checkin::MAX_ANSWER, $o['curl'][CURLOPT_MAXFILESIZE]);
+            $this->assertArrayNotHasKey('proxy', $o);
+            // the standard variables of the environment
+            $_SERVER['HTTPS_PROXY'] = 'http://proxy.corp.example:3128';
+            $this->assertSame('http://proxy.corp.example:3128', Checkin::requestOptions(Checkin::URL, 2, 1)['proxy']);
+            unset($_SERVER['HTTPS_PROXY']);
+            putenv('all_proxy=socks5h://10.0.0.9:1080');
+            $this->assertSame('socks5h://10.0.0.9:1080', Checkin::proxyFor('updates.dreamfactory.com'));
+            putenv('all_proxy');
+            $_ENV['https_proxy'] = 'http://10.0.0.8:8080';
+            foreach (['*', 'dreamfactory.com', '.dreamfactory.com', 'localhost, *.dreamfactory.com',
+                         'updates.dreamfactory.com:443'] as $no) {
+                $_SERVER['NO_PROXY'] = $no;
+                $this->assertSame('', Checkin::proxyFor('updates.dreamfactory.com'), $no);
+            }
+            foreach (['localhost,127.0.0.1', 'factory.com', 'updates.dreamfactory.co'] as $no) {
+                $_SERVER['NO_PROXY'] = $no;
+                $this->assertSame('http://10.0.0.8:8080', Checkin::proxyFor('updates.dreamfactory.com'), $no);
+            }
+            // DF_STATS_PROXY wins and is used as given
+            $_SERVER['NO_PROXY'] = '*';
+            $this->setConfig(['df.stats.proxy' => 'http://stats-proxy.example:8080']);
+            $this->assertSame('http://stats-proxy.example:8080', Checkin::requestOptions(Checkin::URL, 2, 1)['proxy']);
+        } finally {
+            [$_SERVER, $_ENV] = $keep;
+            putenv('all_proxy');
+        }
+    }
+
+    public function testAnswersAreCheckedBeforeTheirBodyIsRead()
+    {
+        $r = fn(int $status, array $h) => new \GuzzleHttp\Psr7\Response($status, $h);
+        Checkin::checkHeaders($r(200, ['Content-Type' => 'application/json']));
+        Checkin::checkHeaders($r(200, ['Content-Type' => 'application/json; charset=utf-8', 'Content-Length' => '900']));
+        Checkin::checkHeaders($r(503, ['Content-Type' => 'text/html']));
+        foreach ([[200, ['Content-Type' => 'text/html; charset=utf-8'], 'answer_not_json'],
+                     [200, [], 'answer_not_json'],
+                     [200, ['Content-Type' => 'application/json', 'Content-Length' => '70000'], 'answer_too_large'],
+                     [503, ['Content-Length' => (string)(Checkin::MAX_ANSWER + 1)], 'answer_too_large']] as [$st, $h, $why]) {
+            try {
+                Checkin::checkHeaders($r($st, $h));
+                $this->fail(json_encode([$st, $h]));
+            } catch (\DreamFactory\Core\Statistics\CheckinError $e) {
+                $this->assertSame($why, $e->getMessage());
+            }
+        }
+    }
+
+    public function testFailuresHaveShortReasons()
+    {
+        $req = new \GuzzleHttp\Psr7\Request('POST', Checkin::URL);
+        $c = fn(int $errno, string $msg) => new \GuzzleHttp\Exception\ConnectException($msg, $req, null,
+            ['errno' => $errno]);
+        $cases = [
+            'dns'              => $c(6, 'cURL error 6: Could not resolve host: updates.dreamfactory.com'),
+            'dns_timeout'      => $c(28, 'cURL error 28: Resolving timed out after 1000 milliseconds'),
+            'connect_timeout'  => $c(28, 'cURL error 28: Connection timed out after 1001 milliseconds'),
+            'timeout'          => $c(28, 'cURL error 28: Operation timed out after 2000 milliseconds with 0 bytes'),
+            'connect'          => $c(7, 'cURL error 7: Failed to connect to updates.dreamfactory.com port 443'),
+            'reset'            => $c(56, 'cURL error 56: Recv failure: Connection reset by peer'),
+            'empty_reply'      => $c(52, 'cURL error 52: Empty reply from server'),
+            'tls'              => $c(60, 'cURL error 60: SSL certificate problem: self-signed certificate'),
+            'proxy_dns'        => $c(5, 'cURL error 5: Could not resolve proxy: proxy.corp.example'),
+            'answer_too_large' => $c(63, 'cURL error 63: Maximum file size exceeded'),
+            'network'          => $c(1, 'cURL error 1: Unsupported protocol'),
+        ];
+        foreach ($cases as $reason => $e) {
+            $this->assertSame($reason, Checkin::reason($e), $reason);
+        }
+        $headers = new \GuzzleHttp\Exception\RequestException('An error was encountered during the on_headers event',
+            $req, null, new \DreamFactory\Core\Statistics\CheckinError('answer_not_json'));
+        $this->assertSame('answer_not_json', Checkin::reason($headers));
+        $this->assertSame('RuntimeException', Checkin::reason(new \RuntimeException('x')));
+    }
+
+    public function testASignInPageOrARedirectFailsAndIsLoggedOncePerAttempt()
+    {
+        $lease = $this->closedThenEnabled([20261201], fn(string $plain) => [200, '']);
+        $logged = [];
+        \DreamFactory\Core\Statistics\Guard::$logger = function (string $m) use (&$logged) {
+            $logged[] = $m;
+        };
+        $mock = new \GuzzleHttp\Handler\MockHandler([
+            new \GuzzleHttp\Psr7\Response(200, ['Content-Type' => 'text/html'], '<html>Sign in to the network</html>'),
+            new \GuzzleHttp\Psr7\Response(302, ['Location' => 'http://portal.example/login']),
+        ]);
+        $now = time();
+        $r = $this->withHandler($mock, fn() => Checkin::send($lease, $now));
+        $this->assertSame(['sent' => false, 'reason' => 'answer_not_json'], $r);
+        $st = Checkin::state($this->c);
+        $this->assertSame($now + Checkin::BACKOFF_MIN, $st['backoff_until']);
+        $this->assertCount(1, $logged);
+        $this->assertStringContainsString('could not be sent to DreamFactory (answer_not_json)', $logged[0]);
+        $this->assertStringContainsString('df:stats export --sealed', $logged[0]);
+        // not followed: a redirect is a failure of its own
+        $r = $this->withHandler($mock, fn() => Checkin::send($lease, $now + Checkin::BACKOFF_MIN + 1));
+        $this->assertSame('http_302', $r['reason']);
+        $this->assertSame(0, $mock->count());
+        $this->assertCount(2, $logged);
+        $this->assertStringContainsString('(http_302)', $logged[1]);
+    }
+
+    public function testAdministratorReadsNeverWaitForTheReport()
+    {
+        $this->closedThenEnabled([20261201], fn(string $plain) => [200, $this->ack($plain)])->release(time());
+        \DreamFactory\Core\Statistics\Statistics::refresh(2000);
+        $this->assertSame([], $this->calls);
+        // the next rollup of another kind sends it
+        $this->assertNotNull(Rollup::maybeRun(Budget::unlimited(), ['force' => true]));
+        $this->assertCount(1, $this->calls);
     }
 
     public function testTooLittleTimeLeftSendsAndStoresNothing()

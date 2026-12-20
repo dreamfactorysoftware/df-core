@@ -48,6 +48,8 @@ final class Checkin
     /** Plaintext bytes per request (about, at least one day), and in runs with a time limit. */
     public const PAGE_BYTES = 4194304;
     public const PAGE_BYTES_LIMITED = 524288;
+    /** Largest answer read, in bytes (an acknowledgement is well under 1 KB). */
+    public const MAX_ANSWER = 65536;
     /** Seconds a run with a time limit keeps after the request, to check the answer and store the outcome. */
     public const RESERVE = 1.0;
     /** Shortest request a run with a time limit starts, in seconds; building the page needs START_LEFT first. */
@@ -70,7 +72,7 @@ final class Checkin
      */
     public static mixed $handler = null;
 
-    /** Seconds the HTTP request may take (admin reads use 5; a run with a time limit gives it at most the time left). */
+    /** Seconds the HTTP request may take (a run with a time limit gives it at most the time left). */
     public static int $timeout = 20;
 
     /** Page sizes in use (PAGE_BYTES, PAGE_BYTES_LIMITED; tests lower them). */
@@ -306,9 +308,14 @@ final class Checkin
             $fails = Dims::int($st['fails'] ?? 0) + 1;
             $st['fails'] = $fails;
             $st['backoff_until'] = $now + min(self::BACKOFF_MAX, self::BACKOFF_MIN * (2 ** min(10, $fails - 1)));
-            $st['last_error'] = $e instanceof CheckinError ? $e->getMessage() : substr(get_class($e), 0, 64);
+            $st['last_error'] = self::reason($e);
             $st['last_error_at'] = $now;
             self::saveState($lease, $st, $now);
+            // at most one line per attempt, and attempts are an hour to a day apart
+            Guard::log('report-' . $st['last_error'], 'Request statistics: the licence report could not be sent to ' .
+                'DreamFactory (' . $st['last_error'] . '); next attempt after ' .
+                gmdate('Y-m-d H:i:s', $st['backoff_until']) . 'Z. It stays on this server. ' . self::OFFLINE_HINT .
+                ' Requests are not affected.', $now);
 
             return ['sent' => false, 'reason' => $st['last_error']];
         }
@@ -362,10 +369,7 @@ final class Checkin
     /** @return array [status, body] */
     private static function post(string $url, string $body, array $headers, float $timeout, float $connect): array
     {
-        $opts = ['verify' => true, 'connect_timeout' => $connect, 'timeout' => $timeout];
-        if (($proxy = Config::checkinProxy()) !== '') {
-            $opts['proxy'] = $proxy;
-        }
+        $opts = self::requestOptions($url, $timeout, $connect);
         if (self::$sender !== null) {
             return (self::$sender)($url, $body, $headers, $opts);
         }
@@ -374,6 +378,131 @@ final class Checkin
         $r = $client->request('POST', $url, $opts + ['headers' => $headers, 'body' => $body, 'http_errors' => false]);
 
         return [$r->getStatusCode(), (string)$r->getBody()];
+    }
+
+    /**
+     * Options of the HTTP request: certificate checks on, the given time limits, no redirects (the destination is
+     * fixed; a redirect is answered as a failure), at most MAX_ANSWER bytes of answer, an answer 200 only as JSON
+     * (anything else, such as a sign-in page of a network that intercepts requests, fails at once), and the proxy
+     * (see proxyFor()).
+     */
+    public static function requestOptions(string $url, float $timeout, float $connect): array
+    {
+        $opts = [
+            'verify'          => true,
+            'connect_timeout' => $connect,
+            'timeout'         => $timeout,
+            'allow_redirects' => false,
+            'on_headers'      => [self::class, 'checkHeaders'],
+        ];
+        if (defined('CURLOPT_MAXFILESIZE')) {
+            $opts['curl'] = [CURLOPT_MAXFILESIZE => self::MAX_ANSWER];
+        }
+        $proxy = self::proxyFor((string)parse_url($url, PHP_URL_HOST));
+        if ($proxy !== null) {
+            $opts['proxy'] = $proxy;
+        }
+
+        return $opts;
+    }
+
+    /** Refuses an answer before its body is read: too large, or a 200 that is not JSON. */
+    public static function checkHeaders(\Psr\Http\Message\ResponseInterface $r): void
+    {
+        $len = $r->getHeaderLine('Content-Length');
+        if ($len !== '' && ctype_digit($len) && (int)$len > self::MAX_ANSWER) {
+            throw new CheckinError('answer_too_large');
+        }
+        if ($r->getStatusCode() === 200 &&
+            !preg_match('#^application/(?:[a-z0-9.+-]*\+)?json\b#i', $r->getHeaderLine('Content-Type'))) {
+            throw new CheckinError('answer_not_json');
+        }
+    }
+
+    /**
+     * The proxy for a request to $host: DF_STATS_PROXY when set; else HTTPS_PROXY, https_proxy, ALL_PROXY or all_proxy
+     * from the environment of this process (or .env), or '' (none) when $host matches NO_PROXY / no_proxy; null when
+     * nothing is set (the HTTP client then connects directly).
+     */
+    public static function proxyFor(string $host): ?string
+    {
+        $proxy = Config::checkinProxy();
+        if ($proxy !== '') {
+            return $proxy;
+        }
+        foreach (['HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy'] as $k) {
+            if (($proxy = self::env($k)) !== '') {
+                break;
+            }
+        }
+        if ($proxy === '') {
+            return null;
+        }
+        $no = self::env('NO_PROXY');
+        $no = $no !== '' ? $no : self::env('no_proxy');
+
+        return ($no !== '' && self::noProxy($host, $no)) ? '' : $proxy;
+    }
+
+    /** True when $host matches a NO_PROXY list (comma or space separated; * matches every host). */
+    public static function noProxy(string $host, string $list): bool
+    {
+        $host = strtolower(trim($host, '[]'));
+        foreach (preg_split('/[\s,]+/', strtolower($list), -1, PREG_SPLIT_NO_EMPTY) as $entry) {
+            $entry = ltrim(preg_replace('/:\d+$/', '', $entry), '.');
+            if ($entry === '*' || $entry === $host || ($entry !== '' && str_ends_with($host, '.' . ltrim($entry, '*.')))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** An environment value of this process ($_SERVER, $_ENV, getenv), '' when unset. */
+    private static function env(string $name): string
+    {
+        foreach ([$_SERVER[$name] ?? null, $_ENV[$name] ?? null] as $v) {
+            if (is_string($v) && trim($v) !== '') {
+                return trim($v);
+            }
+        }
+        $v = getenv($name);
+
+        return is_string($v) ? trim($v) : '';
+    }
+
+    /**
+     * Short reason of a failed request: dns, dns_timeout, connect, connect_timeout, timeout, reset, empty_reply, tls,
+     * proxy, proxy_dns, answer_too_large, answer_not_json, network; a CheckinError's code; else the error's class.
+     */
+    public static function reason(\Throwable $e): string
+    {
+        for ($x = $e; $x !== null; $x = $x->getPrevious()) {
+            if ($x instanceof CheckinError) {
+                return $x->getMessage();
+            }
+        }
+        if (!($e instanceof \GuzzleHttp\Exception\TransferException)) {
+            return substr((new \ReflectionClass($e))->getShortName(), 0, 64);
+        }
+        $ctx = method_exists($e, 'getHandlerContext') ? (array)$e->getHandlerContext() : [];
+        $errno = (int)($ctx['errno'] ?? 0);
+        $msg = strtolower($e->getMessage());
+
+        return match (true) {
+            $errno === 6                                         => 'dns',
+            $errno === 5                                         => 'proxy_dns',
+            $errno === 7                                         => 'connect',
+            $errno === 28 && str_contains($msg, 'resolving')    => 'dns_timeout',
+            $errno === 28 && str_contains($msg, 'connect')      => 'connect_timeout',
+            $errno === 28                                        => 'timeout',
+            in_array($errno, [52], true)                         => 'empty_reply',
+            in_array($errno, [55, 56], true)                     => 'reset',
+            in_array($errno, [35, 51, 53, 54, 58, 59, 60, 64, 66, 77, 80, 82, 83, 90, 91], true) => 'tls',
+            in_array($errno, [97], true)                         => 'proxy',
+            $errno === 63                                        => 'answer_too_large',
+            default                                              => 'network',
+        };
     }
 
     /**

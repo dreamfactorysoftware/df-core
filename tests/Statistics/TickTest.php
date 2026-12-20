@@ -176,10 +176,52 @@ class TickTest extends StatsDbTestCase
         }
         Flusher::onSegmentCreated($this->nodeDir(), gmdate('YmdHi') . '.seg', $now);
         $this->assertSame(Flusher::MIN_CLOSED, $this->sum('stat_hour', 'n'));
+        // never: nothing on the request, a tick instead (so storing and the licence report still happen)
         $this->setConfig(['df.stats.inline_flush' => 'never']);
+        $sent = 0;
+        $_SERVER['SERVER_ADDR'] = '127.0.0.1';
+        $_SERVER['SERVER_PORT'] = '80';
+        Tick::$sender = function () use (&$sent) {
+            $sent++;
+        };
         $t = $now - 7200;
         $this->segment($t, $this->line(['ts' => $t]));
         Flusher::onSegmentCreated($this->nodeDir(), gmdate('YmdHi') . '.seg', $now);
         $this->assertSame(Flusher::MIN_CLOSED, $this->rows('stat_segment'));
+        $this->assertSame(1, $sent);
+    }
+
+    public function testAlwaysWithoutEarlyFinishStoresOnTheRequestAndLeavesTheRollupToATick()
+    {
+        Flusher::$early = false;
+        $this->setConfig(['df.stats.inline_flush' => 'always']);
+        $now = time();
+        for ($i = 0; $i < Flusher::MIN_CLOSED; $i++) {
+            $t = $now - 3600 - $i * SegmentWriter::period();
+            $this->segment($t, $this->line(['ts' => $t]));
+        }
+        $sent = 0;
+        $_SERVER['SERVER_ADDR'] = '127.0.0.1';
+        $_SERVER['SERVER_PORT'] = '80';
+        Tick::$sender = function () use (&$sent) {
+            $sent++;
+        };
+        Flusher::onSegmentCreated($this->nodeDir(), gmdate('YmdHi') . '.seg', $now);
+        // stored here; the rollup (which sends the licence report) is the tick's
+        $this->assertSame(Flusher::MIN_CLOSED, $this->rows('stat_segment'));
+        $this->assertSame(1, $sent);
+        $this->assertSame(0, $this->rows('stat_hour'));
+        // no tick address (an HTTPS-only binding): the rollup runs here, without the licence report
+        unset($_SERVER['SERVER_ADDR']);
+        $_SERVER['HTTPS'] = 'on';
+        try {
+            $t = $now - 7200;
+            $this->segment($t, $this->line(['ts' => $t]));
+            Flusher::onSegmentCreated($this->nodeDir(), gmdate('YmdHi') . '.seg', $now);
+        } finally {
+            unset($_SERVER['HTTPS']);
+        }
+        $this->assertSame(1, $sent);
+        $this->assertSame(Flusher::MIN_CLOSED + 1, $this->sum('stat_hour', 'n'));
     }
 }

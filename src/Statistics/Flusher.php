@@ -1389,17 +1389,17 @@ final class Flusher
      * On php-fpm and LiteSpeed, once the response has been sent: store closed segments and run the rollup, each with a
      * small budget, behind the node's run lock and backoff, with bounded database waits (see Sql). Elsewhere (IIS
      * php-cgi, Apache mod_php, the PHP built-in server) the client would wait for that work, so only a loopback tick
-     * is sent; the tick request, the scheduled task, df:stats and administrator reads store the segments. A request
+     * is sent; the tick request, the scheduled task, df:stats and administrator reads store the segments. With
+     * DF_STATS_INLINE_FLUSH=never a tick is sent on every server API; with always the segments are stored here on every
+     * server API, and where the client still waits the rollup and the licence report are left to a tick. A request
      * whose response was not sent the usual way (it ended with exit) does nothing.
      */
     public static function onSegmentCreated(string $dir, string $file, int $now, bool $responseSent = true): void
     {
         try {
             $mode = Config::inlineFlush();
-            if ($mode === 'never') {
-                return;
-            }
-            if (!(self::$early ?? NodeIdentity::finishesEarly()) && $mode !== 'always') {
+            $early = self::$early ?? NodeIdentity::finishesEarly();
+            if ($mode === 'never' || (!$early && $mode !== 'always')) {
                 Tick::spawn(substr($file, 0, 12));
 
                 return;
@@ -1415,12 +1415,19 @@ final class Flusher
             }
             // the budgets are checked between steps; the deadline also stops a slow database from adding up many
             // quick statements, so the worker is free again after a few seconds whatever the database does
-            Sql::withDeadline(Sql::WEB_RUN_SECONDS, function () use ($now, $dir) {
+            Sql::withDeadline(Sql::WEB_RUN_SECONDS, function () use ($now, $dir, $file, $early) {
                 $rep = self::run(new Budget(500, 2097152), ['now' => $now]);
-                if ($rep['stopped'] === null || $rep['stopped'] === 'budget' || $rep['stopped'] === 'staging_full') {
-                    // the node directory keeps the next due time, so most minutes need no database connection
-                    Rollup::maybeRun(new Budget(2000), ['now' => $now, 'hint_dir' => $dir, 'inline' => true]);
+                if ($rep['stopped'] !== null && $rep['stopped'] !== 'budget' && $rep['stopped'] !== 'staging_full') {
+                    return;
                 }
+                // a client still waits here (always, without early finish): the rollup and the licence report go to
+                // the tick request, or, when no tick can be sent, the rollup runs here without the report
+                if (!$early && Tick::spawn(substr($file, 0, 12))) {
+                    return;
+                }
+                // the node directory keeps the next due time, so most minutes need no database connection
+                Rollup::maybeRun(new Budget(2000), ['now' => $now, 'hint_dir' => $dir, 'inline' => true,
+                    'no_send' => !$early]);
             });
         } catch (\Throwable $e) {
             Guard::caught('inline', $e);

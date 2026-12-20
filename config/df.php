@@ -106,9 +106,10 @@ return [
         'journal'           => env('DF_STATS_JOURNAL', true),
         // Journal directory. Empty means storage/framework/stats-journal. Keep it outside every file service root.
         'journal_path'      => env('DF_STATS_JOURNAL_PATH', ''),
-        // When buffered records are moved into the database from a web request: auto, always or never. With never,
-        // only the scheduler (df:stats rollup --scheduled), the loopback tick, an administrator's statistics read or
-        // a df:stats command store them, and nothing else enforces segment_cap_mb. Installs that cache routes need
+        // When buffered records are moved into the database by the web request that starts a new buffer file: auto
+        // (after the response on php-fpm, else by a short request to the server itself, the tick), always (in that
+        // request on every server API) or never (always by the tick). The scheduler (df:stats rollup --scheduled), an
+        // administrator's statistics read and df:stats commands store them too. Installs that cache routes need
         // route:cache (or route:clear) after an upgrade for the tick route to exist.
         'inline_flush'      => env('DF_STATS_INLINE_FLUSH', 'auto'),
         // Origin (scheme://host[:port]) DreamFactory uses to call itself, for example http://127.0.0.1.

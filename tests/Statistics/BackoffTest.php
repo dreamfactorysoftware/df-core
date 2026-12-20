@@ -183,6 +183,25 @@ class BackoffTest extends StatsDbTestCase
         $this->assertNotEmpty(glob($this->nodeDir() . '/*.{seg,ing}', GLOB_BRACE));
     }
 
+    public function testAdministratorReadOnASlowDatabaseStopsStoringAtItsDeadline()
+    {
+        $now = time();
+        for ($i = 0; $i < 3 * Flusher::MIN_CLOSED; $i++) {
+            $t = $now - 3600 - $i * SegmentWriter::period();
+            $this->segment($t, $this->line(['ts' => $t]));
+        }
+        // every statement takes 150 ms: the budgets (checked between steps) alone would let many add up
+        $this->c->beforeExecuting(function () {
+            usleep(150000);
+        });
+        $t = microtime(true);
+        Statistics::refresh(2000);
+        $this->assertLessThan(3.5, microtime(true) - $t);
+        $this->assertSame('db_busy', Backoff::active('db')['reason']);
+        $this->assertSame(0.0, Sql::$deadline);
+        $this->assertNotEmpty(glob($this->nodeDir() . '/*.{seg,ing}', GLOB_BRACE));
+    }
+
     public function testDeadlineStopsStatementsOnlyInsideTheRun()
     {
         $c = Sql::connection();

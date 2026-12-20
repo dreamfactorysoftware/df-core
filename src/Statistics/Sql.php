@@ -19,6 +19,9 @@ use Illuminate\Support\Facades\DB;
  *   query timeout);
  * - locks: LOCK_WAIT_MS (row locks, and on MySQL/MariaDB also table, metadata and global read locks; SQLite: busy
  *   timeout of this connection only).
+ * Inside a run with a deadline (withDeadline()) these limits come from the time left instead: every wait of the run
+ * ends by the deadline plus DEADLINE_GRACE (see runLimits()), and no connection or statement starts when its limit
+ * would not end by then.
  */
 final class Sql
 {
@@ -57,8 +60,25 @@ final class Sql
     /** Seconds a run started from a web request (after its response, or the loopback tick) may take in all. */
     public const WEB_RUN_SECONDS = 3.0;
 
+    /**
+     * Seconds after the deadline by which every wait of a run has ended: a statement started before the deadline has
+     * a limit that ends by then, and one whose limit would end later does not start.
+     */
+    public const DEADLINE_GRACE = 0.5;
+
+    /** Shortest statement limit in seconds for drivers that take fractions (PostgreSQL, SQLite). */
+    public const MIN_STATEMENT = 0.5;
+
     /** @var \WeakMap<Connection,bool>|null connections that check the deadline */
     private static ?\WeakMap $checked = null;
+
+    /**
+     * Statement limit in force on each connection opened by connection(): ['limit' => seconds, 'fixed' => true when
+     * it cannot be changed after connecting (the MySQL/MariaDB client read timeout)].
+     *
+     * @var \WeakMap<Connection,array>|null
+     */
+    private static ?\WeakMap $limits = null;
 
     private static bool $configured = false;
 
@@ -77,18 +97,34 @@ final class Sql
             return self::checkDeadline(DB::connection(self::$fixed));
         }
         if (self::$configured) {
-            return self::checkDeadline(DB::connection(self::CONNECTION));
+            $c = DB::connection(self::CONNECTION);
+            $l = self::$limits[$c] ?? null;
+            $end = self::end();
+            // opened with a limit that cannot be lowered and does not end within this run: connect again
+            if ($l === null || !$l['fixed'] || $end === null || microtime(true) + $l['limit'] <= $end) {
+                return self::checkDeadline($c);
+            }
+            self::purge();
         }
         $default = (string)config('database.default');
         $cfg = config('database.connections.' . $default);
         if (!is_array($cfg)) {
             throw new \RuntimeException('No default database connection is configured.');
         }
+        $plan = self::runLimits((string)($cfg['driver'] ?? ''));
+        if ($plan === null) {
+            throw new DeadlineReached('Too little time is left in the statistics run to connect; it continues with ' .
+                'a later run.');
+        }
         try {
             DB::purge(self::CONNECTION);
         } catch (\Throwable $e) {
         }
-        config(['database.connections.' . self::CONNECTION => self::prepare($cfg)]);
+        $cfg = self::prepare($cfg);
+        if (self::$deadline > 0) {
+            $cfg = self::withConnectTimeout($cfg, $plan['connect']);
+        }
+        config(['database.connections.' . self::CONNECTION => $cfg]);
         self::$configured = true;
         try {
             $c = DB::connection(self::CONNECTION);
@@ -98,8 +134,15 @@ final class Sql
                     'within a run.');
             });
             self::checkDeadline($c);
-            self::open($c);
-            self::setLimits($c);
+            $fixed = in_array($c->getDriverName(), ['mysql', 'mariadb'], true);
+            self::open($c, $fixed ? (int)$plan['statement'] : self::timeout());
+            if (!$fixed) {
+                // the time spent connecting is not available to statements
+                $plan = self::runLimits($c->getDriverName()) ?? $plan;
+            }
+            self::$limits ??= new \WeakMap();
+            self::$limits[$c] = ['limit' => $plan['statement'], 'fixed' => $fixed];
+            self::setLimits($c, $plan['statement']);
 
             return $c;
         } catch (\Throwable $e) {
@@ -116,6 +159,82 @@ final class Sql
         }
 
         return PHP_SAPI === 'cli' ? self::TIMEOUT_CONSOLE : self::TIMEOUT_WEB;
+    }
+
+    /** End of every wait of the current run (deadline + DEADLINE_GRACE, microtime), or null outside a run. */
+    public static function end(): ?float
+    {
+        return self::$deadline > 0 ? self::$deadline + self::DEADLINE_GRACE : null;
+    }
+
+    /**
+     * Limits for a connection opened now with $driver: ['connect' => whole seconds, 'statement' => seconds]. Outside
+     * a run with a deadline: CONNECT_TIMEOUT and timeout(). Inside one, from the time left until end(): the first
+     * statement limit is half of it (see fit()), the connect timeout a quarter (whole seconds, at least 1). Null when
+     * the deadline has passed, when no statement limit fits, or when less than the shortest possible connect is left:
+     * 2 s on MySQL/MariaDB (the framework tries a connection lost during the handshake once more, each attempt
+     * waiting up to the 1 s read timeout) and PostgreSQL (libpq's shortest connect timeout), 1 s on SQL Server.
+     */
+    public static function runLimits(string $driver, ?float $now = null): ?array
+    {
+        $end = self::end();
+        if ($end === null) {
+            return ['connect' => self::CONNECT_TIMEOUT, 'statement' => self::cap($driver)];
+        }
+        $now ??= microtime(true);
+        if ($now > self::$deadline) {
+            return null;
+        }
+        $statement = self::fit($driver, $end - $now);
+        if ($statement === null) {
+            return null;
+        }
+        $least = match ($driver) {
+            'mysql', 'mariadb' => 2 * $statement,
+            'pgsql' => 2.0,
+            'sqlsrv' => 1.0,
+            default => 0.0,
+        };
+        if ($end - $now < $least) {
+            return null;
+        }
+        $connect = max(1, min(self::CONNECT_TIMEOUT, (int)floor(($end - $now) / 4)));
+
+        return ['connect' => $connect, 'statement' => $statement];
+    }
+
+    /**
+     * Statement limit for a statement that may run for at most $left seconds: half of it (so a later statement
+     * still fits after it), at most cap(), in whole seconds where the driver only takes whole seconds; null when
+     * even the shortest limit would not end in time.
+     */
+    public static function fit(string $driver, float $left): ?float
+    {
+        $cap = (float)self::cap($driver);
+        if (in_array($driver, ['mysql', 'mariadb', 'sqlsrv'], true)) {
+            if ($left < 1.0) {
+                return null;
+            }
+
+            return (float)max(1, min((int)$cap, (int)floor($left / 2)));
+        }
+        if ($left < self::MIN_STATEMENT) {
+            return null;
+        }
+
+        return round(max(self::MIN_STATEMENT, min($cap, $left / 2)), 3);
+    }
+
+    /** Longest statement limit of $driver: timeout(); SQLite (the busy timeout): LOCK_WAIT_MS. */
+    private static function cap(string $driver): float
+    {
+        return $driver === 'sqlite' ? self::LOCK_WAIT_MS / 1000 : (float)self::timeout();
+    }
+
+    /** Statement limit in force on $c (seconds), when connection() opened it. */
+    public static function limitOf(Connection $c): ?float
+    {
+        return isset(self::$limits[$c]) ? (float)self::$limits[$c]['limit'] : null;
     }
 
     /** Runs $fn with no statistics statement started more than $seconds from now (see $deadline). */
@@ -136,15 +255,60 @@ final class Sql
         self::$checked ??= new \WeakMap();
         if (!isset(self::$checked[$c])) {
             self::$checked[$c] = true;
-            $c->beforeExecuting(function () {
-                if (self::$deadline > 0 && microtime(true) > self::$deadline) {
-                    throw new DeadlineReached('The statistics run reached its time limit; it continues with a ' .
-                        'later run.');
+            $c->beforeExecuting(function ($query, $bindings, $conn) {
+                if (self::$deadline > 0) {
+                    self::beforeStatement($conn);
                 }
             });
         }
 
         return $c;
+    }
+
+    /**
+     * Inside a run with a deadline: refuses a statement after the deadline, and one whose limit would end after end();
+     * lowers the limit first where the driver allows it (PostgreSQL statement and lock timeout, SQL Server query
+     * timeout, SQLite busy timeout).
+     */
+    private static function beforeStatement(Connection $c): void
+    {
+        $now = microtime(true);
+        if ($now > self::$deadline) {
+            throw new DeadlineReached('The statistics run reached its time limit; it continues with a later run.');
+        }
+        $l = self::$limits[$c] ?? null;
+        $end = self::end();
+        if ($l === null || $end === null || $now + $l['limit'] <= $end) {
+            return;
+        }
+        $new = $l['fixed'] ? null : self::fit($c->getDriverName(), $end - $now);
+        if ($new === null) {
+            throw new DeadlineReached('Too little time is left in the statistics run for another statement; it ' .
+                'continues with a later run.');
+        }
+        self::$limits[$c] = ['limit' => $new, 'fixed' => false];
+        self::applyStatementLimit($c, $new);
+    }
+
+    /** Sets the statement limit of an open connection directly on PDO (no statement events). */
+    private static function applyStatementLimit(Connection $c, float $seconds): void
+    {
+        $ms = max(1, (int)round($seconds * 1000));
+        $pdo = $c->getPdo();
+        switch ($c->getDriverName()) {
+            case 'pgsql':
+                $pdo->exec("SET statement_timeout = '" . $ms . "ms'; SET lock_timeout = '" .
+                    min(self::LOCK_WAIT_MS, $ms) . "ms'");
+                break;
+            case 'sqlsrv':
+                if (defined('PDO::SQLSRV_ATTR_QUERY_TIMEOUT')) {
+                    $pdo->setAttribute(constant('PDO::SQLSRV_ATTR_QUERY_TIMEOUT'), max(1, (int)$seconds));
+                }
+                break;
+            case 'sqlite':
+                $pdo->exec('PRAGMA busy_timeout = ' . min(self::LOCK_WAIT_MS, $ms));
+                break;
+        }
     }
 
     /** Runs $fn with connections opened inside it using a statement timeout of $seconds. */
@@ -181,19 +345,19 @@ final class Sql
 
     /**
      * Connection settings with a short connect timeout (CONNECT_TIMEOUT seconds) unless one is configured, so an
-     * unreachable database holds a statistics run for seconds rather than the driver default.
+     * unreachable database holds a statistics run for seconds rather than the driver default. With $max (inside a run
+     * with a deadline) the timeout is at most $max seconds, a configured one included.
      */
-    public static function withConnectTimeout(array $cfg): array
+    public static function withConnectTimeout(array $cfg, ?int $max = null): array
     {
         $driver = (string)($cfg['driver'] ?? '');
+        $limit = fn($v) => $max === null ? $v : min(max(1, (int)$v), $max);
         if (in_array($driver, ['mysql', 'mariadb', 'pgsql'], true)) {
             $opts = is_array($cfg['options'] ?? null) ? $cfg['options'] : [];
-            if (!array_key_exists(\PDO::ATTR_TIMEOUT, $opts)) {
-                $opts[\PDO::ATTR_TIMEOUT] = self::CONNECT_TIMEOUT;
-            }
+            $opts[\PDO::ATTR_TIMEOUT] = $limit($opts[\PDO::ATTR_TIMEOUT] ?? self::CONNECT_TIMEOUT);
             $cfg['options'] = $opts;
-        } elseif ($driver === 'sqlsrv' && !isset($cfg['login_timeout'])) {
-            $cfg['login_timeout'] = self::CONNECT_TIMEOUT;
+        } elseif ($driver === 'sqlsrv') {
+            $cfg['login_timeout'] = $limit($cfg['login_timeout'] ?? self::CONNECT_TIMEOUT);
         }
 
         return $cfg;
@@ -201,16 +365,16 @@ final class Sql
 
     /**
      * Connects now. On MySQL/MariaDB the client read timeout (mysqlnd.net_read_timeout, read when connecting) is set to
-     * timeout() for this connection only and restored right after, so neither the handshake nor a later answer can
-     * hold the process longer.
+     * $readTimeout seconds for this connection only and restored right after, so neither the handshake nor a later
+     * answer can hold the process longer.
      */
-    private static function open(Connection $c): void
+    private static function open(Connection $c, int $readTimeout): void
     {
         $prev = false;
         if (in_array($c->getDriverName(), ['mysql', 'mariadb'], true) && function_exists('ini_get')) {
             $prev = @ini_get('mysqlnd.net_read_timeout');
             if ($prev !== false) {
-                @ini_set('mysqlnd.net_read_timeout', (string)self::timeout());
+                @ini_set('mysqlnd.net_read_timeout', (string)max(1, $readTimeout));
             }
         }
         try {
@@ -238,12 +402,17 @@ final class Sql
         self::$configured = false;
     }
 
-    /** Session limits of the dedicated connection (see the class description). A refused setting keeps the default. */
-    public static function setLimits(Connection $c): void
+    /**
+     * Session limits of the dedicated connection (see the class description): statements $statement seconds (default
+     * timeout()), lock waits LOCK_WAIT_MS or less when $statement is shorter. A refused setting keeps the default.
+     */
+    public static function setLimits(Connection $c, ?float $statement = null): void
     {
-        $ms = self::LOCK_WAIT_MS;
+        $statement ??= (float)self::timeout();
+        $stmtMs = max(1, (int)round($statement * 1000));
+        $ms = min(self::LOCK_WAIT_MS, $stmtMs);
         $sec = max(1, intdiv($ms, 1000));
-        $stmt = self::timeout();
+        $stmt = max(1, (int)$statement);
         $try = function (string $sql) use ($c): bool {
             try {
                 $c->statement($sql);
@@ -265,11 +434,11 @@ final class Sql
                 } catch (\Throwable $e) {
                 }
                 $try($maria ? 'SET SESSION max_statement_time = ' . $stmt :
-                    'SET SESSION max_execution_time = ' . ($stmt * 1000));
+                    'SET SESSION max_execution_time = ' . $stmtMs);
                 break;
             case 'pgsql':
                 $try("SET lock_timeout = '" . $ms . "ms'");
-                $try("SET statement_timeout = '" . ($stmt * 1000) . "ms'");
+                $try("SET statement_timeout = '" . $stmtMs . "ms'");
                 break;
             case 'sqlsrv':
                 $try('SET LOCK_TIMEOUT ' . $ms);

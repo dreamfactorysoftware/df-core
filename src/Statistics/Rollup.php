@@ -90,7 +90,7 @@ final class Rollup
             try {
                 $c = Sql::connection();
             } catch (\Throwable $e) {
-                Backoff::failed('db', 'db_unavailable', $e, $now);
+                Backoff::failed('db', $e instanceof DeadlineReached ? 'db_busy' : 'db_unavailable', $e, $now);
 
                 return null;
             }

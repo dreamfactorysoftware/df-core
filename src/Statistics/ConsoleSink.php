@@ -22,8 +22,8 @@ final class ConsoleSink
 
     /**
      * Seconds after which a console write starts no further statement (see Sql::withDeadline()): a scheduled task or
-     * a queued job is held at most this long plus one statement already running; the lines are counted as dropped and
-     * the node pauses its database work.
+     * a queued job is held at most this long plus Sql::DEADLINE_GRACE (the connect and statement limits come from the
+     * time left); the lines are counted as dropped and the node pauses its database work.
      */
     public const RUN_SECONDS = 3.0;
 

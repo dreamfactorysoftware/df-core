@@ -172,7 +172,7 @@ final class Flusher
         try {
             $c = Sql::connection();
         } catch (\Throwable $e) {
-            $rep['stopped'] = 'db_unavailable';
+            $rep['stopped'] = $e instanceof DeadlineReached ? 'db_busy' : 'db_unavailable';
             $rep['exception'] = $e;
 
             return $rep;

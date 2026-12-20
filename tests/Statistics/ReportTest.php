@@ -5,6 +5,7 @@ namespace DreamFactory\Core\Tests\Statistics;
 require_once __DIR__ . '/StatsClosedTestCase.php';
 
 use DreamFactory\Core\Statistics\Canonical;
+use DreamFactory\Core\Statistics\Config;
 use DreamFactory\Core\Statistics\DayFacts;
 use DreamFactory\Core\Statistics\Lease;
 use DreamFactory\Core\Statistics\Report;
@@ -260,8 +261,7 @@ class ReportTest extends StatsClosedTestCase
         }
         $this->fixtureDay();
         $kp = sodium_crypto_sign_keypair();
-        $this->setConfig(['df.stats.checkin.ack_keys' => ['df-ack-test' =>
-            base64_encode(sodium_crypto_sign_publickey($kp))]]);
+        Config::$testAckKeys = ['df-ack-test' => base64_encode(sodium_crypto_sign_publickey($kp))];
         $env = (string)Sql::state($this->c, 'env_id');
         $head = (string)$this->c->table('stat_chain')->where('day', self::DAY)->value('head');
         $msg = 'DF-STAT-ACK v1 env=' . $env . ' day=' . self::DAY . ' head=' . $head . ' kid=df-ack-test';
@@ -276,8 +276,8 @@ class ReportTest extends StatsClosedTestCase
         $a = ['env_id' => $env, 'ack_day' => self::DAY, 'ack_head' => $head, 'kid' => 'df-ack-test'];
         $a['sig'] = base64_encode(sodium_crypto_sign_detached(Canonical::encode($a), sodium_crypto_sign_secretkey($kp)));
         $this->assertNotNull(Verifier::verifyAck($a));
-        // no keys configured (the default): nothing verifies
-        $this->setConfig(['df.stats.checkin.ack_keys' => []]);
+        // with DreamFactory's shipped keys a line signed by another key does not verify
+        Config::resetKeys();
         $this->assertNull(Verifier::verifyAck($line));
     }
 }

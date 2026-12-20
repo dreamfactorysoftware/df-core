@@ -117,16 +117,8 @@ return [
         'segment_cap_mb'    => env('DF_STATS_SEGMENT_CAP_MB', 64),
         // Days the daily records are kept (minimum 400).
         'retention_days'    => env('DF_STATS_RETENTION_DAYS', 400),
-        // Licence report submission. Disabled; no destination is configured in this release.
-        'checkin'           => [
-            'enabled'  => env('DF_STATS_CHECKIN', false),
-            'url'      => env('DF_STATS_CHECKIN_URL', ''),
-            'proxy'    => env('DF_STATS_PROXY', ''),
-            // DreamFactory's public keys (key id => base64). A report (submitted, or written by df:stats export
-            // --sealed) is sealed to the first X25519 key, so only DreamFactory can open it; acknowledgements from
-            // DreamFactory are checked against the Ed25519 ack keys.
-            'keys'     => ['df-stat-seal-2026-12' => 'C1RiSTTmXmK4H7GIyUUgZDjVs9Wr5GFIeHFe6MGOFiU='],
-            'ack_keys' => ['df-stat-ack-2026-12' => 'Fnsffic0uiW7pTgViJOsD8rzJNRUg6+R//NTGVa5ER8='],
-        ],
+        // Outbound proxy for the daily licence report to DreamFactory (scheme://host:port). Empty: the HTTPS_PROXY
+        // (or ALL_PROXY) and NO_PROXY environment variables apply, as for other HTTPS clients.
+        'proxy'             => env('DF_STATS_PROXY', ''),
     ],
 ];

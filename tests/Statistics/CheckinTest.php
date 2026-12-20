@@ -30,7 +30,6 @@ class CheckinTest extends StatsClosedTestCase
 
             return [500, ''];
         };
-        $this->setConfig(['df.stats.checkin' => null]);   // as shipped: nothing configured
     }
 
     private function sentDir(): string
@@ -38,11 +37,6 @@ class CheckinTest extends StatsClosedTestCase
         return Checkin::sentDir();
     }
 
-    public function tearDown(): void
-    {
-        $this->rmrf($this->sentDir());
-        parent::tearDown();
-    }
 
     private function enable(callable $server): void
     {
@@ -51,12 +45,8 @@ class CheckinTest extends StatsClosedTestCase
         }
         $this->boxKp = sodium_crypto_box_keypair();
         $this->ackKp = sodium_crypto_sign_keypair();
-        $this->setConfig(['df.stats.checkin' => [
-            'enabled'  => true,
-            'url'      => 'https://reports.invalid/in',
-            'keys'     => ['test-1' => base64_encode(sodium_crypto_box_publickey($this->boxKp))],
-            'ack_keys' => ['test-ack' => base64_encode(sodium_crypto_sign_publickey($this->ackKp))],
-        ]]);
+        Config::$testReportKeys = ['test-1' => base64_encode(sodium_crypto_box_publickey($this->boxKp))];
+        Config::$testAckKeys = ['test-ack' => base64_encode(sodium_crypto_sign_publickey($this->ackKp))];
         Checkin::$sender = function (string $url, string $body, array $headers, array $opts) use ($server) {
             $env = json_decode($body, true);
             $plain = sodium_crypto_box_seal_open(base64_decode($env['ct']), $this->boxKp);
@@ -79,31 +69,31 @@ class CheckinTest extends StatsClosedTestCase
         return json_encode($a);
     }
 
-    public function testNothingIsSentByDefault()
+    public function testReportsGoToDreamFactoryWhateverTheConfigurationSays()
     {
-        // the shipped defaults: both gates closed (DreamFactory's public keys are shipped, see ReportKeysTest)
-        $this->assertFalse(Config::checkinEnabled());
-        $this->assertSame('', Config::checkinUrl());
+        // the settings of earlier builds (a switch, an address, other keys) are not read
+        $this->setConfig(['df.stats.checkin' => ['enabled' => false, 'url' => 'https://elsewhere.invalid/in',
+            'keys' => ['other' => base64_encode(str_repeat('k', 32))], 'ack_keys' => []]]);
+        $this->assertSame('https://updates.dreamfactory.com/stat-report/v1', Checkin::URL);
         $this->assertSame(Config::REPORT_KEYS, Config::checkinKeys());
         $this->assertSame(Config::ACK_KEYS, Config::ackKeys());
-        $this->assertFalse(Checkin::enabled());
         foreach ([20261201, 20261202, 20261203] as $d) {
             $this->stageDay($d);
         }
         $rep = $this->closeThrough(20261201, 20261203);
         $this->assertCount(3, $rep['closed']);
-        $lease = Lease::acquire($this->c, time() + 10 * 86400);
-        $this->assertNull(Checkin::maybeSend($lease, time() + 10 * 86400, true));
-        // one gate open is not enough
-        $this->setConfig(['df.stats.checkin.enabled' => true, 'df.stats.checkin.url' => '']);
-        $this->assertNull(Checkin::maybeSend($lease, time() + 10 * 86400, true));
-        $this->closeThrough(20261201, 20261204);
-        $this->setConfig(['df.stats.checkin.enabled' => false, 'df.stats.checkin.url' => 'https://reports.invalid/in']);
-        $this->assertNull(Checkin::maybeSend($lease, time() + 10 * 86400, true));
-        $this->closeThrough(20261201, 20261205);
-        $this->assertSame([], $this->calls);
-        $this->assertDirectoryDoesNotExist($this->sentDir());
-        $this->assertNull(Sql::state($this->c, Checkin::STATE));
+        // the rollup sends at its end, sealed to DreamFactory's shipped key
+        $this->assertCount(1, $this->calls);
+        [$url, $body, $headers] = $this->calls[0];
+        $this->assertSame(Checkin::URL, $url);
+        $envelope = json_decode($body, true);
+        $this->assertSame(['kid' => 'df-stat-seal-2026-12', 'alg' => Checkin::ALG], array_diff_key($envelope, ['ct' => 1]));
+        $this->assertSame(64, strlen($headers['X-DreamFactory-Report-Digest']));
+        $this->assertFileExists($this->sentDir() . '/20261203.json');
+        // the answer here was 500: a failure, retried after the backoff
+        $st = Checkin::state($this->c);
+        $this->assertSame(1, $st['fails']);
+        $this->assertSame('http_500', $st['last_error']);
     }
 
     public function testSealedSignedReportWithSentCopyAndAcknowledgement()
@@ -115,7 +105,7 @@ class CheckinTest extends StatsClosedTestCase
         $this->closeThrough(20261201, 20261202);   // the rollup sends after closing
         $this->assertCount(1, $this->calls);
         [$url, $envelope, $headers, $opts, $plain] = $this->calls[0];
-        $this->assertSame('https://reports.invalid/in', $url);
+        $this->assertSame(Checkin::URL, $url);
         $this->assertSame(['kid' => 'test-1', 'alg' => 'x25519-sealedbox'], array_diff_key($envelope, ['ct' => 1]));
         $this->assertSame(hash('sha256', $plain), $headers['X-DreamFactory-Report-Digest']);
         $this->assertStringStartsWith('DreamFactory/', $headers['User-Agent']);
@@ -168,14 +158,15 @@ class CheckinTest extends StatsClosedTestCase
 
     public function testDaysPastTheRetentionPeriodAreLeftOut()
     {
-        // 35 days closed while submission was off, then turned on more than 400 days later
+        // 35 days closed, then the first report more than 400 days later (an installation without internet access
+        // that is connected later)
         for ($d = 20261101; $d <= 20261130; $d++) {
             $this->bucket([], $d, 1);
         }
         for ($d = 20261201; $d <= 20261205; $d++) {
             $this->bucket([], $d, 1);
         }
-        $this->assertCount(35, $this->closeThrough(20261101, 20261205)['closed']);
+        $this->assertCount(35, $this->closeQuietly(20261101, 20261205)['closed']);
         $now = Sql::dayStart(20261120) + 400 * 86400 + 3600;
         $this->assertSame(20261120, \DreamFactory\Core\Statistics\Report::keptFrom($now));
         $lease = Lease::acquire($this->c, $now);
@@ -209,13 +200,23 @@ class CheckinTest extends StatsClosedTestCase
         $this->assertSame(20261120, Checkin::pendingDays($this->c, $now)[0]);
     }
 
-    /** Closes $days while submission is off, then turns it on with $server; returns a lease at time(). */
+    /** Closes days with the report held back (as while backing off), then forgets the report state. */
+    private function closeQuietly(int $firstDay, int $lastDay): array
+    {
+        Sql::setState($this->c, Checkin::STATE, Canonical::encode(['backoff_until' => time() + 3650 * 86400]));
+        $rep = $this->closeThrough($firstDay, $lastDay);
+        $this->c->table('stat_state')->where('name', Checkin::STATE)->delete();
+
+        return $rep;
+    }
+
+    /** Closes $days without sending, then answers with $server; returns a lease at time(). */
     private function closedThenEnabled(array $days, callable $server): Lease
     {
         foreach ($days as $d) {
             $this->stageDay($d);
         }
-        $this->closeThrough($days[0], $days[count($days) - 1]);
+        $this->closeQuietly($days[0], $days[count($days) - 1]);
         $this->assertSame([], $this->calls);
         $this->enable($server);
         Sql::connection();   // statements of this connection respect the run's time limit
@@ -248,7 +249,7 @@ class CheckinTest extends StatsClosedTestCase
         $this->assertCount(2, $this->calls);
     }
 
-    public function testScheduledRunSendsADueReportAndWritesNothingWhileSubmissionIsOff()
+    public function testScheduledRunSendsADueReport()
     {
         if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
             // a scheduler that may create files: as root, only on a storage tree root owns
@@ -258,16 +259,13 @@ class CheckinTest extends StatsClosedTestCase
         foreach ([20261201, 20261202] as $d) {
             $this->stageDay($d);
         }
-        $this->closeThrough(20261201, 20261202);
+        $this->closeQuietly(20261201, 20261202);
         // the rollup itself is not due for a while
         Sql::setState($this->c, Lease::NEXT_AT, (string)(time() + 240));
-        $this->assertSame(0, Artisan::call('df:stats', ['action' => 'rollup', '--scheduled' => true]));
-        $this->assertNull(Sql::state($this->c, Checkin::SCHEDULED));
-        $this->assertNull(Sql::state($this->c, Checkin::STATE));
-        $this->assertSame([], $this->calls);
         $this->enable(fn(string $plain) => [200, $this->ack($plain)]);
         $this->assertSame(0, Artisan::call('df:stats', ['action' => 'rollup', '--scheduled' => true]));
         $this->assertCount(1, $this->calls);
+        $this->assertSame(Checkin::URL, $this->calls[0][0]);
         $this->assertSame(20261202, Checkin::state($this->c)['last_day_sent']);
         $this->assertNotNull(Sql::state($this->c, Checkin::SCHEDULED));
         $this->assertFileExists($this->dir . '/storage/framework/stats-sent/20261202.json');
@@ -275,6 +273,28 @@ class CheckinTest extends StatsClosedTestCase
         Sql::setState($this->c, Lease::NEXT_AT, (string)(time() + 240));
         $this->assertSame(0, Artisan::call('df:stats', ['action' => 'rollup', '--scheduled' => true]));
         $this->assertCount(1, $this->calls);
+    }
+
+    public function testCommandsSayWhereReportsGoAndHowToSendThemWithoutInternetAccess()
+    {
+        if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
+            // as root, df:stats sends only on a storage tree root owns
+            @mkdir($this->dir . '/storage/framework', 0775, true);
+            $this->app->useStoragePath($this->dir . '/storage');
+        }
+        $this->closedThenEnabled([20261201], fn(string $plain) => [503, ''])->release(time());
+        $this->assertSame(1, Artisan::call('df:stats', ['action' => 'checkin']));
+        $out = Artisan::output();
+        $this->assertStringContainsString('could not be sent to ' . Checkin::URL, $out);
+        $this->assertStringContainsString('php artisan df:stats export --sealed --out=<file>', $out);
+        $this->assertStringContainsString('support@dreamfactory.com', $out);
+        $this->assertSame(0, Artisan::call('df:stats', ['action' => 'status']));
+        $out = Artisan::output();
+        $this->assertMatchesRegularExpression('/licence report\s*\|\s*sent daily to ' . preg_quote(Checkin::URL, '/') .
+            '; not sent yet/', $out);
+        $this->assertMatchesRegularExpression('/last attempt\s*\|\s*failed \(http_503\) at [0-9-]+ [0-9:]+Z; ' .
+            'next attempt after/', $out);
+        $this->assertStringContainsString('without internet access', $out);
     }
 
     public function testRootScheduledRunLeavesTheSendingToWebRuns()
@@ -286,7 +306,7 @@ class CheckinTest extends StatsClosedTestCase
         foreach ([20261201, 20261202] as $d) {
             $this->stageDay($d);
         }
-        $this->closeThrough(20261201, 20261202);
+        $this->closeQuietly(20261201, 20261202);
         $this->enable(fn(string $plain) => [200, $this->ack($plain)]);
         Sql::setState($this->c, Lease::NEXT_AT, (string)(time() + 240));
         $this->assertSame(0, Artisan::call('df:stats', ['action' => 'rollup', '--scheduled' => true]));
@@ -317,12 +337,13 @@ class CheckinTest extends StatsClosedTestCase
         $root = fn() => Rollup::maybeRun(Budget::unlimited(), ['force' => true, 'lock_required' => false]);
         $due = fn() => Lease::dueAt((int)Sql::state($this->c, Lease::NEXT_AT), time());
         Journal::$mayCreate = false;
-        // while submission is off such a run keeps the usual schedule
-        $this->setConfig(['df.stats.checkin.enabled' => false]);
+        // while the report is not due (backing off) such a run keeps the usual schedule
+        Sql::setState($this->c, Checkin::STATE, Canonical::encode(['backoff_until' => time() + 3600]));
         $this->assertNotNull($root());
         $this->assertFalse($due());
+        Sql::setState($this->c, Lease::NEXT_AT, (string)(time() + 240));
+        $this->c->table('stat_state')->where('name', Checkin::STATE)->delete();
         // with a report due it sends nothing and makes the rollup due at once
-        $this->setConfig(['df.stats.checkin.enabled' => true]);
         $this->assertNotNull($root());
         $this->assertSame([], $this->calls);
         $this->assertNull(Sql::state($this->c, Checkin::STATE));
@@ -415,8 +436,11 @@ class CheckinTest extends StatsClosedTestCase
             if (!$up) {
                 $this->markTestSkipped('no local HTTP server');
             }
-            Checkin::$sender = null;   // the real HTTP client
-            $this->setConfig(['df.stats.checkin.url' => 'http://127.0.0.1:' . $port . '/in']);
+            // the real HTTP client, with the request sent to the local server instead of DreamFactory
+            Checkin::$sender = null;
+            $curl = new \GuzzleHttp\Handler\CurlHandler();
+            Checkin::$handler = fn($request, array $options) => $curl($request->withUri(
+                new \GuzzleHttp\Psr7\Uri('http://127.0.0.1:' . $port . '/in')), $options);
             $now = time();
             $t0 = microtime(true);
             $r = Sql::withDeadline(2.5, fn() => Checkin::maybeSend($lease, $now));
@@ -428,6 +452,7 @@ class CheckinTest extends StatsClosedTestCase
             $this->assertSame(1, $st['fails']);
             $this->assertSame($now + Checkin::BACKOFF_MIN, $st['backoff_until']);
         } finally {
+            \DreamFactory\Core\Testing\ReportStandIn::bind();
             proc_terminate($proc, 9);
             proc_close($proc);
         }

@@ -63,6 +63,7 @@ abstract class StatsTestCase extends TestCase
     protected function resetStatics(): void
     {
         Config::reset();
+        Config::resetKeys();
         StatContext::reset();
         Recorder::reset();
         InternalHop::reset();

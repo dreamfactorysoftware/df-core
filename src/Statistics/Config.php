@@ -24,6 +24,10 @@ final class Config
     /** DreamFactory's Ed25519 public keys for acknowledgements of licence reports (key id => base64). */
     public const ACK_KEYS = ['df-stat-ack-2026-12' => 'Fnsffic0uiW7pTgViJOsD8rzJNRUg6+R//NTGVa5ER8='];
 
+    /** Test hooks: key id => base64 public key used instead of REPORT_KEYS and ACK_KEYS (null: the shipped keys). */
+    public static ?array $testReportKeys = null;
+    public static ?array $testAckKeys = null;
+
     /** The df.stats block is read once per process (per request on php-fpm) and kept by Recorder. */
     public static function get(string $key, mixed $default = null): mixed
     {
@@ -42,6 +46,13 @@ final class Config
     public static function reset(): void
     {
         Recorder::forgetConfig();
+    }
+
+    /** Testing hook: the shipped report and acknowledgement keys apply again. */
+    public static function resetKeys(): void
+    {
+        self::$testReportKeys = null;
+        self::$testAckKeys = null;
     }
 
     public static function bool(string $key, bool $default): bool
@@ -159,35 +170,25 @@ final class Config
         return max(self::MIN_RETENTION_DAYS, self::int('retention_days', self::MIN_RETENTION_DAYS));
     }
 
-    public static function checkinEnabled(): bool
-    {
-        return self::bool('checkin.enabled', false);
-    }
-
-    public static function checkinUrl(): string
-    {
-        return self::string('checkin.url', '');
-    }
-
+    /** Outbound proxy for the licence report (DF_STATS_PROXY); empty means the standard proxy variables apply. */
     public static function checkinProxy(): string
     {
-        return self::string('checkin.proxy', '');
+        return self::string('proxy', '');
     }
 
-    /** @return array<string,string> report keys (default: REPORT_KEYS) */
+    /**
+     * @return array<string,string> DreamFactory's report keys (REPORT_KEYS; never read from configuration, so a report
+     *                              can only be sealed to DreamFactory)
+     */
     public static function checkinKeys(): array
     {
-        $v = self::get('checkin.keys', self::REPORT_KEYS);
-
-        return is_array($v) ? $v : self::REPORT_KEYS;
+        return self::$testReportKeys ?? self::REPORT_KEYS;
     }
 
-    /** @return array<string,string> acknowledgement keys (default: ACK_KEYS) */
+    /** @return array<string,string> DreamFactory's acknowledgement keys (ACK_KEYS; never read from configuration) */
     public static function ackKeys(): array
     {
-        $v = self::get('checkin.ack_keys', self::ACK_KEYS);
-
-        return is_array($v) ? $v : self::ACK_KEYS;
+        return self::$testAckKeys ?? self::ACK_KEYS;
     }
 
     /**

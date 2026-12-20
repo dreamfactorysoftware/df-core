@@ -160,6 +160,24 @@ class Stats extends Command
         return 'stopped: ' . (string)$dc['reason'];
     }
 
+    /** Status rows of the daily licence report: where it goes, the last day sent and the last failure. */
+    private function reportRows(array $st, int $now): array
+    {
+        $lastOk = Dims::int($st['last_ok_at'] ?? 0);
+        $rows = [['licence report', 'sent daily to ' . Checkin::URL . ($lastOk > 0 ? '; last sent ' .
+            gmdate('Y-m-d H:i:s', $lastOk) . 'Z (days up to ' . Dims::int($st['last_day_sent'] ?? 0) . ')' :
+            '; not sent yet')]];
+        if (!empty($st['last_error'])) {
+            $until = Dims::int($st['backoff_until'] ?? 0);
+            $rows[] = ['last attempt', 'failed (' . $st['last_error'] . ') at ' .
+                gmdate('Y-m-d H:i:s', Dims::int($st['last_error_at'] ?? 0)) . 'Z' .
+                ($until > $now ? '; next attempt after ' . gmdate('Y-m-d H:i:s', $until) . 'Z' : '')];
+            $rows[] = ['without internet access', Checkin::OFFLINE_HINT];
+        }
+
+        return $rows;
+    }
+
     /** As root on a storage tree owned by another user: log to stderr and create no files. */
     private function guardRoot(): void
     {
@@ -235,7 +253,9 @@ class Stats extends Command
                 $rows[] = ['day close', $this->dayCloseLine(Report::dayClose($c))];
                 $rows[] = ['storage', $this->storageLine(Report::storage($c, time()))];
                 $rows[] = ['journal', Config::journal() ? (string)(Sql::state($c, Journal::STATUS) ?? 'on') : 'off'];
-                $rows[] = ['report submission', Checkin::enabled() ? 'enabled' : 'disabled'];
+                foreach ($this->reportRows(Checkin::state($c), time()) as $row) {
+                    $rows[] = $row;
+                }
             }
         } catch (\Throwable $e) {
             $rows[] = ['database', 'unavailable: ' . $this->short($e)];
@@ -396,8 +416,8 @@ class Stats extends Command
         $flush = Flusher::run($scheduled ? new Budget(self::SCHEDULED_FLUSH_MS) : Budget::unlimited(),
             ['force' => true] + $manual);
         $force = (bool)$this->option('force') || !$scheduled;
-        // while report submission is on, the scheduled run sends a due report (runs started from web requests leave
-        // it to the scheduler); the rollup sends at its end
+        // the scheduled run sends a due licence report (runs started from web requests leave it to the scheduler); the
+        // rollup sends at its end
         if (!$force && Checkin::scheduledRun(time())) {
             $force = true;
         }
@@ -442,7 +462,7 @@ class Stats extends Command
                 return 1;
             }
             if ($key === null) {
-                $this->error('No report key is configured (df.stats.checkin.keys).');
+                $this->error('No report key is available; use the plain export.');
 
                 return 1;
             }
@@ -457,6 +477,9 @@ class Stats extends Command
             }
             $this->info(count($p['days']) . ' closed day(s) written to ' . $out . ' (sha256 ' .
                 hash('sha256', $json) . ')');
+            if ($this->option('sealed')) {
+                $this->line(Checkin::SEND_FILE_HINT);
+            }
         } else {
             $this->line($json);
         }
@@ -596,12 +619,7 @@ class Stats extends Command
             $p = Checkin::plaintext($c, time());
             $this->line($p === null ? 'No closed day is waiting to be sent.' :
                 json_encode($p, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
-            $this->line('Report submission is ' . (Checkin::enabled() ? 'enabled.' : 'disabled.'));
-
-            return 0;
-        }
-        if (!Checkin::enabled()) {
-            $this->line('Report submission is disabled (DF_STATS_CHECKIN, DF_STATS_CHECKIN_URL). Nothing was sent.');
+            $this->line('Licence reports are sent to ' . Checkin::URL . '.');
 
             return 0;
         }
@@ -618,6 +636,9 @@ class Stats extends Command
         if (($r['reason'] ?? '') === 'root_run') {
             $this->warn('Nothing was sent: as root, df:stats creates no files, and every report sent is kept in a ' .
                 'file. Run it as the user of the web server.');
+        } elseif (!$r['sent'] && ($r['reason'] ?? '') !== 'nothing_pending') {
+            $this->warn('The report could not be sent to ' . Checkin::URL . '. It stays on this server. ' .
+                Checkin::OFFLINE_HINT);
         }
 
         return $r['sent'] || ($r['reason'] ?? '') === 'nothing_pending' ? 0 : 1;

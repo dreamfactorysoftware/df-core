@@ -30,6 +30,13 @@ abstract class StatsClosedTestCase extends StatsDbTestCase
         $this->c->table('service')->insert(['id' => 11, 'name' => 'hidden_db_name', 'type' => 'hidden_type']);
     }
 
+    public function tearDown(): void
+    {
+        // closing days sends the report (here to the test stand-in), which keeps a copy of what it sent
+        $this->rmrf(Checkin::sentDir());
+        parent::tearDown();
+    }
+
     protected function resetStatics(): void
     {
         parent::resetStatics();

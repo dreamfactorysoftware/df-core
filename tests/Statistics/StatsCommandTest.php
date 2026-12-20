@@ -6,6 +6,8 @@ require_once __DIR__ . '/StatsClosedTestCase.php';
 
 use DreamFactory\Core\Statistics\Backoff;
 use DreamFactory\Core\Statistics\Canonical;
+use DreamFactory\Core\Statistics\Checkin;
+use DreamFactory\Core\Statistics\Config;
 use DreamFactory\Core\Statistics\Flusher;
 use DreamFactory\Core\Statistics\Journal;
 use DreamFactory\Core\Statistics\Keys;
@@ -28,7 +30,8 @@ class StatsCommandTest extends StatsClosedTestCase
     {
         [$code, $out] = $this->stats('status');
         $this->assertSame(0, $code);
-        $this->assertMatchesRegularExpression('/report submission\s*\|\s*disabled/', $out);
+        $this->assertMatchesRegularExpression('/licence report\s*\|\s*sent daily to ' . preg_quote(Checkin::URL, '/') .
+            '; not sent yet/', $out);
         $this->assertMatchesRegularExpression('/enabled\s*\|\s*yes/', $out);
         $this->assertSame(2, $this->stats('nonsense')[0]);
     }
@@ -242,10 +245,10 @@ class StatsCommandTest extends StatsClosedTestCase
         // a changed stored row makes verify fail
         $this->c->table('stat_day')->update(['n' => 50]);
         $this->assertSame(1, $this->stats('verify')[0]);
-        // licence report submission stays off
-        [$code, $out] = $this->stats('checkin');
+        // licence reports go to DreamFactory
+        [$code, $out] = $this->stats('checkin', ['--dry-run' => true]);
         $this->assertSame(0, $code);
-        $this->assertStringContainsString('disabled', $out);
+        $this->assertStringContainsString(Checkin::URL, $out);
     }
 
     public function testExportAfterARekeyCarriesTheStatementUntilAnAcknowledgementCoversALaterDay()
@@ -254,7 +257,7 @@ class StatsCommandTest extends StatsClosedTestCase
             $this->markTestSkipped('ext-sodium');
         }
         $ackKp = sodium_crypto_sign_keypair();
-        $this->setConfig(['df.stats.checkin.ack_keys' => ['test-ack' => base64_encode(sodium_crypto_sign_publickey($ackKp))]]);
+        Config::$testAckKeys = ['test-ack' => base64_encode(sodium_crypto_sign_publickey($ackKp))];
         foreach ([20261201, 20261202] as $d) {
             $this->stageDay($d);
         }
@@ -299,7 +302,6 @@ class StatsCommandTest extends StatsClosedTestCase
         if (!function_exists('sodium_crypto_box_seal')) {
             $this->markTestSkipped('ext-sodium');
         }
-        $this->setConfig(['df.stats.checkin' => null]);   // as shipped
         $this->stageDay(20261201);
         $this->closeThrough(20261201, 20261201);
         $plain = $this->dir . '/plain.json';
@@ -316,6 +318,7 @@ class StatsCommandTest extends StatsClosedTestCase
         // the same document (generated a moment apart), sealed: plaintext length plus 48 bytes
         $this->assertEqualsWithDelta(strlen(file_get_contents($plain)) + SODIUM_CRYPTO_BOX_SEALBYTES,
             strlen(base64_decode($env['ct'], true)), 4);
+        $this->assertStringContainsString('Send this file to DreamFactory', $out);
         $this->assertStringContainsString('only be opened by its recipient', $this->stats('verify',
             ['--file' => $sealed])[1]);
 
@@ -483,7 +486,8 @@ class StatsCommandTest extends StatsClosedTestCase
         $this->assertNotNull(Statistics::snapshot(Sql::day($now))['inventory']);
         $i = Statistics::integrity();
         $this->assertSame('ok', $i['verify']['status']);
-        $this->assertFalse($i['checkin']['enabled']);
+        $this->assertTrue($i['checkin']['enabled']);
+        $this->assertSame(Checkin::URL, $i['checkin']['url']);
         $this->assertSame([], $i['journal']['path_in_file_service']);
         $this->assertSame(2, array_sum(array_column(Statistics::daily(Sql::day($now), Sql::day($now), 'requests', []),
             'value')));

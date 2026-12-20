@@ -6,15 +6,17 @@ use Illuminate\Database\Connection;
 use Illuminate\Support\Facades\Log;
 
 /**
- * Submission of the licence report to DreamFactory. Disabled in this release: it runs only when DF_STATS_CHECKIN is
- * true AND DF_STATS_CHECKIN_URL is set, and no URL is configured by default.
+ * The daily licence report to DreamFactory. Every installation sends it to URL; the address is fixed in this class
+ * and is not read from the environment, the configuration or the database. An installation without internet access
+ * keeps everything locally, and its administrator exports the same report with df:stats export --sealed and sends
+ * the file to DreamFactory.
  *
- * When enabled, the rollup runner sends the closed days not yet sent (at most 31 and about PAGE_BYTES of plaintext
- * per request, at least one day; at most once a day unless a backlog remains): the report document (counts and keyed
- * hashes only, see Report::payload()) sealed to the configured public key, with the sha256 of the plaintext in a
- * header. Every plaintext sent is kept under storage/framework/stats-sent so administrators can read exactly what
- * left the instance. The answer is an acknowledgement signed by DreamFactory that echoes the plaintext's sha256 and
- * the chain head; it is checked before the days count as sent. Failures back off from one hour to one day.
+ * The rollup runner sends the closed days not yet sent (at most 31 and about PAGE_BYTES of plaintext per request, at
+ * least one day; at most once a day unless a backlog remains): the report document (counts and keyed hashes only,
+ * see Report::payload()) sealed to DreamFactory's public key, with the sha256 of the plaintext in a header. Every
+ * plaintext sent is kept under storage/framework/stats-sent so administrators can read exactly what left the
+ * instance. The answer is an acknowledgement signed by DreamFactory that echoes the plaintext's sha256 and the chain
+ * head; it is checked before the days count as sent. Failures back off from one hour to one day.
  *
  * Runs with a time limit (started from a web request or an administrator's read, see Sql::withDeadline()) leave the
  * sending to the scheduled run while one runs (see scheduledRun()). Without a scheduler they send smaller pages, and
@@ -25,6 +27,16 @@ use Illuminate\Support\Facades\Log;
  */
 final class Checkin
 {
+    /** Where licence reports are sent. */
+    public const URL = 'https://updates.dreamfactory.com/stat-report/v1';
+
+    /** What an administrator does when this server cannot reach URL (status, df:stats checkin, the log). */
+    public const OFFLINE_HINT = 'Without internet access, write the report with php artisan df:stats export --sealed ' .
+        '--out=<file> and send the file to DreamFactory (support@dreamfactory.com or your DreamFactory contact).';
+
+    /** Printed after df:stats export --sealed has written a file. */
+    public const SEND_FILE_HINT = 'Send this file to DreamFactory (support@dreamfactory.com or your DreamFactory ' .
+        'contact). Only DreamFactory can open it.';
     public const STATE = 'checkin:state';
     public const ALG = 'x25519-sealedbox';
     public const MAX_DAYS = 31;
@@ -41,7 +53,7 @@ final class Checkin
     /** Shortest request a run with a time limit starts, in seconds; building the page needs START_LEFT first. */
     public const MIN_REQUEST = 0.5;
     public const START_LEFT = 1.0;
-    /** stat_state row: when the scheduled run last looked for a due report (written only while submission is on). */
+    /** stat_state row: when the scheduled run last looked for a due report. */
     public const SCHEDULED = 'checkin:scheduled_at';
     /** Seconds after a scheduled run during which runs with a time limit leave the sending to the scheduler. */
     public const SCHEDULER_WINDOW = 3600;
@@ -52,18 +64,18 @@ final class Checkin
      */
     public static ?\Closure $sender = null;
 
+    /**
+     * Guzzle handler for the HTTP request (null: Guzzle's own). DreamFactory's test base class sets a stand-in here
+     * for every test (see \DreamFactory\Core\Testing\ReportStandIn), so no test reaches URL; reset() keeps it.
+     */
+    public static mixed $handler = null;
+
     /** Seconds the HTTP request may take (admin reads use 5; a run with a time limit gives it at most the time left). */
     public static int $timeout = 20;
 
     /** Page sizes in use (PAGE_BYTES, PAGE_BYTES_LIMITED; tests lower them). */
     public static int $pageBytes = self::PAGE_BYTES;
     public static int $pageBytesLimited = self::PAGE_BYTES_LIMITED;
-
-    /** True only when both settings allow it. */
-    public static function enabled(): bool
-    {
-        return Config::checkinEnabled() && Config::checkinUrl() !== '';
-    }
 
     public static function state(Connection $c): array
     {
@@ -79,8 +91,8 @@ final class Checkin
     }
 
     /**
-     * Called by the rollup runner (under the lease). Does nothing unless enabled, due and not backing off, and in a
-     * run with a time limit nothing while a scheduler runs. A run that cannot keep the sent copy (a root console run,
+     * Called by the rollup runner (under the lease). Does nothing unless due and not backing off, and in a run with a
+     * time limit nothing while a scheduler runs. A run that cannot keep the sent copy (a root console run,
      * see Journal::mayCreate()) sends nothing; when a report is due it answers 'root_run', and the rollup is then due
      * again at once (Rollup::run()), so the next run that can send (one started from a web request) does.
      *
@@ -88,9 +100,6 @@ final class Checkin
      */
     public static function maybeSend(Lease $lease, int $now, bool $force = false): ?array
     {
-        if (!self::enabled()) {
-            return null;
-        }
         $c = $lease->connection();
         if (!Journal::mayCreate()) {
             return !$force && self::due(self::state($c), $now) && self::pendingDays($c, $now) !== []
@@ -116,14 +125,14 @@ final class Checkin
     }
 
     /**
-     * Called by the scheduled run (df:stats rollup --scheduled) before its rollup; does nothing while submission is
-     * off, or when this run cannot keep the sent copy (a root run, see Journal::mayCreate()). Notes that a scheduler
+     * Called by the scheduled run (df:stats rollup --scheduled) before its rollup; does nothing when this run cannot
+     * keep the sent copy (a root run, see Journal::mayCreate()) or the database work of the node is paused. Notes that a scheduler
      * runs, so runs with a time limit leave the sending to it, and says whether a report is due with days to send, so
      * the rollup runs now (it sends at its end).
      */
     public static function scheduledRun(int $now): bool
     {
-        if (!self::enabled() || !Journal::mayCreate() || Backoff::active('db', $now) !== null) {
+        if (!Journal::mayCreate() || Backoff::active('db', $now) !== null) {
             return false;
         }
         try {
@@ -203,7 +212,7 @@ final class Checkin
     }
 
     /**
-     * One send attempt (the caller checked enabled()). Without enough time left in a run with a time limit it returns
+     * One send attempt. Without enough time left in a run with a time limit it returns
      * 'no_time', and in a run that creates no files 'root_run', without sending or storing anything; another run
      * sends.
      */
@@ -258,7 +267,7 @@ final class Checkin
                 'User-Agent'                   => 'DreamFactory/' . (string)(config('app.version') ?: ''),
                 'X-DreamFactory-Report-Digest' => $digest,
             ];
-            [$status, $resp] = self::post(Config::checkinUrl(), $body, $headers, $timeout, $connect);
+            [$status, $resp] = self::post(self::URL, $body, $headers, $timeout, $connect);
             if ($status === 413) {
                 // too large for the receiving side or a proxy: later pages carry about half as much
                 $st['page_bytes'] = max(1, intdiv(strlen($json), 2));
@@ -360,7 +369,8 @@ final class Checkin
         if (self::$sender !== null) {
             return (self::$sender)($url, $body, $headers, $opts);
         }
-        $client = new \GuzzleHttp\Client();
+        $client = new \GuzzleHttp\Client(self::$handler !== null ?
+            ['handler' => \GuzzleHttp\HandlerStack::create(self::$handler)] : []);
         $r = $client->request('POST', $url, $opts + ['headers' => $headers, 'body' => $body, 'http_errors' => false]);
 
         return [$r->getStatusCode(), (string)$r->getBody()];

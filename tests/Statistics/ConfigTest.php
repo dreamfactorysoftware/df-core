@@ -25,8 +25,6 @@ class ConfigTest extends StatsTestCase
         $this->assertSame('', Config::internalBaseUrl());
         $this->assertSame(64, Config::segmentCapMb());
         $this->assertSame(400, Config::retentionDays());
-        $this->assertFalse(Config::checkinEnabled());
-        $this->assertSame('', Config::checkinUrl());
         $this->assertSame('', Config::checkinProxy());
         $this->assertSame(Config::REPORT_KEYS, Config::checkinKeys());
         $this->assertSame(Config::ACK_KEYS, Config::ackKeys());
@@ -41,23 +39,21 @@ class ConfigTest extends StatsTestCase
         $this->assertSame('auto', $s['inline_flush']);
         $this->assertEquals(64, $s['segment_cap_mb']);
         $this->assertEquals(400, $s['retention_days']);
-        $this->assertFalse((bool)$s['checkin']['enabled']);
-        $this->assertSame('', $s['checkin']['url']);
-        $this->assertSame(Config::REPORT_KEYS, $s['checkin']['keys']);
-        $this->assertSame(Config::ACK_KEYS, $s['checkin']['ack_keys']);
+        $this->assertSame('', $s['proxy']);
+        $this->assertArrayNotHasKey('checkin', $s);
     }
 
     public function testValuesAreParsedAndBounded()
     {
         $this->setConfig(['df.stats.enabled' => 'false', 'df.stats.environment' => 'Production',
             'df.stats.inline_flush' => 'sometimes', 'df.stats.retention_days' => 30, 'df.stats.segment_cap_mb' => '0',
-            'df.stats.checkin.enabled' => 'yes']);
+            'df.stats.proxy' => ' http://proxy.example:3128 ']);
         $this->assertFalse(Config::enabled());
         $this->assertSame('production', Config::environment());
         $this->assertSame('auto', Config::inlineFlush());
         $this->assertSame(400, Config::retentionDays());
         $this->assertSame(1, Config::segmentCapMb());
-        $this->assertTrue(Config::checkinEnabled());
+        $this->assertSame('http://proxy.example:3128', Config::checkinProxy());
         $this->setConfig(['df.stats.environment' => 'staging']);
         $this->assertSame('non-production', Config::environment());
         $this->assertSame('staging', Config::environmentAlias());

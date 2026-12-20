@@ -49,6 +49,9 @@ class TestCase extends LaravelTestCase
      */
     public function setUp() :void
     {
+        // no test reaches the licence report destination: report requests go to a local stand-in
+        ReportStandIn::bind();
+
         parent::setUp();
 
         Model::unguard(false);
@@ -62,6 +65,19 @@ class TestCase extends LaravelTestCase
 
         $config = $this->app->make('Config');
         static::$wrapper = $config::get('df.resources_wrapper');
+    }
+
+    /**
+     * Runs after every test. Fails a test that replaced the licence report stand-in (see ReportStandIn), so no test can
+     * leave report requests free to reach the real destination.
+     */
+    public function tearDown(): void
+    {
+        $problem = ReportStandIn::check();
+        parent::tearDown();
+        if ($problem !== null) {
+            $this->fail($problem);
+        }
     }
 
     /**

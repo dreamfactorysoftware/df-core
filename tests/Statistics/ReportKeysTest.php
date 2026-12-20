@@ -9,7 +9,7 @@ use DreamFactory\Core\Statistics\Config;
 use DreamFactory\Core\Statistics\Verifier;
 
 /**
- * DreamFactory's public keys shipped for licence reports: their form, that submission stays off with them, and a
+ * DreamFactory's public keys shipped for licence reports: their form, that configuration cannot replace them, and a
  * known-answer acknowledgement signed by DreamFactory that must verify with the shipped ack key.
  */
 class ReportKeysTest extends StatsTestCase
@@ -22,7 +22,7 @@ class ReportKeysTest extends StatsTestCase
 
     private function shipped(): array
     {
-        return (require __DIR__ . '/../../config/df.php')['stats']['checkin'];
+        return ['keys' => Config::REPORT_KEYS, 'ack_keys' => Config::ACK_KEYS];
     }
 
     private function fixture(): array
@@ -33,8 +33,6 @@ class ReportKeysTest extends StatsTestCase
     public function testShippedKeysHaveTheirFormAndFingerprints()
     {
         $s = $this->shipped();
-        $this->assertSame(Config::REPORT_KEYS, $s['keys']);
-        $this->assertSame(Config::ACK_KEYS, $s['ack_keys']);
         foreach ([$s['keys'], $s['ack_keys']] as $set) {
             $this->assertNotEmpty($set);
             foreach ($set as $kid => $b64) {
@@ -50,23 +48,31 @@ class ReportKeysTest extends StatsTestCase
         $this->assertSame([], array_intersect_key($s['keys'], $s['ack_keys']));
     }
 
-    public function testSubmissionStaysOffWithTheShippedKeys()
+    public function testConfigurationCannotReplaceTheKeysOrTheDestination()
     {
-        $s = $this->shipped();
-        $this->assertFalse((bool)$s['enabled']);
-        $this->assertSame('', $s['url']);
-        $this->assertSame('', $s['proxy']);
-        // as shipped, and with a configuration cached before the block existed
-        foreach ([null, $s] as $block) {
+        $shipped = (require __DIR__ . '/../../config/df.php')['stats'];
+        $this->assertArrayNotHasKey('checkin', $shipped);
+        $this->assertSame('', $shipped['proxy']);
+        foreach ([null, ['keys' => ['other' => base64_encode(str_repeat('k', 32))], 'ack_keys' => [],
+                     'url' => 'https://elsewhere.invalid/in', 'enabled' => false]] as $block) {
             $this->setConfig(['df.stats.checkin' => $block]);
-            $this->assertFalse(Config::checkinEnabled());
-            $this->assertSame('', Config::checkinUrl());
             $this->assertSame(Config::REPORT_KEYS, Config::checkinKeys());
             $this->assertSame(Config::ACK_KEYS, Config::ackKeys());
-            $this->assertFalse(Checkin::enabled());
             $this->assertSame(['df-stat-seal-2026-12', Config::REPORT_KEYS['df-stat-seal-2026-12']],
                 Checkin::sealingKey());
         }
+        $this->assertSame('https://updates.dreamfactory.com/stat-report/v1', Checkin::URL);
+        // the address appears nowhere else in the code, so nothing else can choose it
+        $root = realpath(__DIR__ . '/../..');
+        $hits = [];
+        $it = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($root . '/src',
+            \FilesystemIterator::SKIP_DOTS));
+        foreach (array_merge(iterator_to_array($it), [new \SplFileInfo($root . '/config/df.php')]) as $f) {
+            if ($f->isFile() && str_contains((string)file_get_contents($f->getPathname()), '/stat-report/')) {
+                $hits[] = substr($f->getPathname(), strlen($root) + 1);
+            }
+        }
+        $this->assertSame(['src/Statistics/Checkin.php'], $hits);
     }
 
     public function testNoTestKeyIsShipped()
@@ -94,7 +100,6 @@ class ReportKeysTest extends StatsTestCase
         if (!function_exists('sodium_crypto_sign_verify_detached')) {
             $this->markTestSkipped('ext-sodium');
         }
-        $this->setConfig(['df.stats.checkin' => null]);
         $fx = $this->fixture();
         $ack = $fx['ack'];
         $data = Verifier::verifyAck($ack);
@@ -137,7 +142,6 @@ class ReportKeysTest extends StatsTestCase
         if (!function_exists('sodium_crypto_box_seal')) {
             $this->markTestSkipped('ext-sodium');
         }
-        $this->setConfig(['df.stats.checkin' => null]);
         [$kid, $pk] = Checkin::sealingKey();
         $plain = '{"payload":"df-stat"}';
         $env = Checkin::seal($plain, $kid, $pk);

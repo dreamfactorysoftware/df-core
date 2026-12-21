@@ -448,6 +448,10 @@ final class Checkin
         if (defined('CURLOPT_MAXFILESIZE')) {
             $curl[CURLOPT_MAXFILESIZE] = self::MAX_ANSWER;
         }
+        if (defined('CURLOPT_SUPPRESS_CONNECT_HEADERS')) {
+            // checkHeaders() sees the receiving side's answer only, not a proxy's answer to CONNECT
+            $curl[CURLOPT_SUPPRESS_CONNECT_HEADERS] = true;
+        }
         if (self::$windows && defined('CURLOPT_SSL_OPTIONS') && defined('CURLSSLOPT_NATIVE_CA') &&
             trim((string)ini_get('curl.cainfo')) === '') {
             $curl[CURLOPT_SSL_OPTIONS] = CURLSSLOPT_NATIVE_CA;

@@ -7,6 +7,7 @@ require_once __DIR__ . '/StatsClosedTestCase.php';
 use DreamFactory\Core\Statistics\Budget;
 use DreamFactory\Core\Statistics\Canonical;
 use DreamFactory\Core\Statistics\Checkin;
+use DreamFactory\Core\Statistics\CheckinError;
 use DreamFactory\Core\Statistics\Config;
 use DreamFactory\Core\Statistics\Journal;
 use DreamFactory\Core\Statistics\Lease;
@@ -504,6 +505,66 @@ class CheckinTest extends StatsClosedTestCase
             \DreamFactory\Core\Testing\ReportStandIn::bind();
             proc_terminate($proc, 9);
             proc_close($proc);
+        }
+    }
+
+    public function testReportReachesTheReceiverThroughAnHttpProxy()
+    {
+        if (!function_exists('openssl_pkey_new') || !function_exists('proc_open')) {
+            $this->markTestSkipped('openssl and proc_open');
+        }
+        // one process that is the proxy (its answer to CONNECT has a status line only, as most proxies send) and,
+        // in the tunnel, the receiving side with a certificate for localhost
+        $key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
+        $cert = openssl_csr_sign(openssl_csr_new(['commonName' => 'localhost'], $key), null, $key, 1);
+        openssl_x509_export($cert, $pem);
+        openssl_pkey_export($key, $keyPem);
+        file_put_contents($this->dir . '/ca.pem', $pem);
+        file_put_contents($this->dir . '/server.pem', $pem . $keyPem);
+        $script = <<<'PHP'
+            $ctx = stream_context_create(["ssl" => ["local_cert" => $argv[1], "verify_peer" => false]]);
+            $s = stream_socket_server("tcp://127.0.0.1:0", $en, $es, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $ctx);
+            echo parse_url("tcp://" . stream_socket_get_name($s, false), PHP_URL_PORT), "\n";
+            $c = stream_socket_accept($s, 10);
+            $head = function () use ($c) {
+                for ($d = ""; !str_ends_with($d, "\r\n\r\n") && ($b = fread($c, 1)) !== false && $b !== "";) { $d .= $b; }
+                return $d;
+            };
+            echo strtok($head(), "\r"), "\n";
+            fwrite($c, "HTTP/1.1 200 Connection established\r\n\r\n");
+            stream_socket_enable_crypto($c, true, STREAM_CRYPTO_METHOD_TLS_SERVER);
+            echo strtok($head(), "\r"), "\n";
+            fwrite($c, "HTTP/1.1 200 OK\r\nContent-Type: " . $argv[2] . "\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            fread($c, 4096);
+            PHP;
+        // a JSON answer is taken; any other answer from inside the tunnel is still refused
+        foreach (['application/json' => null, 'text/html' => 'answer_not_json'] as $type => $refused) {
+            $p = proc_open([PHP_BINARY, '-r', $script, $this->dir . '/server.pem', $type],
+                [1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
+            $port = (int)trim((string)fgets($pipes[1]));
+            $this->assertGreaterThan(0, $port);
+            $url = 'https://localhost:' . $port . '/in';
+            $opts = ['proxy' => 'http://127.0.0.1:' . $port, 'verify' => $this->dir . '/ca.pem']
+                + Checkin::requestOptions($url, 5.0, 2.0);
+            $why = null;
+            $r = null;
+            try {
+                $r = (new \GuzzleHttp\Client(['handler' => \GuzzleHttp\HandlerStack::create(
+                    new \GuzzleHttp\Handler\CurlHandler())]))->request('POST', $url, $opts + ['body' => 'x']);
+            } catch (\Throwable $e) {
+                $why = $e;
+                while ($why !== null && !$why instanceof CheckinError) {
+                    $why = $why->getPrevious();
+                }
+                $why = $why === null ? get_class($e) . ': ' . $e->getMessage() : $why->getMessage();
+            }
+            $lines = explode("\n", trim((string)stream_get_contents($pipes[1])));
+            proc_terminate($p, 9);
+            proc_close($p);
+            $this->assertSame('CONNECT localhost:' . $port . ' HTTP/1.1', $lines[0]);
+            $this->assertSame('POST /in HTTP/1.1', $lines[1] ?? '');
+            $this->assertSame($refused, $why);
+            $this->assertSame($refused === null ? '{}' : null, $r === null ? null : (string)$r->getBody());
         }
     }
 

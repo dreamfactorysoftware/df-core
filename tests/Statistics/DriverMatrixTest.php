@@ -12,8 +12,11 @@ use DreamFactory\Core\Statistics\Flusher;
 use DreamFactory\Core\Statistics\Keys;
 use DreamFactory\Core\Statistics\Lease;
 use DreamFactory\Core\Statistics\Names;
+use DreamFactory\Core\Statistics\Pauses;
+use DreamFactory\Core\Statistics\Recorder;
 use DreamFactory\Core\Statistics\Rollup;
 use DreamFactory\Core\Statistics\Sql;
+use DreamFactory\Core\Statistics\Standby;
 use Illuminate\Database\Connection;
 use Illuminate\Support\Facades\DB;
 
@@ -265,5 +268,41 @@ class DriverMatrixTest extends StatsDbTestCase
         $f = json_decode($this->c->table('stat_chain')->where('day', $day)->value('day_facts'), true);
         $this->assertSame(2, $f['sum']['requests']);
         $this->assertSame(2, $f['active_users']);
+    }
+
+    public function testNotesAboutRecordingAndFilesThatTurnUpAgain()
+    {
+        $t = time() - 7200;
+        $line = $this->line(['ts' => $t]);
+        // recorded in memory during a hold; the file turns up again after it was stored
+        $name = gmdate('YmdHi', $t) . '-' . Recorder::PART_HOLD;
+        $path = $this->mem() . '/' . $name . '.seg';
+        file_put_contents($path, $raw = "#0123456789abcdef\n" . $line . $line);
+        Recorder::startHold($this->mem(), 'slow', time() - 90);
+        $this->assertSame(1, Flusher::run()['segments']);
+        file_put_contents($path, $raw);
+        $this->assertSame([0, 1], array_values(array_intersect_key(Flusher::run(), ['segments' => 1, 'duplicates' => 1])));
+        // given up although it is stored: no gap; given up, and a copy turns up: not stored
+        file_put_contents($path, $raw);
+        $this->assertTrue(Standby::giveUp($path, 'backlog', $t));
+        file_put_contents($path, $other = "#fedcba9876543210\n" . $line);
+        $this->assertTrue(Standby::giveUp($path, 'backlog', $t));
+        Recorder::endHold($this->mem());
+        $this->assertGreaterThan(0, Flusher::run(null, ['force' => true])['notes']);
+        file_put_contents($path, $other);
+        $rep = Flusher::run(null, ['force' => true]);
+        $this->assertSame([0, 1], [$rep['segments'], $rep['duplicates']]);
+        $this->assertSame(2, $this->sum('stat_bucket', 'n'));
+        Pauses::addRestart($this->c, Sql::day($t), 1, 40, time());
+        [$r, $paused, $names] = Pauses::recording($this->c, Sql::day(time()));
+        $this->assertSame(2, $r['backup']['n']);
+        $this->assertSame('slow', $r['backup']['periods'][0]['reason']);
+        $this->assertSame([1, 'backlog'], [$r['gaps'][0]['n'], $r['gaps'][0]['reason']]);
+        $this->assertCount(1, $r['gaps']);
+        $this->assertSame(['n' => 1, 's' => 40], $r['restarts']);
+        $this->assertSame('record', $paused[0]['path']);
+        $this->assertNotEmpty($names);
+        $this->assertSame(0, Standby::lost($this->c, Sql::day(time()), time())[0]);
+        $this->assertSame(1, Standby::lost($this->c, Sql::day(time()), time() + 1000)[0]);
     }
 }

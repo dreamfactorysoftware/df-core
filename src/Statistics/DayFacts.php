@@ -119,9 +119,11 @@ final class DayFacts
     }
 
     /**
-     * Facts for day $day. $rows are the day's stat_day rows (with derived columns).
+     * Facts for day $day. $rows are the day's stat_day rows (with derived columns); $requestHours are its requests per
+     * UTC hour and $openDays the totals so far of later days (see DayCloser::openDays()), left out when there are none.
      */
-    public static function compute(Connection $c, int $day, array $rows): array
+    public static function compute(Connection $c, int $day, array $rows, ?array $requestHours = null,
+                                   array $openDays = []): array
     {
         $sum = self::sums($rows);
         $apis = [];
@@ -163,6 +165,12 @@ final class DayFacts
         ];
         if (Sql::day(Sql::dayStart($day) + 86400) % 100 === 1) {
             $facts['month'] = self::month($c, $day, $facts);
+        }
+        if ($requestHours !== null) {
+            $facts['request_hours'] = $requestHours;
+        }
+        if ($openDays !== []) {
+            $facts['open_days'] = $openDays;
         }
 
         return $facts;

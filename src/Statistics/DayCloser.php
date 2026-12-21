@@ -176,8 +176,10 @@ final class DayCloser
         $nameKey = self::nameKey($c);
         $apps = self::builtinApps($c);
 
-        // 1. hourly rows -> daily rows
+        // 1. hourly rows -> daily rows, and the requests of each hour (the 'requests' view)
         $groups = [];
+        $derived = [];
+        $requestHours = array_fill(0, 24, 0);
         $lastId = 0;
         do {
             $batch = $c->table('stat_hour')->where('day', $day)->where('id', '>', $lastId)->orderBy('id')
@@ -189,15 +191,20 @@ final class DayCloser
                 $k = Dims::int($r['day']) . '|' . md5(Canonical::encode($dims));
                 $m = Dims::measures($r);
                 $groups[$k] = isset($groups[$k]) ? Dims::add($groups[$k], $m) : $dims + $m;
+                $derived[$k] ??= self::derive($dims, $nameKey, $apps);
+                $h = Dims::int($r['hour']);
+                if ($h >= 0 && $h < 24) {
+                    $requestHours[$h] += DayFacts::amount('requests', $dims + $derived[$k] + $m);
+                }
             }
         } while (count($batch) === 5000);
         $rows = [];
-        foreach ($groups as $g) {
+        foreach ($groups as $k => $g) {
             $dims = Dims::normalize($g);
-            $rows[] = ['day' => $day] + $dims + ['dims_key' => md5(Canonical::encode($dims))] +
-                self::derive($dims, $nameKey, $apps) + Dims::measures($g);
+            $rows[] = ['day' => $day] + $dims + ['dims_key' => md5(Canonical::encode($dims))] + $derived[$k] +
+                Dims::measures($g);
         }
-        unset($groups);
+        unset($groups, $derived);
 
         // 2. pending adjustments
         $adjust = array_map(fn($r) => (array)$r,
@@ -205,12 +212,15 @@ final class DayCloser
         $ids = array_map(fn($r) => Dims::int($r['id']), $adjust);
 
         // 3. facts, 4. canonical rows, quality
-        $facts = DayFacts::compute($c, $day, $rows);
+        $facts = DayFacts::compute($c, $day, $rows, $requestHours, self::openDays($c, $day, $now, $nameKey, $apps));
         $canon = Canonical::rows($rows);
         $canonAdjust = Canonical::adjustRows($adjust);
         $counters = self::counters($c);
         [$paused, $pausedRows] = Pauses::forDay($c, $day);
-        $quality = self::quality($c, $day, $rows, $adjust, $now, $counters, $paused);
+        [$lost, $lostRows] = Standby::lost($c, $day, $now);
+        [$recording, $gaps, $recordingRows] = Pauses::recording($c, $day, $lost);
+        $pausedRows = array_merge($pausedRows, $recordingRows, $lostRows);
+        $quality = self::quality($c, $day, $rows, $adjust, $now, $counters, array_merge($gaps, $paused), $recording);
         $snapshot = $c->table('stat_snapshot')->where('day', $day)->value('digest');
         $snapshot = ($snapshot === null || $snapshot === '') ? null : (string)$snapshot;
         $envId = Keys::envFor($c, $day);
@@ -272,10 +282,12 @@ final class DayCloser
      * Quality block of a closed day. Counters kept per node (bad, stale, adopted segments, dropped lines, console
      * drops) are reported as their growth since the previous close. $paused (Pauses::forDay()) lists the self-pauses
      * of this day and of earlier days stored after those closed, as "paused" (only when there are any);
-     * enabled_all_day is 0 when recording paused during the day.
+     * enabled_all_day is 0 when requests of the day could not be recorded. $recording (Pauses::recording()) says how
+     * requests were recorded while the storage was in trouble, as "recording" (only when there is something to say);
+     * its part "reduced" is the number of requests counted with fewer facts, the same as fallback_rows.
      */
     public static function quality(Connection $c, int $day, array $rows, array $adjust, int $now,
-                                   ?array $counters = null, array $paused = []): array
+                                   ?array $counters = null, array $paused = [], array $recording = []): array
     {
         $q = array_fill_keys(array_keys(self::QUALITY_FLAGS), 0);
         $noData = true;
@@ -332,6 +344,12 @@ final class DayCloser
             $h = Dims::int($ref) % 100;
             $perHour[$h] = ($perHour[$h] ?? 0) + 1;
         }
+        if ($q['fallback_rows'] > 0) {
+            $recording['reduced'] = ['n' => $q['fallback_rows']];
+        }
+        foreach ($recording['gaps'] ?? [] as $i => $g) {
+            $recording['gaps'][$i]['nodes'] = max($g['nodes'], count($nodes));
+        }
         $delta = self::counterDelta($c, $counters);
         $collapse = json_decode((string)Sql::state($c, 'collapse:' . $day), true);
         $journal = Sql::state($c, 'journal:status');
@@ -363,10 +381,42 @@ final class DayCloser
                 'no_data'                  => ($noData && $adjust === []) ? 1 : 0,
                 'version_changes'          => $versions,
                 'clone_hint'               => substr(hash('sha256', implode(',', $keys)), 0, 16),
-            ] + ($paused === [] ? [] : ['paused' => array_values($paused)]);
+            ] + ($paused === [] ? [] : ['paused' => array_values($paused)]) +
+            ($recording === [] ? [] : ['recording' => $recording]);
     }
 
-    /** False when recording paused on some node during $day. */
+    /**
+     * Totals so far of the days after $day that are not due to close yet: [{day, requests, calls, entries}], oldest
+     * first. An installation that is shut down before they close has at least reported these figures.
+     */
+    private static function openDays(Connection $c, int $day, int $now, string $nameKey, array $apps): array
+    {
+        $by = ['day', 'kind', 'channel', 'origin', 'service_id', 'service_type', 'status', 'stop', 'app_id', 'admin',
+            'mcp_method'];
+        $g = $c->getQueryGrammar();
+        $sel = implode(', ', array_map([$g, 'wrap'], $by)) . ', SUM(' . $g->wrap('n') . ') AS s, SUM(' .
+            $g->wrap('units') . ') AS u';
+        $out = [];
+        foreach ($c->table('stat_hour')->where('day', '>', $day)->where('kind', LineFormat::KIND_ENTRY)->groupBy($by)
+                     ->selectRaw($sel)->get() as $r) {
+            $r = (array)$r;
+            $d = Dims::int($r['day']);
+            if (self::due($d, $now, $now)) {
+                continue;   // closes in this run or the next one
+            }
+            $r = ['n' => $r['s'], 'units' => $r['u'], 'tool' => ''] + $r;
+            $r += self::derive($r, $nameKey, $apps);
+            $out[$d] ??= ['day' => $d, 'requests' => 0, 'calls' => 0, 'entries' => 0];
+            foreach (['requests', 'calls', 'entries'] as $view) {
+                $out[$d][$view] += DayFacts::amount($view, $r);
+            }
+        }
+        ksort($out);
+
+        return array_values($out);
+    }
+
+    /** False when requests of $day could not be recorded on some node. */
     private static function recordedAllDay(int $day, array $paused): bool
     {
         foreach ($paused as $p) {

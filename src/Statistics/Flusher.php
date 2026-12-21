@@ -163,13 +163,27 @@ final class Flusher
         $all = !empty($opts['all']);
         $current = $all || !empty($opts['current']);
         $groups = [];
+        $others = [];
         if ($mem !== null) {
             NodeFiles::touch($mem . DIRECTORY_SEPARATOR . self::CLAIM_FILE);
             Standby::fit($mem, [Recorder::PART_MEMORY => $mem], $myKey, Recorder::memoryLimit($mem), $now);
-            if (Standby::takeMarker($mem) && $all) {
+            $taken = Standby::takeMarker($mem);
+            // the other private directory of this node had the role of memory while this one could not be used, or
+            // the other way round: its hold ends, and its notes and gap marker are stored too (its files are stored
+            // with the temp directory)
+            foreach (Recorder::places() as $root) {
+                $other = $root === null ? null : $root . DIRECTORY_SEPARATOR . $myKey;
+                if ($other !== null && $other !== $mem && @is_file($other . DIRECTORY_SEPARATOR . Recorder::GAP_FILE)) {
+                    Recorder::endHold($other);
+                    $taken = Standby::takeMarker($other) || $taken;
+                    $others[] = $other;
+                }
+            }
+            if ($taken && $all) {
                 usleep(self::LOCK_PAUSE_US);
             }
         }
+        $others = array_values(array_filter($others, fn($d) => Pauses::pending($d, $all)));
         if ($backoff) {
             return;
         }
@@ -182,8 +196,9 @@ final class Flusher
             }
             $groups = array_merge($groups, self::siblingGroups(dirname($mem), $myKey, $now, $all, $rep));
         }
-        if ($groups !== [] || Pauses::pending(null, $all) || ($mem !== null && Standby::beatDue($mem, $now))) {
-            self::ingest($b, $opts, $now, $groups, true, false, $db, $rep);
+        if ($groups !== [] || $others !== [] || Pauses::pending(null, $all) ||
+            ($mem !== null && Standby::beatDue($mem, $now))) {
+            self::ingest($b, $opts, $now, $groups, true, false, $db, $rep, $others);
         }
     }
 
@@ -257,7 +272,7 @@ final class Flusher
 
     /** Stores the files of $groups; the first pass also stores the notes for the day's report. */
     private static function ingest(Budget $b, array $opts, int $now, array $groups, bool $memory, bool $noFiles,
-        array &$db, array &$rep): void
+        array &$db, array &$rep, array $notes = []): void
     {
         $myKey = NodeIdentity::key();
         $all = !empty($opts['all']);
@@ -313,6 +328,9 @@ final class Flusher
             }
             if ($memory && Pauses::pending(null, $all)) {
                 $rep['notes'] = Pauses::fold($c, $myId, $now, null, $all);
+            }
+            foreach ($notes as $dir) {
+                $rep['notes'] = ($rep['notes'] ?? 0) + Pauses::fold($c, $myId, $now, $dir, $all);
             }
             if ($rep['bad'] > $bad) {
                 self::bumpNode($c, $myId, ['bad_segments' => $rep['bad'] - $bad]);

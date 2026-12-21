@@ -1503,8 +1503,9 @@ final class Recorder
     /**
      * This node's private directory in memory: <shm>/df-stat-<hash>-<user id>/<node key>, created together with its
      * reserved files when missing. Where there is no file system in memory (Windows, macOS), or it has no room for
-     * them, the same directory under the temp directory takes its role. Null when neither can be used: requests are
-     * then written to the storage directly.
+     * them, or its files cannot be written (a file system mounted read-only, changed permissions), the same directory
+     * under the temp directory takes its role. Null when neither can be used: requests are then written to the storage
+     * directly.
      */
     public static function memory(bool $create = true): ?string
     {
@@ -1515,12 +1516,27 @@ final class Recorder
             $dir = $root . DIRECTORY_SEPARATOR . self::nodeKey();
             $gap = $dir . DIRECTORY_SEPARATOR . self::GAP_FILE;
             clearstatcache(true, $gap);
-            if (@is_file($gap) || ($create && self::makeMemory($dir))) {
+            if ((@is_file($gap) || ($create && self::makeMemory($dir))) && self::writable($dir)) {
                 return $dir;
             }
         }
 
         return null;
+    }
+
+    /**
+     * True when the recorders' lock file in $dir opens for writing (and is made again if it was removed). Every request
+     * needs that to use a place, and a place where it fails would take no request at all, not even in the gap marker.
+     */
+    private static function writable(string $dir): bool
+    {
+        $h = @fopen($dir . DIRECTORY_SEPARATOR . self::SLOT . '0', 'c');
+        if ($h === false) {
+            return false;
+        }
+        @fclose($h);
+
+        return true;
     }
 
     /**

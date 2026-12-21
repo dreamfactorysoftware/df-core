@@ -326,6 +326,52 @@ class StandbyTest extends StatsDbTestCase
         $this->assertSame(2, $this->sum('stat_bucket', 'n'));
     }
 
+    public function testMemoryThatCannotBeWrittenIsNotUsedAndWhatWasKeptElsewhereIsStoredOnce()
+    {
+        $shm = $this->mem();
+        // the file system in memory refuses writes from now on (mounted read-only): its lock file no longer opens
+        $lock = $shm . '/' . Recorder::SLOT . '0';
+        unlink($lock);
+        mkdir($lock);
+        $this->assertSame([SegmentWriter::CREATED, 'storage', 0], $this->append(), 'a working storage still takes it');
+        $temp = SegmentWriter::tempRoot() . '/' . NodeIdentity::key();
+        $this->assertSame($temp, Recorder::memory(), 'the temp directory takes the role of memory');
+        $this->breakStorage();
+        $this->assertSame([SegmentWriter::CREATED, 'temp', Recorder::PART_HOLD], $this->append(2));
+        $this->assertSame('failed', Standby::hold()[1]);
+        // what no place takes is counted there
+        $t = time();
+        $this->assertTrue(Recorder::addGap($temp, 3, 1, $t, $t));
+        // memory works again: what the temp directory holds is stored once, its count and its hold too
+        rmdir($lock);
+        file_put_contents($lock, 'x');
+        SegmentWriter::$hooks = null;
+        $this->assertSame($shm, Recorder::memory());
+        $this->assertSame('storage', $this->append()[1]);
+        Flusher::run(null, ['all' => true, 'wait_ms' => 0]);
+        Flusher::run(null, ['all' => true, 'wait_ms' => 0]);
+        $this->assertSame(4, $this->sum('stat_bucket', 'n'));
+        $this->assertSame([], $this->segments($temp));
+        $rows = array_values($this->state(Pauses::RECORDING));
+        $this->assertCount(1, $rows);
+        $this->assertSame([[$t, $t, 3, 1, 'no_place']], $rows[0]['gaps']);
+        $this->assertSame('failed', $rows[0]['holds'][0][2]);
+        $this->assertFileDoesNotExist($temp . '/' . Recorder::HOLD_FILE);
+        $this->assertSame(0, Flusher::run(null, ['all' => true, 'wait_ms' => 0])['segments']);
+        $this->assertCount(1, $this->state(Pauses::RECORDING), 'nothing twice');
+        $this->assertSame([[$t, $t, 3, 1, 'no_place']], array_values($this->state(Pauses::RECORDING))[0]['gaps']);
+        $this->assertCount(1, array_values($this->state(Pauses::RECORDING))[0]['holds']);
+    }
+
+    public function testALockFileThatWasRemovedIsMadeAgain()
+    {
+        $shm = $this->mem();
+        unlink($shm . '/' . Recorder::SLOT . '0');
+        $this->assertSame([SegmentWriter::CREATED, 'storage', 0], $this->append());
+        $this->assertSame($shm, Recorder::memory());
+        $this->assertFileExists($shm . '/' . Recorder::SLOT . '0');
+    }
+
     // ---- access to the storage outside the recorder ---------------------------------------------------------------
 
     public function testMaintenanceLeavesTheStorageAloneDuringAHold()

@@ -127,6 +127,7 @@ class EnvFactsTest extends StatsDbTestCase
         $file = $this->dir . '/not-a-directory';
         file_put_contents($file, 'x');
         $this->setConfig(['df.stats.path' => $file]);
+        $this->noMemory();
         NodeFiles::reset();
         $this->assertSame('no_node_dir', EnvFacts::maybeRefresh($this->c, $id, time()));
         $this->assertNull($this->env($id));

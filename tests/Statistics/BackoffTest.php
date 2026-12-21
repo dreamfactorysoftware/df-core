@@ -45,12 +45,12 @@ class BackoffTest extends StatsDbTestCase
     public function testThePauseIsSharedByTheProcessesOfTheNode()
     {
         Backoff::failed('db', 'db_busy');
-        $this->assertFileExists($this->nodeDir() . '/' . Backoff::FILE);
+        $this->assertFileExists($this->mem() . '/' . Backoff::FILE);
         Backoff::reset();   // another process: nothing in memory
         $this->assertSame('db_busy', Backoff::active('db')['reason']);
         $this->assertTrue(Backoff::status()['db']['active']);
         Backoff::succeeded('db');
-        $this->assertFileDoesNotExist($this->nodeDir() . '/' . Backoff::FILE);
+        $this->assertFileDoesNotExist($this->mem() . '/' . Backoff::FILE);
     }
 
     public function testFlushFailurePausesTheNodeAndRecoversAutomatically()
@@ -124,11 +124,8 @@ class BackoffTest extends StatsDbTestCase
         $t = time() - 3600;
         $this->segment($t, $this->line(['ts' => $t]));
         $this->setConfig(['df.stats.path' => '/proc/df-stats-not-writable']);
+        $this->noMemory();
         NodeFiles::reset();
-        $tempRoot = SegmentWriter::tempRoot();
-        if (is_dir($tempRoot)) {
-            $this->markTestSkipped('the temp-dir root exists on this machine');
-        }
         $this->assertSame('busy', Flusher::run(null, ['lock_required' => true])['stopped']);
     }
 
@@ -155,9 +152,9 @@ class BackoffTest extends StatsDbTestCase
         }
         $limit = ini_get('max_execution_time');
         // the request ended without sending its response the usual way (exit): the client may still wait
-        Flusher::onSegmentCreated($this->nodeDir(), gmdate('YmdHi') . '.seg', $now, false);
+        Flusher::onSegmentCreated(gmdate('YmdHi') . '.seg', $now, false);
         $this->assertSame(0, $this->rows('stat_segment'));
-        Flusher::onSegmentCreated($this->nodeDir(), gmdate('YmdHi') . '.seg', $now, true);
+        Flusher::onSegmentCreated(gmdate('YmdHi') . '.seg', $now, true);
         $this->assertSame(Flusher::MIN_CLOSED, $this->rows('stat_segment'));
         $this->assertSame($limit, ini_get('max_execution_time'));
     }
@@ -175,7 +172,7 @@ class BackoffTest extends StatsDbTestCase
             usleep(150000);
         });
         $t = microtime(true);
-        Flusher::onSegmentCreated($this->nodeDir(), gmdate('YmdHi') . '.seg', $now, true);
+        Flusher::onSegmentCreated(gmdate('YmdHi') . '.seg', $now, true);
         $this->assertLessThan(Sql::WEB_RUN_SECONDS + 0.5, microtime(true) - $t);
         $this->assertSame('db_busy', Backoff::active('db')['reason']);
         $this->assertSame(0.0, Sql::$deadline);

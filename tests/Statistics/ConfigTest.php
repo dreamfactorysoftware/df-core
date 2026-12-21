@@ -51,7 +51,7 @@ class ConfigTest extends StatsTestCase
         $this->assertSame('production', Config::environment());
         $this->assertSame('auto', Config::inlineFlush());
         $this->assertSame(400, Config::retentionDays());
-        $this->assertSame(1, Config::segmentCapMb());
+        $this->assertSame(64, Config::segmentCapMb(), 'never below 64');
         $this->assertSame('http://proxy.example:3128', Config::checkinProxy());
         $this->setConfig(['df.stats.environment' => 'staging']);
         $this->assertSame('non-production', Config::environment());

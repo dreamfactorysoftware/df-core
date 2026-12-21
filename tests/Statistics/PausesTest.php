@@ -24,8 +24,8 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Artisan;
 
 /**
- * Parts of request statistics pause themselves after repeated failures or slow work, never affecting requests, and
- * each pause reaches the quality block of its day.
+ * Parts of request statistics pause themselves after repeated failures, never affecting requests, and each pause
+ * reaches the quality block of its day. Recording never pauses.
  */
 class PausesTest extends StatsClosedTestCase
 {
@@ -59,86 +59,39 @@ class PausesTest extends StatsClosedTestCase
 
     private function noted(): array
     {
-        $f = $this->nodeDir() . '/' . Pauses::FILE;
+        $f = $this->mem() . '/' . Pauses::FILE;
 
         return is_file($f) ? array_map(fn($l) => json_decode($l, true),
             array_values(array_filter(explode("\n", file_get_contents($f))))) : [];
     }
 
-    public function testRepeatedErrorsPauseRecordingWithoutAffectingRequests()
+    public function testRecordingNeverPauses()
     {
         Flusher::$early = false;
         $this->assertSame(SegmentWriter::CREATED, $this->request()[0]);
-        $calls = 0;
-        SegmentWriter::$hooks = ['after_open' => function () use (&$calls) {
-            $calls++;
-            throw new \RuntimeException('disk trouble');
-        }];
-        $now = time();
-        for ($i = 0; $i < Recorder::FAULT_LIMIT; $i++) {
-            $this->request();
+        // every write to the storage fails, then every write is slow: each request is recorded all the same
+        SegmentWriter::$hooks = ['write' => fn($fh, string $lines) =>
+            str_starts_with(stream_get_meta_data($fh)['uri'], $this->dir . '/') ? false : fwrite($fh, $lines)];
+        for ($i = 0; $i < 30; $i++) {
+            $this->assertContains($this->request()[0], [SegmentWriter::CREATED, SegmentWriter::APPENDED]);
         }
-        $this->assertSame(Recorder::FAULT_LIMIT, $calls);
-        $this->assertSame(Recorder::FAULT_LIMIT, Recorder::$errors);
-        $until = Recorder::pausedUntil();
-        $this->assertGreaterThanOrEqual($now + Recorder::PAUSE_FIRST, $until);
-        $this->assertLessThanOrEqual(time() + Recorder::PAUSE_FIRST, $until);
-        // paused: the buffer is not touched at all
-        $this->request();
-        $this->assertSame(Recorder::FAULT_LIMIT, $calls);
-        $this->assertSame([], Recorder::$lastWrite);
-        $n = $this->noted();
-        $this->assertCount(1, $n);
-        $this->assertSame(['record', 'error', $until], [$n[0]['c'], $n[0]['r'], $n[0]['u']]);
-        $this->assertCount(1, $this->logged);
-        $this->assertStringContainsString('recording paused until', $this->logged[0]);
-        $this->assertStringContainsString('Requests are not affected', $this->logged[0]);
-        Artisan::call('df:stats', ['action' => 'status']);
-        $this->assertMatchesRegularExpression('/paused \(record\)\s*\|\s*until /', Artisan::output());
-        // after the pause recording resumes
-        touch($this->nodeDir() . '/' . Recorder::PAUSE_FILE, time() - 1);
         SegmentWriter::$hooks = null;
-        $this->assertNotSame([], $this->request());
-        $this->assertSame(0, Recorder::pausedUntil());
-    }
-
-    public function testSlowWritesPauseAndRepeatedPausesGrowThenStartOver()
-    {
-        $this->request();
-        $faults = $this->nodeDir() . '/' . Recorder::FAULT_FILE;
-        // one very slow write pauses at once
-        Recorder::$verySlow = 0.0;
-        $now = time();
-        $this->request();
-        $this->assertGreaterThanOrEqual($now + Recorder::PAUSE_FIRST, Recorder::pausedUntil());
-        $this->assertSame('very_slow', $this->noted()[0]['r']);
-        // slow writes count twice: five within the window pause
-        Recorder::$verySlow = 2.0;
         Recorder::$slow = 0.0;
-        $end = time() - 10;
-        touch($this->nodeDir() . '/' . Recorder::PAUSE_FILE, $end);
-        file_put_contents($faults, json_encode(['s' => 0, 'w' => 0, 'l' => 1, 'e' => $end]));
-        for ($i = 0; $i < 4; $i++) {
-            $this->request();
+        for ($i = 0; $i < 30; $i++) {
+            $this->assertContains($this->request()[0], [SegmentWriter::CREATED, SegmentWriter::APPENDED]);
         }
-        $this->assertSame(0, Recorder::pausedUntil());
-        $this->request();
-        // the second pause within an hour of the first lasts twice as long
-        $u = Recorder::pausedUntil();
-        $this->assertGreaterThanOrEqual(time() - 1 + 2 * Recorder::PAUSE_FIRST, $u);
-        $this->assertLessThanOrEqual(time() + 2 * Recorder::PAUSE_FIRST, $u);
-        // more than an hour after the last pause ended, it starts over
-        $end = time() - Recorder::PAUSE_MAX - 10;
-        touch($this->nodeDir() . '/' . Recorder::PAUSE_FILE, $end);
-        file_put_contents($faults, json_encode(['s' => time(), 'w' => 8, 'l' => 6, 'e' => $end]));
-        $this->request();
-        $this->assertLessThanOrEqual(time() + Recorder::PAUSE_FIRST, Recorder::pausedUntil());
-        $this->assertGreaterThan(0, Recorder::pausedUntil());
-        // never more than an hour, and a marker set further ahead is ignored
-        touch($this->nodeDir() . '/' . Recorder::PAUSE_FILE, time() + Recorder::PAUSE_MAX + 600);
-        $this->assertSame(0, Recorder::pausedUntil());
-        Recorder::$slow = 0.25;
-        $this->assertSame(SegmentWriter::APPENDED, $this->request()[0]);
+        $this->assertSame(0, Recorder::$errors);
+        Artisan::call('df:stats', ['action' => 'status']);
+        $out = Artisan::output();
+        $this->assertStringNotContainsString('paused (record)', $out);
+        $this->assertMatchesRegularExpression('/recording\s*\|\s*the storage cannot be written since /', $out);
+        $this->assertStringContainsString('not shown: the storage does not answer', $out);
+        $rep = Flusher::run(null, ['all' => true, 'wait_ms' => 0]);
+        $this->assertSame(60, $rep['lines'], 'those in memory');
+        $this->assertSame('waiting', $rep['storage']);
+        Recorder::endHold($this->mem());
+        Flusher::run(null, ['all' => true, 'wait_ms' => 0]);
+        $this->assertSame(61, $this->sum('stat_bucket', 'n'));
     }
 
     public function testPausesReachTheQualityBlockOfTheirDayAndTheReport()
@@ -147,15 +100,14 @@ class PausesTest extends StatsClosedTestCase
         $start = Sql::dayStart($day);
         $this->stageDay($day);
         $this->stageDay(20261202);
-        $dir = $this->nodeDir();
-        @mkdir($dir, 0775, true);
+        $dir = $this->mem();
         Pauses::note('record', 'slow', $start + 3600, $start + 3600 + 120, $dir);
         Pauses::note('db', 'db_unavailable', $start + 7200, $start + 7200 + 60, $dir);
         Pauses::note('db', 'db_unavailable', $start + 9000, $start + 9000 + 240, $dir);
         // across midnight: 300 seconds on the first day, 60 on the next
         Pauses::note('send', 'dns', $start + 86400 - 300, $start + 86400 + 60, $dir);
         $rep = Flusher::run(Budget::unlimited(), ['force' => true, 'now' => $start + 4 * 86400]);
-        $this->assertSame(4, $rep['pauses']);
+        $this->assertSame(4, $rep['notes']);
         $this->assertFileDoesNotExist($dir . '/' . Pauses::FILE);
         $this->closeThrough($day, 20261202);
         $q = json_decode($this->c->table('stat_chain')->where('day', $day)->value('quality'), true);
@@ -187,8 +139,7 @@ class PausesTest extends StatsClosedTestCase
     {
         $this->stageDay(20261201);
         $this->closeThrough(20261201, 20261201);
-        $dir = $this->nodeDir();
-        @mkdir($dir, 0775, true);
+        $dir = $this->mem();
         Pauses::note('rollup', 'error', Sql::dayStart(20261201) + 60, Sql::dayStart(20261201) + 120, $dir);
         Flusher::run(Budget::unlimited(), ['force' => true]);
         $this->stageDay(20261202);
@@ -226,7 +177,7 @@ class PausesTest extends StatsClosedTestCase
         // after the pause it closes
         DayCloser::$beforeClose = null;
         Backoff::reset();
-        @unlink($this->nodeDir() . '/' . Backoff::FILE);
+        @unlink($this->mem() . '/' . Backoff::FILE);
         $rep = $this->closeThrough(20261201, 20261202);
         $this->assertSame([20261202], $rep['closed']);
     }

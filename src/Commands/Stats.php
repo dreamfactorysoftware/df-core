@@ -19,6 +19,7 @@ use DreamFactory\Core\Statistics\Report;
 use DreamFactory\Core\Statistics\Rollup;
 use DreamFactory\Core\Statistics\SegmentWriter;
 use DreamFactory\Core\Statistics\Sql;
+use DreamFactory\Core\Statistics\Standby;
 use DreamFactory\Core\Statistics\Statistics;
 use DreamFactory\Core\Statistics\Tables;
 use DreamFactory\Core\Statistics\Verifier;
@@ -131,14 +132,17 @@ class Stats extends Command
     private function storageLine(array $st): string
     {
         $parts = [];
-        if ($st['this_node'] === 'temp_dir') {
+        if ($st['this_node'] === 'memory') {
+            $parts[] = 'this node keeps requests in memory and stores them from there: ' . $st['path'] .
+                ' is slow, does not answer or cannot be written';
+        } elseif ($st['this_node'] === 'temp_dir') {
             $parts[] = 'this node cannot write ' . $st['path'] . ', buffering in ' . SegmentWriter::tempRoot();
         } elseif ($st['this_node'] === 'none') {
             $parts[] = 'this node cannot write ' . $st['path'] . ' or the temp directory';
         }
         if ($st['unwritable_nodes'] > 0) {
-            $parts[] = $st['unwritable_nodes'] . ' node(s) without a writable buffer directory (requests there are' .
-                ' counted as dropped)';
+            $parts[] = $st['unwritable_nodes'] . ' node(s) with slow or unwritable storage (requests there are kept in' .
+                ' memory and stored from there)';
         }
 
         return $parts === [] ? 'ok' : implode('; ', $parts);
@@ -196,8 +200,7 @@ class Stats extends Command
         if (!function_exists('posix_geteuid') || posix_geteuid() !== 0) {
             return;
         }
-        $owner = @fileowner(storage_path());
-        if ($owner !== false && $owner !== 0) {
+        if (Standby::installOwner()[0] !== 0) {
             config(['logging.default' => 'stderr']);
             Flusher::$noNewFiles = true;
             Journal::$mayCreate = false;
@@ -214,21 +217,8 @@ class Stats extends Command
                 ($alias !== '' ? ' (given as ' . $alias . ')' : ''))],
             ['this node', NodeIdentity::key() . ' (' . PHP_SAPI . ')'],
         ];
-        foreach (SegmentWriter::roots() as $root) {
-            foreach (@glob($root . DIRECTORY_SEPARATOR . '*', GLOB_ONLYDIR) ?: [] as $dir) {
-                $files = @glob($dir . DIRECTORY_SEPARATOR . '*.{seg,ing}', GLOB_BRACE) ?: [];
-                $bytes = 0;
-                foreach ($files as $f) {
-                    $bytes += (int)@filesize($f);
-                }
-                $tick = @filemtime($dir . DIRECTORY_SEPARATOR . Flusher::TICK_FILE);
-                $rows[] = ['buffer ' . basename($dir) . ($root === SegmentWriter::tempRoot() ? ' (temp dir)' : ''), count($files) . ' file(s), ' . $bytes . ' bytes' .
-                    ($tick ? ', last tick ' . gmdate('Y-m-d H:i:s', $tick) . 'Z' : '')];
-            }
-        }
-        if (($until = Recorder::pausedUntil()) > 0) {
-            $rows[] = ['paused (record)', 'until ' . gmdate('Y-m-d\TH:i:s\Z', $until) . ' after repeated faults ' .
-                'writing the buffer (see the log); requests meanwhile are not recorded'];
+        foreach ($this->bufferRows() as $row) {
+            $rows[] = $row;
         }
         foreach (Backoff::status() as $ch => $b) {
             $rows[] = ['paused (' . $ch . ')', $b['active'] ?
@@ -280,7 +270,55 @@ class Stats extends Command
         return 0;
     }
 
-    /** Creates the statistics tables that are missing and adds missing keys (also: repair). */
+    /** Status rows of the places where requests are buffered; nothing here waits for a storage that does not answer. */
+    private function bufferRows(): array
+    {
+        $rows = [];
+        $mem = Recorder::memory(false);
+        if ($mem !== null) {
+            $tick = @filemtime($mem . DIRECTORY_SEPARATOR . Flusher::TICK_FILE);
+            $rows[] = ['memory', $this->bufferLine($mem) . ' in ' . $mem .
+                ($tick ? ', last tick ' . gmdate('Y-m-d H:i:s', $tick) . 'Z' : '')];
+        }
+        $hold = Standby::hold();
+        if ($hold !== null) {
+            $what = ['slow' => 'the storage is slow', 'failed' => 'the storage cannot be written',
+                'hung' => 'the storage does not answer'][$hold[1]] ?? 'the storage is not used';
+            $rows[] = ['recording', $what . ' since ' . gmdate('Y-m-d H:i:s', $hold[0]) . 'Z; requests go to memory ' .
+                'and are stored from there'];
+        }
+        $dirs = Standby::withStorage(function () {
+            $out = [];
+            foreach (SegmentWriter::roots() as $root) {
+                foreach (@glob($root . DIRECTORY_SEPARATOR . '*', GLOB_ONLYDIR) ?: [] as $dir) {
+                    if (preg_match('/^[0-9a-f]{16}(\.adopt\.[0-9a-f]{16})?$/', basename($dir))) {
+                        $out[] = ['buffer ' . basename($dir) . ($root === SegmentWriter::tempRoot() ? ' (temp dir)' : ''),
+                            $this->bufferLine($dir)];
+                    }
+                }
+            }
+
+            return $out;
+        }, null, 10.0);
+
+        return array_merge($rows, $dirs ?? [['buffer', $hold !== null ? 'not shown: the storage does not answer' :
+            'not shown: another run is working on it']]);
+    }
+
+    private function bufferLine(string $dir): string
+    {
+        $files = 0;
+        $bytes = 0;
+        foreach (@scandir($dir) ?: [] as $f) {
+            if (preg_match('/^\d{12}.*\.(?:seg|ing|mov)$/', $f)) {
+                $files++;
+                $bytes += (int)@filesize($dir . DIRECTORY_SEPARATOR . $f);
+            }
+        }
+
+        return $files . ' file(s), ' . $bytes . ' bytes';
+    }
+
     /** Status rows of Report::environment(): nodes by declaration and the warnings. */
     protected function environmentRows(array $env): array
     {
@@ -315,6 +353,7 @@ class Stats extends Command
         return $rows;
     }
 
+    /** Creates the statistics tables that are missing and adds missing keys (also: repair). */
     protected function doInstall(): int
     {
         $rep = Tables::install(Sql::connection());
@@ -416,9 +455,16 @@ class Stats extends Command
     {
         $rep = Flusher::run(Budget::unlimited(), ['all' => (bool)$this->option('all'), 'force' => true,
             'ignore_backoff' => true, 'lock_required' => false, 'lock_wait' => 10]);
+        if ($this->option('all') && $rep['stopped'] === null) {
+            Flusher::noteCleanStop();
+        }
         $this->printReport($rep);
         if ($rep['stopped'] !== null) {
             $this->warn('Stopped: ' . $rep['stopped'] . ' (the buffered requests stay for the next run).');
+        }
+        if (($rep['storage'] ?? null) !== null) {
+            $this->warn('The files on the storage stay for a later run: ' . ($rep['storage'] === 'busy' ?
+                'another run is working on them.' : 'the storage does not answer.'));
         }
 
         return 0;
@@ -618,9 +664,14 @@ class Stats extends Command
             return 1;
         }
         try {
-            $rep = Verifier::rebuild($lease, (bool)$this->option('dry-run'));
+            $rep = Standby::withStorage(fn() => Verifier::rebuild($lease, (bool)$this->option('dry-run')), null, 10.0);
         } finally {
             $lease->release(time());
+        }
+        if ($rep === null) {
+            $this->error('The journal cannot be read now: the storage does not answer or another run is working on it.');
+
+            return 1;
         }
         $this->printReport($rep);
 
@@ -651,6 +702,9 @@ class Stats extends Command
         if (($r['reason'] ?? '') === 'root_run') {
             $this->warn('Nothing was sent: as root, df:stats creates no files, and every report sent is kept in a ' .
                 'file. Run it as the user of the web server.');
+        } elseif (($r['reason'] ?? '') === 'storage_wait') {
+            $this->warn('Nothing was sent: every report sent is kept in a file, and the storage does not answer. ' .
+                'The report is sent when it does.');
         } elseif (!$r['sent'] && ($r['reason'] ?? '') !== 'nothing_pending') {
             $this->warn('The report could not be sent to ' . Checkin::URL . '. It stays on this server. ' .
                 Checkin::OFFLINE_HINT);

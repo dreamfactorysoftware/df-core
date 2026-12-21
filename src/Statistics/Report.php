@@ -442,13 +442,19 @@ final class Report
     }
 
     /**
-     * Buffer storage health: nodes seen in the last day whose last flush found no writable buffer directory (their
-     * requests are then counted as dropped), and whether this node writes to its configured directory.
+     * Buffer storage health: nodes seen in the last day whose storage was slow or not writable at their last flush
+     * (their requests go to memory and are stored from there), and where this node records: 'ok' (its configured
+     * directory) or 'memory'; without a private directory (see Recorder::memory()) 'ok', 'temp_dir' or 'none'.
      */
     public static function storage(Connection $c, int $now): array
     {
         $configured = Config::path();
-        $local = Flusher::writableDir($configured) ? 'ok' : (Flusher::storageOk() ? 'temp_dir' : 'none');
+        if (Recorder::memory(false) !== null) {
+            $local = Standby::hold() === null &&
+                Standby::withStorage(fn() => Flusher::writableDir($configured), true) ? 'ok' : 'memory';
+        } else {
+            $local = Flusher::writableDir($configured) ? 'ok' : (Flusher::storageOk() ? 'temp_dir' : 'none');
+        }
 
         return [
             'this_node'        => $local,

@@ -3,10 +3,11 @@
 namespace DreamFactory\Core\Statistics;
 
 /**
- * Small files that belong to this node and live in its buffer directory: the run lock, the backoff state, log
- * throttle markers and the dropped-request counter.
+ * Small files that belong to this node: the run locks, the backoff state, log throttle markers and the notes for the
+ * day's report. They live in the node's private directory in memory (see Recorder::memory()), so they can be used
+ * while the storage does not answer; if they are lost, each costs one attempt more. Without such a directory they live
+ * in the node's directory under the first segment root that can be written.
  *
- * The node directory is the one under the first segment root that exists and can be written (or can be created).
  * A console run as root never leaves root-owned files there: a directory or file it creates is given the owner and
  * group of the directory it is created in. Every function here returns quietly when the file system refuses.
  */
@@ -15,17 +16,21 @@ final class NodeFiles
     private static ?string $dir = null;
 
     /**
-     * This node's directory under the first usable root, or null when none can be used. With $create false a missing
-     * directory is not created (readers: there is nothing to read yet).
+     * This node's directory for small files, or null when there is none. With $create false a missing directory is not
+     * created (readers: there is nothing to read yet).
      */
     public static function dir(bool $create = true): ?string
     {
-        if (self::$dir !== null) {
-            return self::$dir;
-        }
         try {
+            $mem = Recorder::memory($create);
+            if ($mem !== null) {
+                return $mem;
+            }
+            if (self::$dir !== null) {
+                return self::$dir;
+            }
             $key = NodeIdentity::key();
-            foreach (SegmentWriter::usableRoots() as $root) {
+            foreach (SegmentWriter::roots() as $root) {
                 $d = $root . DIRECTORY_SEPARATOR . $key;
                 if (@is_dir($d)) {
                     if (@is_writable($d)) {

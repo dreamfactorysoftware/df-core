@@ -81,8 +81,8 @@ final class Tick
 
     private static function send(string $segmentName): bool
     {
-        if (Backoff::active('db') !== null) {
-            // the tick would find the database paused too: keep the worker free
+        if (Backoff::active('db') !== null && !Standby::halfFull()) {
+            // the tick would find the database paused too: keep the worker free, unless buffered files need compacting
             return false;
         }
         $tls = self::https($_SERVER);

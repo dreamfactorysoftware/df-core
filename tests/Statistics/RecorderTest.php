@@ -298,6 +298,9 @@ class RecorderTest extends StatsTestCase
             require ' . var_export($src . '/Recorder.php', true) . ';
             use DreamFactory\\Core\\Statistics\\Recorder;
             use DreamFactory\\Core\\Statistics\\StatContext;
+            Recorder::$shm = ' . var_export($this->shm, true) . ';
+            Recorder::$shmSpace = fn() => [100, 100];
+            Recorder::asUser(posix_geteuid());   // as in a web worker (only a console run as root asks for the owner)
             $_SERVER["REQUEST_URI"] = "/api/v2/db/_table/t";
             Recorder::bootSkip($_SERVER);
             Recorder::armForTest();
@@ -307,8 +310,22 @@ class RecorderTest extends StatsTestCase
                 "bytes" => 2, "streamed" => false, "dur_ms" => 3, "requestor" => 1, "app_id" => 0, "role_id" => 0,
                 "user_id" => 0, "admin" => 0, "agent_id" => 0, "hop" => null, "trace8_in" => "", "flags" => 0];
             Recorder::classify("GET", "X\\\\RestController", null, true, "db", "api/v2/db/_table/t");
-            $r = Recorder::append(Recorder::buildLines($cap, StatContext::snapshot(), time()), time());
-            echo json_encode(["status" => $r[0], "dir" => $r[1], "asked" => $asked]);';
+            $lines = Recorder::buildLines($cap, StatContext::snapshot(), time());
+            $r = Recorder::append($lines, time());
+            // the storage hangs (another process is in the slot for some seconds), then memory is full too
+            $slots = [];
+            foreach ([0, 1] as $i) {
+                $slots[$i] = fopen(Recorder::memory() . "/" . Recorder::SLOT . $i, "c");
+                flock($slots[$i], LOCK_EX);
+                touch(Recorder::memory() . "/" . Recorder::SLOT . $i, time() - 10);
+            }
+            $m = Recorder::append($lines, time());
+            Recorder::shortLine($_SERVER, time());
+            Recorder::$shmSpace = fn() => [100, 1];
+            @unlink($m[1] . "/" . $m[2]);
+            $g = Recorder::append($lines, time());
+            echo json_encode(["status" => $r[0], "dir" => $r[1], "asked" => $asked, "memory" => $m[0],
+                "hold" => file_get_contents(Recorder::memory() . "/" . Recorder::HOLD_FILE), "counted" => $g[0]]);';
         $file = $this->dir . '/probe.php';
         file_put_contents($file, $script);
         $out = shell_exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($file) . ' 2>&1');
@@ -317,6 +334,8 @@ class RecorderTest extends StatsTestCase
         try {
             $this->assertSame(SegmentWriter::CREATED, $res['status'], (string)$out);
             $this->assertSame([], $res['asked'], 'only Recorder and StatContext are loaded');
+            $this->assertSame([SegmentWriter::CREATED, 'hung', SegmentWriter::COUNTED],
+                [$res['memory'], $res['hold'], $res['counted']]);
         } finally {
             $this->rmrf((string)($res['dir'] ?? ''));
         }
@@ -332,6 +351,43 @@ class RecorderTest extends StatsTestCase
         $this->assertSame(SegmentWriter::CREATED, $status);
         $this->assertSame($this->dir . '/' . NodeIdentity::key(), $dir);
         $l = $this->decodeAll(file_get_contents($dir . '/' . $file));
-        $this->assertSame('db', $l[0]['svc_name']);
+        $this->assertNull($l[0], 'the id line');
+        $this->assertSame('db', $l[1]['svc_name']);
+    }
+
+    public function testARequestWhoseFactsCannotBeReadIsRecordedInItsShortForm()
+    {
+        $_SERVER['REQUEST_METHOD'] = 'POST';
+        $_SERVER['REQUEST_URI'] = '/api/v2/Db/_table/t?x=1';
+        $_SERVER['SCRIPT_NAME'] = '/index.php';
+        try {
+            $broken = new class extends Request {
+                public function getMethod(): string
+                {
+                    throw new \RuntimeException('unexpected');
+                }
+            };
+            Recorder::onRequestHandled(new RequestHandled($broken, new Response('x', 200)));
+            Recorder::onShutdown();
+            $this->assertSame(1, Recorder::$errors);
+            $this->assertCount(1, $this->written);
+            $l = $this->decodeAll($this->written[0])[0];
+            $this->assertSame(['api', 'ext', 'db', 'POST', 1, LineFormat::FALLBACK_SAMPLED], [$l['channel'],
+                $l['origin'], $l['svc_name'], $l['verb'], $l['n'], $l['flags']]);
+            // paths that are never recorded stay so
+            foreach (['/', '/status', '/_internal/stats/tick', '/mcp/x/authorize'] as $uri) {
+                $this->assertSame('', Recorder::shortLine(['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => $uri], time()));
+            }
+            $this->assertSame('', Recorder::shortLine(['REQUEST_METHOD' => 'OPTIONS', 'REQUEST_URI' => '/api/v2/db'],
+                time()));
+            $l = $this->decodeAll(Recorder::shortLine(['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/df/api/v2/db/x',
+                'SCRIPT_NAME' => '/df/index.php'], time()))[0];
+            $this->assertSame(['api', 'db'], [$l['channel'], $l['svc_name']]);
+            $l = $this->decodeAll(Recorder::shortLine(['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/mcp/tools'],
+                time()))[0];
+            $this->assertSame(['mcp', 'tools'], [$l['channel'], $l['svc_name']]);
+        } finally {
+            unset($_SERVER['REQUEST_METHOD'], $_SERVER['REQUEST_URI']);
+        }
     }
 }

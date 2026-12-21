@@ -150,7 +150,8 @@ final class Statistics
             $monthStart = intdiv($today, 100) * 100 + 1;
             $prev = intdiv(Sql::day(Sql::dayStart($monthStart) - 86400), 100);
             $fmt = fn(int $ym) => sprintf('%04d-%02d', intdiv($ym, 100), $ym % 100);
-            $exposed = Journal::exposedBy(Journal::dir(), Journal::fileServiceRoots($c));
+            $exposed = Standby::withStorage(fn() => Journal::exposedBy(Journal::dir(), Journal::fileServiceRoots($c)),
+                [], 10.0);
 
             $identity = Report::identity($c);
 

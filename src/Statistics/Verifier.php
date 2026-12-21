@@ -135,8 +135,10 @@ final class Verifier
         $journal = 'off';
         if ($opts['journal'] ?? Config::journal()) {
             $journal = (string)(Sql::state($c, Journal::STATUS) ?? 'on');
-            $jp = Journal::compare($c, $from, $to);
-            if ($jp !== []) {
+            $jp = Standby::withStorage(fn() => Journal::compare($c, $from, $to), null, 10.0);
+            if ($jp === null) {
+                $journal = 'pending';   // the storage does not answer: not compared now
+            } elseif ($jp !== []) {
                 $journal = 'mismatch';
                 foreach ($jp as $p) {
                     $problems[] = $p;

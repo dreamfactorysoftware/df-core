@@ -6,6 +6,7 @@ require_once __DIR__ . '/StatsDbTestCase.php';
 
 use DreamFactory\Core\Statistics\Backoff;
 use DreamFactory\Core\Statistics\Flusher;
+use DreamFactory\Core\Statistics\Recorder;
 use DreamFactory\Core\Statistics\SegmentWriter;
 use DreamFactory\Core\Statistics\Tick;
 use Illuminate\Http\Request;
@@ -260,7 +261,7 @@ class TickTest extends StatsDbTestCase
         $ok = Request::create('/_internal/stats/tick', 'POST', [], [], [],
             ['HTTP_X_DF_STAT_TICK' => Tick::headerValue(gmdate('YmdHi'))]);
         $this->assertSame(204, Tick::handle($ok)->getStatusCode());
-        $this->assertFileExists($this->nodeDir() . '/' . Flusher::TICK_FILE);
+        $this->assertFileExists($this->mem() . '/' . Flusher::TICK_FILE);
         $this->assertSame(1, $this->rows('stat_segment'));
         $this->assertSame(1, $this->sum('stat_hour', 'n'));      // the rollup ran as well
     }
@@ -286,12 +287,12 @@ class TickTest extends StatsDbTestCase
         });
         $t = time() - 3600;
         $this->segment($t, $this->line(['ts' => $t]));
-        $dir = $this->nodeDir();
-        Flusher::onSegmentCreated($dir, gmdate('YmdHi') . '.seg', time());
+        $dir = $this->mem();
+        Flusher::onSegmentCreated(gmdate('YmdHi') . '.seg', time());
         $this->assertSame(1, $sent);
         // no tick has worked for a long time: the client's request still does no database work
         touch($dir . '/' . Flusher::TICK_FILE, time() - 86400);
-        Flusher::onSegmentCreated($dir, gmdate('YmdHi') . '.seg', time());
+        Flusher::onSegmentCreated(gmdate('YmdHi') . '.seg', time());
         $this->assertSame(2, $sent);
         $this->assertSame(0, $queries);
         $this->assertSame(0, $this->rows('stat_segment'));
@@ -307,8 +308,16 @@ class TickTest extends StatsDbTestCase
             $sent++;
         };
         Backoff::failed('db', 'db_unavailable');
-        Flusher::onSegmentCreated($this->nodeDir(), gmdate('YmdHi') . '.seg', time());
+        Flusher::onSegmentCreated(gmdate('YmdHi') . '.seg', time());
         $this->assertSame(0, $sent);
+        // over half of a limit the tick goes out: the flusher keeps the buffered files small without the database
+        Recorder::keepUsed($this->mem(), Recorder::PART_MEMORY, intdiv(Recorder::MEMORY_LIMIT, 2) + 1);
+        Flusher::onSegmentCreated(gmdate('YmdHi') . '.seg', time());
+        $this->assertSame(1, $sent);
+        Recorder::keepUsed($this->mem(), Recorder::PART_MEMORY, 0);
+        Recorder::keepUsed($this->mem(), Recorder::PART_TEMP, intdiv(Recorder::STORAGE_LIMIT, 2) + 1);
+        Flusher::onSegmentCreated(gmdate('YmdHi') . '.seg', time());
+        $this->assertSame(2, $sent);
     }
 
     public function testEarlyFinishSapiStoresAndRollsUpOnTheRequest()
@@ -319,7 +328,7 @@ class TickTest extends StatsDbTestCase
             $t = $now - 3600 - $i * SegmentWriter::period();
             $this->segment($t, $this->line(['ts' => $t]));
         }
-        Flusher::onSegmentCreated($this->nodeDir(), gmdate('YmdHi') . '.seg', $now);
+        Flusher::onSegmentCreated(gmdate('YmdHi') . '.seg', $now);
         $this->assertSame(Flusher::MIN_CLOSED, $this->sum('stat_hour', 'n'));
         // never: nothing on the request, a tick instead (so storing and the licence report still happen)
         $this->setConfig(['df.stats.inline_flush' => 'never']);
@@ -331,7 +340,7 @@ class TickTest extends StatsDbTestCase
         };
         $t = $now - 7200;
         $this->segment($t, $this->line(['ts' => $t]));
-        Flusher::onSegmentCreated($this->nodeDir(), gmdate('YmdHi') . '.seg', $now);
+        Flusher::onSegmentCreated(gmdate('YmdHi') . '.seg', $now);
         $this->assertSame(Flusher::MIN_CLOSED, $this->rows('stat_segment'));
         $this->assertSame(1, $sent);
     }
@@ -351,7 +360,7 @@ class TickTest extends StatsDbTestCase
         Tick::$sender = function () use (&$sent) {
             $sent++;
         };
-        Flusher::onSegmentCreated($this->nodeDir(), gmdate('YmdHi') . '.seg', $now);
+        Flusher::onSegmentCreated(gmdate('YmdHi') . '.seg', $now);
         // stored here; the rollup (which sends the licence report) is the tick's
         $this->assertSame(Flusher::MIN_CLOSED, $this->rows('stat_segment'));
         $this->assertSame(1, $sent);
@@ -362,7 +371,7 @@ class TickTest extends StatsDbTestCase
         try {
             $t = $now - 7200;
             $this->segment($t, $this->line(['ts' => $t]));
-            Flusher::onSegmentCreated($this->nodeDir(), gmdate('YmdHi') . '.seg', $now);
+            Flusher::onSegmentCreated(gmdate('YmdHi') . '.seg', $now);
         } finally {
             unset($_SERVER['HTTPS']);
         }

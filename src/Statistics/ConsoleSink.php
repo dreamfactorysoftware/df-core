@@ -6,12 +6,14 @@ namespace DreamFactory\Core\Statistics;
  * Stores lines of console-started service calls (scheduler, subscriptions, artisan, queue workers).
  *
  * Console processes may run as root (cron, sudo artisan), so they never create directories: lines are aggregated in
- * memory and written directly as stat_bucket rows under a synthetic stat_segment row ('console-<pid>-<rand>'), when
- * 500 lines or 60 seconds have accumulated, after each queued job, and at shutdown.
+ * memory and written directly as stat_bucket rows, when 500 lines or 60 seconds have accumulated, after each queued
+ * job, and at shutdown. Each write gets a stat_segment row under the name and id its buffered file would have (see
+ * keep()), so lines whose commit was not confirmed are stored once.
  *
  * A write waits at most CONNECT_TIMEOUT/TIMEOUT seconds and never retries. If the database cannot be written, or the
- * node's database backoff is active, the lines are dropped and counted: in stat_state['console_dropped'] with the next
- * successful write of the process, else at exit in the node's "dropped" file when that directory exists.
+ * node's database backoff is active, the lines become a buffered file of their own in the node's private directory
+ * (see keep()), which the next flush stores; without room there they are counted in the gap marker, and without such a
+ * directory in stat_state['console_dropped'] with the next successful write of the process.
  */
 final class ConsoleSink
 {
@@ -23,11 +25,15 @@ final class ConsoleSink
     /**
      * Seconds after which a console write starts no further statement (see Sql::withDeadline()): a scheduled task or
      * a queued job is held at most this long plus Sql::DEADLINE_GRACE (the connect and statement limits come from the
-     * time left); the lines are counted as dropped and the node pauses its database work.
+     * time left); the lines are kept in memory and the node pauses its database work.
      */
     public const RUN_SECONDS = 3.0;
 
-    /** Lines dropped by this process and not counted anywhere yet. */
+    /** Part numbers of the files written by keep(); recorders use lower ones (see Recorder::PARTS). */
+    public const PART_FIRST = 70;
+    public const PART_LAST = 95;
+
+    /** Lines this process could keep nowhere and has not counted yet. */
     private static int $dropped = 0;
 
     private static string $buffer = '';
@@ -62,25 +68,51 @@ final class ConsoleSink
         return self::$lines;
     }
 
-    /** Lines this process dropped and has not counted yet. */
+    /** Lines this process could keep nowhere and has not counted yet. */
     public static function droppedPending(): int
     {
         return self::$dropped;
     }
 
-    /** Shutdown: last write, then the count of what could not be written. Never throws. */
+    /** Shutdown: last write. Never throws. */
     public static function atExit(): void
     {
         self::flush();
-        if (self::$dropped > 0) {
-            try {
-                $dir = NodeFiles::dir();
-                if ($dir !== null && SegmentWriter::countDrop($dir, self::$dropped)) {
-                    self::$dropped = 0;
+    }
+
+    /**
+     * Keeps lines that the database did not take as a closed file of their own in the node's private directory. It is
+     * created with a name nobody else uses, $name when it is free, so no lock is needed; the next flush stores it.
+     */
+    private static function keep(string $lines, int $count, int $now, string $name, string $id): void
+    {
+        try {
+            $dir = Recorder::memory();
+            if ($dir !== null && Recorder::hasRoom($dir, $dir, Recorder::PART_MEMORY, $now)) {
+                $data = $id . "\n" . $lines;
+                for ($i = 0, $n = self::PART_LAST - self::PART_FIRST + 1; $i < $n; $i++) {
+                    $part = self::PART_FIRST + ((int)substr($name, 13) - self::PART_FIRST + $i) % $n;
+                    $path = $dir . DIRECTORY_SEPARATOR . substr($name, 0, 13) . $part . '.seg';
+                    $fh = @fopen($path, 'xb');
+                    if ($fh === false) {
+                        continue;
+                    }
+                    $ok = @fwrite($fh, $data) === strlen($data);
+                    if (@fclose($fh) && $ok) {
+                        NodeFiles::giveToDirOwner($path);
+
+                        return;
+                    }
+                    @unlink($path);
+                    break;
                 }
-            } catch (\Throwable $e) {
             }
+            if ($dir !== null && Recorder::countGap($dir, $lines, $now)) {
+                return;
+            }
+        } catch (\Throwable $e) {
         }
+        self::$dropped += $count;
     }
 
     /** Writes the buffered lines. Never throws. */
@@ -94,22 +126,25 @@ final class ConsoleSink
         self::$buffer = '';
         self::$lines = 0;
         $now = time();
+        $id = '#' . bin2hex(random_bytes(8));
+        $name = Recorder::segmentName($now, Recorder::nodeOffset(), Recorder::period()) . '-' .
+            random_int(self::PART_FIRST, self::PART_LAST);
         try {
             if (Backoff::active('db', $now) !== null) {
-                self::$dropped += $count;
+                self::keep($lines, $count, $now, $name, $id);
 
                 return;
             }
             $stored = Sql::withTimeout(
                 self::TIMEOUT,
-                fn() => Sql::withDeadline(self::RUN_SECONDS, fn() => self::store($lines, $count, $now))
+                fn() => Sql::withDeadline(self::RUN_SECONDS, fn() => self::store($lines, $count, $now, $name, $id))
             );
             if (!$stored) {
-                self::$dropped += $count;
+                self::keep($lines, $count, $now, $name, $id);
                 Backoff::failed('db', 'tables_missing', null, $now);
             }
         } catch (\Throwable $e) {
-            self::$dropped += $count;
+            self::keep($lines, $count, $now, $name, $id);
             Backoff::failed('db', Sql::isTransient($e) ? 'db_busy' : 'db_unavailable', $e, $now);
         } finally {
             Sql::purge();
@@ -117,7 +152,7 @@ final class ConsoleSink
     }
 
     /** False when the statistics tables are missing. */
-    private static function store(string $lines, int $count, int $now): bool
+    private static function store(string $lines, int $count, int $now, string $name, string $id): bool
     {
         $c = Sql::connection();
         if (Sql::check($c) !== 'ok') {
@@ -139,19 +174,18 @@ final class ConsoleSink
             Flusher::addLine($agg, Flusher::resolve($l, $services));
         }
         $dropped = self::$dropped;
-        $c->transaction(function () use ($c, $nodeId, $agg, $now, $lines, $count, $bad, $dropped) {
-            $name = substr('console-' . getmypid() . '-' . bin2hex(random_bytes(4)), 0, 32);
-            $id = (int)$c->table('stat_segment')->insertGetId([
+        $c->transaction(function () use ($c, $nodeId, $agg, $now, $lines, $count, $bad, $dropped, $name, $id) {
+            $row = (int)$c->table('stat_segment')->insertGetId([
                 'node_id'     => $nodeId,
                 'name'        => $name,
-                'sha1'        => sha1($name . $lines),
+                'sha1'        => sha1($id),
                 'lines'       => $count - $bad,
                 'bytes'       => strlen($lines),
                 'bad_lines'   => $bad,
                 'ingested_at' => $now,
             ]);
-            $c->table('stat_segment')->where('id', $id)->update(['batch_id' => $id]);
-            Flusher::writeAggregate($c, $id, $agg);
+            $c->table('stat_segment')->where('id', $row)->update(['batch_id' => $row]);
+            Flusher::writeAggregate($c, $row, $agg);
             if ($dropped > 0) {
                 Sql::addState($c, 'console_dropped', $dropped, $now);
             }

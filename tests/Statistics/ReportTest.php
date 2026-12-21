@@ -8,6 +8,7 @@ use DreamFactory\Core\Statistics\Canonical;
 use DreamFactory\Core\Statistics\Config;
 use DreamFactory\Core\Statistics\DayFacts;
 use DreamFactory\Core\Statistics\Lease;
+use DreamFactory\Core\Statistics\Recorder;
 use DreamFactory\Core\Statistics\Report;
 use DreamFactory\Core\Statistics\Snapshot;
 use DreamFactory\Core\Statistics\Sql;
@@ -120,7 +121,11 @@ class ReportTest extends StatsClosedTestCase
         $st = Report::summary($this->c, $now)['storage'];
         $this->assertSame(1, $st['unwritable_nodes']);
         $this->assertSame(\DreamFactory\Core\Statistics\Config::path(), $st['path']);
-        $this->assertContains($st['this_node'], ['ok', 'temp_dir', 'none']);
+        $this->assertSame('ok', $st['this_node']);
+        Recorder::startHold($this->mem(), 'slow', time());
+        $this->assertSame('memory', Report::storage($this->c, $now)['this_node']);
+        $this->noMemory();
+        $this->assertSame('ok', Report::storage($this->c, $now)['this_node'], 'no hold without a private directory');
     }
 
     public function testPayloadMatchesTheSchemaAndHoldsNoNames()

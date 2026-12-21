@@ -152,7 +152,10 @@ final class Dims
         return $dims + $measures;
     }
 
-    /** Measures of one decoded segment line: bytes, duration and slow only for entries; errors are 5xx statuses. */
+    /**
+     * Measures of one decoded segment line: bytes, duration and slow only for entries; errors are 5xx statuses. A line
+     * for several requests holds their total duration and either only slow ones or none (see Standby::compact()).
+     */
     public static function lineMeasures(array $l): array
     {
         return self::measuresOf($l['kind'], (int)$l['status'], (int)$l['n'], (int)$l['units'], (int)$l['bytes'],
@@ -168,7 +171,7 @@ final class Dims
             'units'  => $units,
             'bytes'  => $isEntry ? $bytes : 0,
             'dur_ms' => $isEntry ? $dur : 0,
-            'slow'   => ($isEntry && $dur >= self::SLOW_MS) ? $n : 0,
+            'slow'   => ($isEntry && $dur >= self::SLOW_MS * max(1, $n)) ? $n : 0,
             'n_err'  => ($kind !== LineFormat::KIND_SCRIPT && $status >= 500) ? $n : 0,
         ];
     }

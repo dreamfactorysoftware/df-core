@@ -221,7 +221,9 @@ final class Rollup
                 $rep['closed'] = $canClose ? self::closeDaysOrPause($lease, $b, $now, $opts, $rep) : [];
                 if (class_exists(Journal::class) && method_exists(Journal::class, 'appendClosed')) {
                     // also catches up days a run that could not create the journal file left pending
-                    $rep['journal'] = Journal::appendClosed($lease, $rep['closed'], $now);
+                    // (while the storage does not answer the days wait too)
+                    $rep['journal'] = Standby::withStorage(
+                        fn() => Journal::appendClosed($lease, $rep['closed'], $now), 'pending', 5.0);
                 }
                 if (!$b->spent() && empty($opts['inline'])) {
                     $rep['pruned'] = self::prune($lease, $now, $b);
@@ -906,9 +908,10 @@ final class Rollup
                     $now);
             }
         }
-        // per-day state rows
+        // per-day state rows, and the ids of notes already stored of nodes that are gone (see Pauses::fold())
         $old = $cut(self::KEEP_DISTINCT_DAYS);
-        $names = [];
+        $names = array_map('strval', $c->table('stat_state')->where('name', 'like', Pauses::TAKEN . '%')
+            ->where('updated_at', '<', $now - self::KEEP_DISTINCT_DAYS * 86400)->pluck('name')->all());
         foreach ($c->table('stat_state')->where(function ($q) {
             $q->where('name', 'like', 'collapse:%')->orWhere('name', 'like', 'backlog:%')
                 ->orWhere('name', 'like', 'overflow_user:%')->orWhere('name', 'like', 'node_n:%')

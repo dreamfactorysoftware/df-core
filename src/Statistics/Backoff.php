@@ -14,8 +14,8 @@ namespace DreamFactory\Core\Statistics;
  * a small JSON file in the node directory (.backoff), read at most every few seconds, and also kept in memory for
  * processes that cannot write it.
  *
- * Recording requests into the buffer never looks at the backoff: it does not use the database, and pauses itself
- * only when writing the buffer keeps failing or is slow (see Recorder::fault()).
+ * Recording requests into the buffer never looks at the backoff and never pauses: it does not use the database, and
+ * has a second place for a storage that is slow or fails (see Recorder::append()).
  */
 final class Backoff
 {

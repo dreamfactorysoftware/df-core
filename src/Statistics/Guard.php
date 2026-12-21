@@ -72,7 +72,6 @@ final class Guard
             if (isset(self::$logged[$kind]) && self::$logged[$kind] > $now - self::LOG_PERIOD) {
                 return;
             }
-            self::$logged[$kind] = $now;
             $marker = NodeFiles::path('.log-' . substr(md5($kind), 0, 12));
             if ($marker === null) {
                 if (PHP_SAPI !== 'cli') {
@@ -82,16 +81,20 @@ final class Guard
                 clearstatcache(true, $marker);
                 $mt = @filemtime($marker);
                 if ($mt !== false && $mt > $now - self::LOG_PERIOD) {
+                    self::$logged[$kind] = $now;
+
                     return;
                 }
-                NodeFiles::touch($marker);
             }
-            if (self::$logger !== null) {
-                (self::$logger)($message);
-
-                return;
-            }
-            Log::warning($message);
+            // the log is usually on the same storage as the buffer: while that does not answer nothing is logged, and
+            // the message comes with a later run
+            Standby::withStorage(function () use ($kind, $now, $marker, $message) {
+                self::$logged[$kind] = $now;
+                if ($marker !== null) {
+                    NodeFiles::touch($marker);
+                }
+                self::$logger !== null ? (self::$logger)($message) : Log::warning($message);
+            });
         } catch (\Throwable $e) {
         }
     }

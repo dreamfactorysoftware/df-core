@@ -254,8 +254,8 @@ final class Checkin
 
     /**
      * One send attempt. Without enough time left in a run with a time limit it returns
-     * 'no_time', and in a run that creates no files 'root_run', without sending or storing anything; another run
-     * sends.
+     * 'no_time', in a run that creates no files 'root_run', and while the storage does not answer 'storage_wait',
+     * without sending or storing anything; another run sends.
      */
     public static function send(Lease $lease, int $now): array
     {
@@ -265,6 +265,9 @@ final class Checkin
         }
         if (self::limited() && self::requestTime() < self::START_LEFT) {
             return ['sent' => false, 'reason' => 'no_time'];
+        }
+        if (Standby::hold() !== null) {
+            return ['sent' => false, 'reason' => 'storage_wait'];   // no sent copy could be kept
         }
         $st = self::state($c);
         $attempted = false;
@@ -299,7 +302,10 @@ final class Checkin
                 $timeout = min($timeout, $left);
                 $connect = min($connect, $left);
             }
-            $copy = self::writeSentCopy($last, $json);
+            $copy = Standby::withStorage(fn() => self::writeSentCopy($last, $json), false, 5.0);
+            if ($copy === false) {
+                return ['sent' => false, 'reason' => 'storage_wait'];
+            }
             if ($copy === null) {
                 throw new CheckinError('sent_copy_unwritable');
             }
@@ -338,7 +344,8 @@ final class Checkin
             Backoff::succeeded('send');
             Keys::settleChange($c, $ack['ack_day'], isset($plain['install_pk_change']));
             try {
-                Log::info('stat report sent day=' . $st['last_day_sent'] . ' head=' . substr($ack['ack_head'], 0, 16));
+                Standby::withStorage(fn() => Log::info('stat report sent day=' . $st['last_day_sent'] . ' head=' .
+                    substr($ack['ack_head'], 0, 16)));
             } catch (\Throwable $e) {
             }
 

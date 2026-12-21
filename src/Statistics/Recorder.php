@@ -24,8 +24,9 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
  * Everything an ordinary request needs is in this one class (with StatContext for the markers), and the service
  * provider loads both files directly: the request classification table, the v1 line encoder, the node identity and
  * the segment append are defined here, and Classifier, LineFormat, NodeIdentity, SegmentWriter and Config use these
- * definitions. Rare paths (a new segment, the backlog marker, an unwritable buffer, an internal-call header) load
- * the other classes when they happen.
+ * definitions. That includes everything done when the storage is slow, full or does not answer (see append()): a class
+ * read from a disk that hangs would keep the worker waiting. Only a new segment and an internal-call header load other
+ * classes.
  */
 final class Recorder
 {
@@ -108,15 +109,51 @@ final class Recorder
     public const FAILED = 0;
     public const APPENDED = 1;
     public const CREATED = 2;
-    public const DROPPED = 3;
-    public const DROPPED_FLUSH = 4;
+    /** No place took the lines: the request was counted in the gap marker (see countGap()). */
+    public const COUNTED = 3;
 
     public const ROTATE_BYTES = 4194304;
-    public const MAX_PARTS = 15;
     public const PERIOD_EARLY_FINISH = 60;
     public const PERIOD_OTHER = 300;
-    public const FULL_MARKER = '.full';
-    public const DROPPED_FILE = 'dropped';
+
+    /**
+     * First part number of each place, and how many parts a place has. The numbers do not overlap, so a file keeps its
+     * name when it moves to another place: the storage, the temp directory, memory while the storage was only busy,
+     * and memory while the storage was in trouble (these requests are reported as recorded through the second place).
+     */
+    public const PART_STORAGE = 0;
+    public const PART_TEMP = 30;
+    public const PART_MEMORY = 50;
+    public const PART_HOLD = 58;
+    public const PARTS = [self::PART_STORAGE => 16, self::PART_TEMP => 16, self::PART_MEMORY => 8, self::PART_HOLD => 8];
+
+    // ---- second place: this node's private directory in memory (see memory()) --------------------------------------
+
+    /** Lock files: SLOT . '0' for recorders, SLOT . '1' for maintenance; whoever writes to the storage holds one. */
+    public const SLOT = '.slot';
+    /** While this file exists requests go to memory; its age decides when the storage is tried again. */
+    public const HOLD_FILE = '.hold';
+    /** Start of the current hold (its modification time). */
+    public const SINCE_FILE = '.since';
+    /** Finished holds and other notes for the day's report, one JSON line each (see Pauses). */
+    public const NOTES_FILE = '.paused';
+    /** Requests that no place could take: GAP_CELLS cells of 16 bytes, reserved in advance (see countGap()). */
+    public const GAP_FILE = '.gap';
+    public const GAP_CELLS = 256;
+    /** Created with the directory: its time tells when the memory of this node began. */
+    public const BORN_FILE = '.born';
+
+    /** Seconds after which a hold tries the storage again: when the response is already sent, and when a client waits. */
+    public const PROBE = 2;
+    public const PROBE_WAITING = 30;
+    /** Seconds after which a process that is still in a slot counts as stuck. */
+    public const STUCK = 2;
+    /** Limits in bytes: buffered files on the storage and the temp directory together, and in memory. */
+    public const STORAGE_LIMIT = 67108864;
+    public const MEMORY_LIMIT = 16777216;
+    /** Seconds the size of a place, as last measured, is used for new files. */
+    public const USED_FOR = 120;
+    public const NOTES_MAX = 262144;
 
     /** Internal-call header (InternalHop::HEADER). */
     public const HOP_HEADER = 'X-DreamFactory-Hop';
@@ -153,19 +190,6 @@ final class Recorder
     /** Laravel's local-disk file route name. */
     public const EXCLUDED_ROUTE_NAMES = ['storage.local', 'storage.local.upload'];
 
-    /**
-     * Self-pause of recording (see fault()): files in the node directory under the configured root. PAUSE_FILE's
-     * modification time is the end of the pause; FAULT_FILE counts recent faults.
-     */
-    public const PAUSE_FILE = '.pause-record';
-    public const FAULT_FILE = '.record-faults';
-    /** Faults within FAULT_WINDOW seconds that pause (an error counts 1, a slow write 2, a very slow write all). */
-    public const FAULT_LIMIT = 10;
-    public const FAULT_WINDOW = 60;
-    /** The first pause lasts PAUSE_FIRST seconds, each further one (within an hour of the last) twice as long. */
-    public const PAUSE_FIRST = 60;
-    public const PAUSE_MAX = 3600;
-
     // ---- state ---------------------------------------------------------------------------------------------------
 
     private static bool $armed = false;
@@ -186,9 +210,20 @@ final class Recorder
     /** Errors swallowed at shutdown (for tests and diagnostics). */
     public static int $errors = 0;
 
-    /** Seconds of recording work (capture to the end of the write) that count as slow and as very slow. */
+    /** Seconds a write to the storage may take before the following requests go to memory. */
     public static float $slow = 0.25;
-    public static float $verySlow = 2.0;
+
+    /** File system in memory for the second place (Linux); tests use another directory. */
+    public static string $shm = '/dev/shm';
+    /** Test hook: returns [total bytes, free bytes] of $shm. */
+    public static ?\Closure $shmSpace = null;
+    /** User the second place belongs to; null: the user of this process (as root in the console: see Standby::owner()). */
+    private static ?int $uid = null;
+    /** Name of the private directories, and whether the application key is part of it (see place()). */
+    private static ?string $place = null;
+    private static bool $keyed = false;
+    /** True when the last append found no room or only locked files: that is no fault of the place. */
+    private static bool $skipped = false;
 
     /** Windows file locking rules apply (see appendIn()); a property so that tests can use either. */
     public static bool $windows = PHP_OS_FAMILY === 'Windows';
@@ -210,7 +245,7 @@ final class Recorder
     {
         if (self::$cfg === null) {
             try {
-                $b = config('df.stats');
+                $b = config()->all()['df']['stats'] ?? null;
             } catch (\Throwable $e) {
                 $b = null;
             }
@@ -225,6 +260,7 @@ final class Recorder
     {
         self::$cfg = null;
         self::$root = null;
+        self::$place = null;
     }
 
     /** Boolean setting: true/false, or a string such as "false", "0", "yes"; null or "" means the default. */
@@ -263,7 +299,7 @@ final class Recorder
             } catch (\Throwable $e) {
                 $dir = sys_get_temp_dir() . '/' . $storageRelative;
             }
-        } elseif (preg_match('#^([A-Za-z]:[\\\\/]|[\\\\/]{2}|/)#', $value)) {
+        } elseif ($value[0] === '/' || preg_match('#^([A-Za-z]:[\\\\/]|[\\\\/]{2})#', $value)) {
             $dir = $value;
         } else {
             try {
@@ -360,17 +396,20 @@ final class Recorder
         }
         self::$armed = false;
         $display = @ini_get('display_errors');
+        $now = time();
+        self::$lastWrite = [];
         try {
             @ini_set('display_errors', '0');
-            if (connection_status() & CONNECTION_TIMEOUT) {
-                return;
-            }
-            $t0 = hrtime(true);
-            $now = time();
             $req = self::$req;
             $res = self::$res;
             self::$req = null;
             self::$res = null;
+            if (connection_status() & CONNECTION_TIMEOUT) {
+                // PHP allows little more work after its time limit: the request is recorded in its short form
+                self::write(self::shortLine($_SERVER, $now), $now, false);
+
+                return;
+            }
             if ($req !== null) {
                 $cap = self::capture($req, $res, self::$handledAt);
             } else {
@@ -379,22 +418,75 @@ final class Recorder
             if ($cap === null || $cap['channel'] === null) {
                 return;
             }
-            if (self::pausedUntil($now) > 0) {
-                // the pause is noted for the day's quality block (see fault())
-                return;
-            }
             $cap = self::finalise($cap, http_response_code(), function_exists('headers_list') ? headers_list() : []);
             // Laravel sends the response (and on php-fpm finishes it) right after RequestHandled; a request that never
             // got there (exit, fatal error) may still have the client waiting
-            self::write(self::buildLines($cap, StatContext::snapshot(), $now), $now, $req !== null, $t0);
+            self::write(self::buildLines($cap, StatContext::snapshot(), $now), $now, $req !== null);
         } catch (\Throwable $e) {
             self::$errors++;
-            self::fault('error', 1, time());
+            try {
+                if (self::$lastWrite === []) {
+                    self::write(self::shortLine($_SERVER, $now), $now, false);
+                }
+            } catch (\Throwable $e2) {
+                self::$errors++;
+            }
         } finally {
             if (is_string($display)) {
                 @ini_set('display_errors', $display);
             }
         }
+    }
+
+    /**
+     * A request in its short form, for when its facts could not be read (an error, or PHP's time limit): time, service
+     * name from the path, method, status and what the session holds, flagged FALLBACK_SAMPLED. Reads the server
+     * variables only. '' for a path that is not recorded.
+     */
+    public static function shortLine(array $server, int $now): string
+    {
+        $method = strtoupper((string)($server['REQUEST_METHOD'] ?? 'GET'));
+        if ($method === 'OPTIONS') {
+            return '';
+        }
+        $path = ltrim(rawurldecode(self::pathOf((string)($server['REQUEST_URI'] ?? ''),
+            (string)($server['SCRIPT_NAME'] ?? ''))), '/');
+        try {
+            $prefix = trim((string)config('df.api_route_prefix', 'api'), '/');
+        } catch (\Throwable $e) {
+            $prefix = 'api';
+        }
+        $svc = '';
+        if (preg_match('#^' . preg_quote($prefix, '#') . '(?:/v\d+(?:\.\d+)?)?/([^/]+)#', $path, $m)) {
+            $channel = 'api';
+            $svc = $m[1];
+        } else {
+            [$channel, $svc] = self::classify($method, null, null, false, null, $path);
+            if ($channel === null) {
+                return '';
+            }
+        }
+        $status = http_response_code();
+        $status = is_int($status) && $status > 0 ? $status : 500;
+        [$requestor, $appId, $roleId, $userId, $admin] = self::sessionFacts();
+        try {
+            $reached = !empty(StatContext::snapshot()['reached']);
+        } catch (\Throwable $e) {
+            $reached = $status !== 404;
+        }
+        $inner = $requestor === ServiceRequestorTypes::SCRIPT;
+        if (!$inner && isset($server['HTTP_' . strtoupper(strtr(self::HOP_HEADER, '-', '_'))])) {
+            try {
+                $inner = InternalHop::verify(app('request')) !== null;
+            } catch (\Throwable $e) {
+            }
+        }
+
+        return self::line([
+            1, $now, $inner ? self::KIND_INNER : self::KIND_ENTRY, $channel, $inner ? 'internal' : 'ext', 0,
+            self::unresolvedName($svc), '', $method, $status, $reached ? 'service' : 'pre', 0, $requestor, $appId,
+            $roleId, $userId, $admin, 0, '', '', '', 1, 0, 0, self::FALLBACK_SAMPLED, 1, '', 0,
+        ]);
     }
 
     /**
@@ -946,97 +1038,33 @@ final class Recorder
             ? self::CLIENT_PRIVATE : self::CLIENT_PUBLIC;
     }
 
-    private static function write(string $lines, int $now, bool $responseSent = true, int $t0 = 0): void
+    private static function write(string $lines, int $now, bool $responseSent = true): void
     {
+        if ($lines === '') {
+            return;
+        }
         if (self::$sink !== null) {
+            self::$lastWrite = [self::APPENDED, '', ''];
             (self::$sink)($lines, $now);
 
             return;
         }
-        self::$lastWrite = self::append($lines, $now);
-        // the storing below has its own time limits and backoff, so only the recording itself is timed
-        $spent = $t0 > 0 ? (hrtime(true) - $t0) / 1e9 : 0.0;
-        if ($spent >= self::$verySlow) {
-            self::fault('very_slow', self::FAULT_LIMIT, $now);
-        } elseif ($spent >= self::$slow) {
-            self::fault('slow', 2, $now);
-        }
-        if (self::$lastWrite[0] === self::CREATED || self::$lastWrite[0] === self::DROPPED_FLUSH) {
-            // the first write of a new segment (or, while the backlog marker exists, one dropped request a minute)
-            // moves closed segments into the database and re-checks the backlog cap (see Flusher)
-            Flusher::onSegmentCreated(self::$lastWrite[1], self::$lastWrite[2], $now, $responseSent);
-        } elseif (self::$lastWrite[0] === self::FAILED) {
-            // no buffer directory took the line: it is dropped and counted where possible (never stored inline)
-            SegmentWriter::countFailed();
+        self::$lastWrite = self::append($lines, $now, $responseSent && self::finishesEarly());
+        [$status, $dir, $file] = self::$lastWrite;
+        if ($status === self::CREATED || ($status === self::COUNTED && self::due($dir . '/.counted', $now))) {
+            // the first write of a new segment (or one counted request a minute) stores closed segments in the
+            // database, which also makes room again (see Flusher)
+            Flusher::onSegmentCreated($file !== '' ? $file : self::segmentName($now, 0, 60), $now, $responseSent);
         }
     }
 
-    /**
-     * End of the current pause of recording on this node, 0 when recording is not paused. One stat() of PAUSE_FILE; a
-     * time more than PAUSE_MAX ahead is not a pause this code set, and is ignored.
-     */
-    public static function pausedUntil(?int $now = null): int
+    /** True once a minute for all processes of the node together: $file is a minute old or missing, and is touched. */
+    private static function due(string $file, int $now): bool
     {
-        $now ??= time();
-        $p = self::root() . DIRECTORY_SEPARATOR . self::nodeKey() . DIRECTORY_SEPARATOR . self::PAUSE_FILE;
-        clearstatcache(true, $p);
-        $t = @filemtime($p);
+        clearstatcache(true, $file);
+        $t = @filemtime($file);
 
-        return ($t !== false && $t > $now && $t <= $now + self::PAUSE_MAX) ? (int)$t : 0;
-    }
-
-    /**
-     * Counts a fault of recording (an error, or a write that took $slow or $verySlow seconds) and, when FAULT_LIMIT is
-     * reached within FAULT_WINDOW seconds, pauses recording on this node: PAUSE_FIRST seconds, doubling for each
-     * further pause within an hour of the last one, at most PAUSE_MAX. Requests in a pause are not recorded; the pause
-     * and its reason are noted for the quality block of the day (Pauses) and logged once. Workers that find the
-     * count locked by another skip it. Never throws.
-     */
-    private static function fault(string $reason, int $weight, int $now): void
-    {
-        try {
-            $dir = self::root() . DIRECTORY_SEPARATOR . self::nodeKey();
-            $fh = @fopen($dir . DIRECTORY_SEPARATOR . self::FAULT_FILE, 'c+');
-            if ($fh === false) {
-                return;
-            }
-            try {
-                if (!@flock($fh, LOCK_EX | LOCK_NB)) {
-                    return;
-                }
-                $v = json_decode((string)stream_get_contents($fh), true);
-                $v = is_array($v) ? $v : [];
-                $start = (int)($v['s'] ?? 0);
-                $w = (int)($v['w'] ?? 0);
-                $level = (int)($v['l'] ?? 0);
-                $end = (int)($v['e'] ?? 0);
-                if ($now - $start >= self::FAULT_WINDOW || $start > $now) {
-                    $start = $now;
-                    $w = 0;
-                }
-                $w += $weight;
-                if ($w >= self::FAULT_LIMIT && $end <= $now) {
-                    $level = ($end > 0 && $now - $end > self::PAUSE_MAX) ? 1 : min(7, $level + 1);
-                    $end = $now + min(self::PAUSE_MAX, self::PAUSE_FIRST * (2 ** ($level - 1)));
-                    @touch($dir . DIRECTORY_SEPARATOR . self::PAUSE_FILE, $end);
-                    $start = $now;
-                    $w = 0;
-                    Pauses::note('record', $reason, $now, $end, $dir);
-                    $why = ['error' => 'repeated errors', 'slow' => 'repeated slow writes',
-                            'very_slow' => 'a very slow write'][$reason] ?? $reason;
-                    Guard::log('record-paused', 'Request statistics: recording paused until ' .
-                        gmdate('Y-m-d H:i:s', $end) . 'Z after ' . $why . ' in ' . $dir . '. Requests are not ' .
-                        'affected; the pause is noted in the day\'s report.', $now);
-                }
-                @ftruncate($fh, 0);
-                @rewind($fh);
-                @fwrite($fh, json_encode(['s' => $start, 'w' => $w, 'l' => $level, 'e' => $end]));
-            } finally {
-                @flock($fh, LOCK_UN);
-                @fclose($fh);
-            }
-        } catch (\Throwable $e) {
-        }
+        return ($t === false || $now - $t >= 60) && @touch($file);
     }
 
     // ---- classification ------------------------------------------------------------------------------------------
@@ -1051,6 +1079,16 @@ final class Recorder
         if (strtoupper($method) === 'OPTIONS') {
             return true;
         }
+        $path = self::pathOf($requestUri, $scriptName);
+
+        return in_array($path, ['', '/', '/status', '/up', '/setup', '/setup_db'], true)
+            || str_starts_with($path, '/_internal/')
+            || str_starts_with($path, '/aauth/');
+    }
+
+    /** Path of a request URI without the query, the install sub-directory and a leading /index.php. */
+    private static function pathOf(string $requestUri, string $scriptName): string
+    {
         $q = strpos($requestUri, '?');
         $path = $q === false ? $requestUri : substr($requestUri, 0, $q);
         $base = str_replace('\\', '/', dirname($scriptName));
@@ -1058,14 +1096,10 @@ final class Recorder
             $path = substr($path, strlen($base));
         }
         if (str_starts_with($path, '/index.php/')) {
-            $path = substr($path, 10);
-        } elseif ($path === '/index.php') {
-            $path = '/';
+            return substr($path, 10);
         }
 
-        return in_array($path, ['', '/', '/status', '/up', '/setup', '/setup_db'], true)
-            || str_starts_with($path, '/_internal/')
-            || str_starts_with($path, '/aauth/');
+        return $path === '/index.php' ? '/' : $path;
     }
 
     /**
@@ -1263,23 +1297,461 @@ final class Recorder
     // ---- segment append ------------------------------------------------------------------------------------------
 
     /**
-     * Appends lines to the node's current segment file (see SegmentWriter).
+     * Records lines in the first place that takes them, without ever waiting: the node's segment file on the storage
+     * (see SegmentWriter), else a segment file in memory, else one in the temp directory, else the request is counted
+     * in the gap marker.
+     *
+     * Whoever writes to the storage first takes a lock kept in memory: one for recorders, one for maintenance (and for
+     * a recorder whose lines memory refused). So however long the storage hangs, at most two processes of the node
+     * wait for it. A write that fails, or takes $slow seconds or more, starts a hold: until the storage answers
+     * quickly again, requests go to memory, and one of them tries the storage every PROBE seconds (PROBE_WAITING
+     * where the client waits for the end of this work).
      *
      * @return array{0:int,1:string,2:string} [status, directory, segment file name]
      */
-    public static function append(string $lines, int $now): array
+    public static function append(string $lines, int $now, bool $responseSent = true): array
     {
-        $key = self::nodeKey();
         $name = self::segmentName($now, self::nodeOffset(), self::period());
-        $r = self::appendIn(self::root() . DIRECTORY_SEPARATOR . $key, $name, $lines);
-        if ($r[0] === self::FAILED) {
-            $temp = SegmentWriter::usableTempRoot();
-            if ($temp !== null) {
-                $r = self::appendIn($temp . DIRECTORY_SEPARATOR . $key, $name, $lines);
+        $dir = self::root() . DIRECTORY_SEPARATOR . self::nodeKey();
+        // the usual case, with as few file calls as possible: the directory in memory is there, with its lock files
+        $root = self::$windows ? '' : self::$shm . '/' . self::place();
+        $mem = $root !== '' && self::isPrivate($root) ? $root . '/' . self::nodeKey() : null;
+        $slot = $mem !== null ? @fopen($mem . DIRECTORY_SEPARATOR . self::SLOT . '0', 'r+') : false;
+        if ($slot === false) {
+            $mem = self::memory();
+            if ($mem === null) {
+                return self::appendIn($dir, $name, $lines, self::PART_STORAGE);
+            }
+            $slot = self::slot($mem, 0);
+        }
+        $file = $mem . DIRECTORY_SEPARATOR . self::HOLD_FILE;
+        clearstatcache();
+        $hold = @is_file($file);
+        $t = $hold ? (int)@filemtime($file) : 0;
+        if (!$hold || $now - $t >= ($responseSent ? self::PROBE : self::PROBE_WAITING) || $t > $now + 5) {
+            if ($hold) {
+                @touch($file);   // the others wait for the outcome
+            }
+            $r = self::throughSlot($slot, $mem, $dir, $name, $lines, self::PART_STORAGE, $now, $hold);
+            if ($r !== null) {
+                return $r;
+            }
+            clearstatcache(true, $file);
+            $hold = @is_file($file);
+        }
+        $r = self::appendIn($mem, $name, $lines, $hold ? self::PART_HOLD : self::PART_MEMORY, $mem);
+        if ($r[0] !== self::FAILED) {
+            return $r;
+        }
+        if (!$hold) {
+            // memory refused and the storage was only busy: the other lock may be free
+            $r = self::throughSlot(self::slot($mem, 1), $mem, $dir, $name, $lines, self::PART_STORAGE, $now, false);
+            if ($r !== null) {
+                return $r;
+            }
+        }
+        $temp = self::places()[1];
+        if ($temp !== null && !str_starts_with($mem, $temp . DIRECTORY_SEPARATOR) && self::isPrivate($temp, true)) {
+            $r = self::throughSlot(self::slot($mem, 1), $mem, $temp . DIRECTORY_SEPARATOR . self::nodeKey(), $name,
+                $lines, self::PART_TEMP, $now, false);
+            if ($r !== null) {
+                return $r;
             }
         }
 
-        return $r;
+        return [self::countGap($mem, $lines, $now) ? self::COUNTED : self::FAILED, $mem, ''];
+    }
+
+    /** Opens the file of lock $slot in $mem, or false. */
+    private static function slot(string $mem, int $slot)
+    {
+        return @fopen($mem . DIRECTORY_SEPARATOR . self::SLOT . $slot, 'c');
+    }
+
+    /**
+     * Appends in $dir while holding lock file $s; null when the lock is taken or the write failed ($lines then holds
+     * what is still to be recorded). The time of the lock file is the time its holder went in, so another process can
+     * tell that it is stuck. Starts the hold, and ends it when there is one ($hold, see append()).
+     *
+     * @return array{0:int,1:string,2:string}|null
+     */
+    private static function throughSlot($s, string $mem, string $dir, string $name, string &$lines, int $part, int $now,
+        bool $hold): ?array
+    {
+        if ($s === false) {
+            return null;
+        }
+        if (!@flock($s, LOCK_EX | LOCK_NB)) {
+            $p = stream_get_meta_data($s)['uri'];
+            @fclose($s);
+            clearstatcache(true, $p);
+            $t = @filemtime($p);
+            if ($t !== false && $now - $t >= self::STUCK) {
+                self::startHold($mem, 'hung', $now);
+            }
+
+            return null;
+        }
+        // the byte is there already, so this works on a full file system too
+        if (self::$windows || @fwrite($s, 'x') !== 1) {
+            @touch(stream_get_meta_data($s)['uri']);
+        }
+        $t0 = hrtime(true);
+        $r = self::appendIn($dir, $name, $lines, $part, $mem);
+        $ok = $r[0] !== self::FAILED;
+        if ($part === self::PART_STORAGE && ($ok || !self::$skipped)) {
+            if (!$ok) {
+                self::startHold($mem, 'failed', $now);
+            } elseif ((hrtime(true) - $t0) / 1e9 >= self::$slow) {
+                self::startHold($mem, 'slow', $now);
+            } elseif ($hold) {
+                self::endHold($mem);
+            }
+        }
+        self::close($s, true);
+
+        return $ok ? $r : null;
+    }
+
+    /** Requests go to memory from now on. A hold that exists already keeps its start and reason. */
+    public static function startHold(string $mem, string $reason, int $now): void
+    {
+        $f = $mem . DIRECTORY_SEPARATOR . self::HOLD_FILE;
+        $h = @fopen($f, 'x');
+        if ($h === false) {
+            @touch($f);
+
+            return;
+        }
+        // both files work without content, which a full file system refuses; the reason is then not known
+        @touch($mem . DIRECTORY_SEPARATOR . self::SINCE_FILE, $now);
+        @fwrite($h, $reason);
+        @fclose($h);
+    }
+
+    /** Ends the hold, if there is one, and notes it for the day's report. */
+    public static function endHold(string $mem): void
+    {
+        $f = $mem . DIRECTORY_SEPARATOR . self::HOLD_FILE;
+        clearstatcache(true, $f);
+        $taken = $f . '.' . getmypid();
+        if (!@is_file($f) || !@rename($f, $taken)) {
+            return;
+        }
+        $reason = (string)@file_get_contents($taken);
+        $since = $mem . DIRECTORY_SEPARATOR . self::SINCE_FILE;
+        clearstatcache(true, $since);
+        $from = @filemtime($since);
+        $until = time();
+        $notes = $mem . DIRECTORY_SEPARATOR . self::NOTES_FILE;
+        clearstatcache(true, $notes);
+        if ($from !== false && (int)@filesize($notes) < self::NOTES_MAX) {
+            @file_put_contents($notes, json_encode(['c' => 'hold', 'r' => $reason === '' ? 'unknown' : $reason,
+                'f' => min($from, $until), 'u' => max($until, $from + 1)]) . "\n", FILE_APPEND);
+        }
+        @unlink($taken);
+    }
+
+    /**
+     * Counts what no place could record: the first and last time, the requests from outside and the other entries, in
+     * the cell of this process. The file has its full size from the start, so this works when nothing else can be
+     * written; processes use different cells, so no lock is needed.
+     */
+    public static function countGap(string $mem, string $lines, int $now): bool
+    {
+        $requests = 0;
+        $other = 0;
+        foreach (explode("\n", rtrim($lines, "\n")) as $l) {
+            $p = explode("\t", $l);
+            if (isset($p[21])) {
+                if ($p[2] === self::KIND_ENTRY && $p[4] === 'ext') {
+                    $requests += (int)$p[21];
+                } else {
+                    $other += (int)$p[21];
+                }
+            }
+        }
+
+        return self::addGap($mem, $requests, $other, $now, $now);
+    }
+
+    /** Adds to the gap marker; false when there is none. */
+    public static function addGap(string $mem, int $requests, int $other, int $from, int $to): bool
+    {
+        $f = @fopen($mem . DIRECTORY_SEPARATOR . self::GAP_FILE, 'r+b');
+        if ($f === false) {
+            return false;
+        }
+        $at = 16 * ((PHP_ZTS ? mt_rand() : (int)getmypid()) % self::GAP_CELLS);
+        $cell = @fseek($f, $at) === 0 ? @fread($f, 16) : false;
+        if (!is_string($cell) || strlen($cell) !== 16) {
+            @fclose($f);
+
+            return false;
+        }
+        [, $first, $last, $n, $o] = unpack('V4', $cell);
+        @fseek($f, $at);
+        $ok = @fwrite($f, pack('V4', $first > 0 ? min($first, $from) : $from, max($last, $to), $n + $requests,
+            $o + $other)) === 16;
+        @fclose($f);
+
+        return $ok;
+    }
+
+    // ---- second place --------------------------------------------------------------------------------------------
+
+    /**
+     * This node's private directory in memory: <shm>/df-stat-<hash>-<user id>/<node key>, created together with its
+     * reserved files when missing. Where there is no file system in memory (Windows, macOS), or it has no room for
+     * them, the same directory under the temp directory takes its role. Null when neither can be used: requests are
+     * then written to the storage directly.
+     */
+    public static function memory(bool $create = true): ?string
+    {
+        foreach (self::places() as $root) {
+            if ($root === null || !self::isPrivate($root, $create)) {
+                continue;
+            }
+            $dir = $root . DIRECTORY_SEPARATOR . self::nodeKey();
+            $gap = $dir . DIRECTORY_SEPARATOR . self::GAP_FILE;
+            clearstatcache(true, $gap);
+            if (@is_file($gap) || ($create && self::makeMemory($dir))) {
+                return $dir;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The private directories of this installation, [in memory, under the temp directory] (null where there is none).
+     *
+     * @return array{0:?string,1:?string}
+     */
+    public static function places(): array
+    {
+        $name = self::place();
+        $temp = rtrim(sys_get_temp_dir(), '/\\');
+
+        return [
+            self::$windows ? null : self::$shm . '/' . $name,
+            // on Windows permissions cannot be checked: there the directory is used because its name cannot be known
+            $temp !== '' && (!self::$windows || self::$keyed) ? $temp . DIRECTORY_SEPARATOR . $name : null,
+        ];
+    }
+
+    /**
+     * Name of the private directories. It covers the install root, the application key and the system database, because
+     * installations with the same path can share one /dev/shm, and the user, because only that user may use it.
+     */
+    private static function place(): string
+    {
+        if (self::$place === null) {
+            $uid = self::uid();
+            $app = '';
+            $c = [];
+            try {
+                $all = config()->all();   // one call: this is part of every request
+                $app = $all['app']['key'] ?? '';
+                $c = $all['database']['connections'][$all['database']['default'] ?? ''] ?? [];
+            } catch (\Throwable $e) {
+            }
+            self::$keyed = is_string($app) && $app !== '';
+            self::$place = 'df-stat-' . substr(hash('sha256', 'df-place-v1|' . self::basePath() . '|' .
+                serialize([$app, $c['driver'] ?? '', $c['host'] ?? '', $c['port'] ?? '', $c['database'] ?? '',
+                    $c['schema'] ?? ''])), 0, 16) . ($uid >= 0 ? '-' . $uid : '');
+        }
+
+        return self::$place;
+    }
+
+    /** User id the private directories belong to; -1 where there is none (Windows). */
+    public static function uid(): int
+    {
+        if (self::$uid === null) {
+            $uid = function_exists('posix_geteuid') ? posix_geteuid() : -1;
+            self::$uid = $uid;
+            if ($uid === 0 && PHP_SAPI === 'cli') {
+                // a console run as root works with the files of the web server's user
+                self::$uid = Standby::owner()[0];
+                self::$place = null;
+            }
+        }
+
+        return self::$uid;
+    }
+
+    /** The private directories of user $uid are used from now on (null: found out again); returns the user before. */
+    public static function asUser(?int $uid): ?int
+    {
+        $old = self::$uid;
+        self::$uid = $uid;
+        self::$place = null;
+
+        return $old;
+    }
+
+    /**
+     * True for a real directory (not a link) that belongs to uid() and is closed to everyone else; created so when
+     * missing and $create is true. On Windows any directory with the name.
+     */
+    public static function isPrivate(string $dir, bool $create = false): bool
+    {
+        $st = @lstat($dir);
+        if ($st === false) {
+            if (!$create) {
+                return false;
+            }
+            // the process umask is left as it is, since every thread of a threaded server shares it: mkdir() can only
+            // narrow 0700, and chmod() restores the owner's bits that a strict umask removed
+            if (@mkdir($dir, 0700)) {
+                @chmod($dir, 0700);
+                self::giveAway($dir);
+            }
+            clearstatcache(true, $dir);
+            $st = @lstat($dir);
+            if ($st === false) {
+                return false;
+            }
+        }
+        if (($st['mode'] & 0170000) !== 0040000) {
+            return false;
+        }
+
+        return self::$windows || (($st['mode'] & 0077) === 0 && (self::uid() < 0 || $st['uid'] === self::uid()));
+    }
+
+    /** Creates a node directory in memory with its lock files and gap marker, all at their full size. */
+    private static function makeMemory(string $dir): bool
+    {
+        if (!@is_dir($dir)) {
+            if (@mkdir($dir, 0700)) {
+                @chmod($dir, 0700);
+                self::giveAway($dir);
+                @touch($dir . DIRECTORY_SEPARATOR . self::BORN_FILE);
+                self::giveAway($dir . DIRECTORY_SEPARATOR . self::BORN_FILE);
+            }
+        }
+        $gap = $dir . DIRECTORY_SEPARATOR . self::GAP_FILE;
+        $tmp = $gap . '.' . getmypid() . '.tmp';
+        $size = 16 * self::GAP_CELLS;
+        if (@file_put_contents($tmp, str_repeat("\0", $size)) === $size) {
+            self::giveAway($tmp);
+            clearstatcache(true, $gap);
+            if (!@is_file($gap)) {
+                @rename($tmp, $gap);
+            }
+        }
+        @unlink($tmp);
+        clearstatcache(true, $gap);
+        if (!@is_file($gap)) {
+            return false;
+        }
+        // made last: a recorder that finds the first lock file looks for nothing else (see append())
+        foreach ([self::SLOT . '1', self::SLOT . '0'] as $n) {
+            $f = $dir . DIRECTORY_SEPARATOR . $n;
+            if (!@is_file($f)) {
+                @file_put_contents($f, 'x');
+                self::giveAway($f);
+            }
+        }
+
+        return true;
+    }
+
+    /** A file made by a console run as root belongs to the user of the private directory. */
+    private static function giveAway(string $path): void
+    {
+        if (self::uid() > 0 && function_exists('posix_geteuid') && posix_geteuid() === 0) {
+            @chown($path, self::uid());
+        }
+    }
+
+    /**
+     * True when a new file may be started in a place: its files are under the limit (STORAGE_LIMIT, more when
+     * configured, for the storage and the temp directory together; MEMORY_LIMIT or a quarter of the file system in
+     * memory), and a quarter of that file system is free for other programs. The size is measured by the flusher after
+     * each run and here when that is more than USED_FOR seconds ago; it is kept in memory.
+     */
+    public static function hasRoom(string $dir, string $mem, int $part, int $now): bool
+    {
+        if ($part >= self::PART_MEMORY) {
+            $limit = self::memoryLimit($mem, $free);
+            if (!$free) {
+                return false;
+            }
+            $used = self::used($mem, self::PART_MEMORY, $dir, $now);
+        } else {
+            $limit = self::storageLimit();
+            $other = $part === self::PART_STORAGE ? self::PART_TEMP : self::PART_STORAGE;
+            // only the place that is written now is measured: the other one may not answer
+            $used = self::used($mem, $part, $dir, $now) + self::used($mem, $other);
+        }
+
+        return $used < $limit;
+    }
+
+    public static function storageLimit(): int
+    {
+        $mb = self::cfg()['segment_cap_mb'] ?? 64;
+
+        return max(self::STORAGE_LIMIT, (is_numeric($mb) ? (int)$mb : 64) * 1048576);
+    }
+
+    /** Limit in bytes of buffered files in $mem; $free is false while less than a quarter of memory is free. */
+    public static function memoryLimit(string $mem, ?bool &$free = null): int
+    {
+        $free = true;
+        $shm = self::places()[0];
+        if ($shm === null || !str_starts_with($mem, $shm . DIRECTORY_SEPARATOR)) {
+            return self::MEMORY_LIMIT;   // the temp directory has the role of memory
+        }
+        [$total, $left] = self::$shmSpace !== null ? (self::$shmSpace)() :
+            [@disk_total_space(self::$shm), @disk_free_space(self::$shm)];
+        if (!is_numeric($total) || !is_numeric($left) || $total <= 0) {
+            return self::MEMORY_LIMIT;
+        }
+        $free = $left >= $total / 4;
+
+        return (int)min(self::MEMORY_LIMIT, $total / 4);
+    }
+
+    /**
+     * Bytes used by the files of place $part, as last measured; with $dir, measured now when the figure is older than
+     * USED_FOR seconds.
+     */
+    public static function used(string $mem, int $part, ?string $dir = null, int $now = 0): int
+    {
+        $f = $mem . DIRECTORY_SEPARATOR . '.used-' . $part;
+        clearstatcache(true, $f);
+        $t = @filemtime($f);
+        if ($dir === null || ($t !== false && abs($now - $t) < self::USED_FOR)) {
+            return $t === false ? 0 : (int)@file_get_contents($f);
+        }
+        $sum = self::sizeOf($dir);
+        self::keepUsed($mem, $part, $sum);
+
+        return $sum;
+    }
+
+    public static function keepUsed(string $mem, int $part, int $bytes): void
+    {
+        $f = $mem . DIRECTORY_SEPARATOR . '.used-' . $part;
+        @file_put_contents($f, sprintf('%012d', $bytes));
+        self::giveAway($f);
+    }
+
+    /** Bytes of the buffered files in a node directory. */
+    public static function sizeOf(string $dir): int
+    {
+        $sum = 0;
+        foreach (@scandir($dir) ?: [] as $f) {
+            if ($f[0] !== '.' && ctype_digit(substr($f, 0, 12))) {
+                $sum += (int)@filesize($dir . DIRECTORY_SEPARATOR . $f);
+            }
+        }
+
+        return $sum;
     }
 
     /** Segment base name (12 characters, YmdHi) for time $t. */
@@ -1297,21 +1769,28 @@ final class Recorder
     }
 
     /**
-     * One fopen('ab') + flock + fstat + fwrite + fclose, never waiting. On Linux and macOS writers share the file (a
-     * shared lock; each line is one append) and only the flusher locks it exclusively, after claiming it by renaming:
-     * a writer that finds it locked opens the name again (a new file) once, then uses the next part. On Windows a
-     * shared lock would deny the owner's own write, so writers lock exclusively and a busy file sends the line to the
-     * next part. On Linux and macOS closing the handle releases the lock; on Windows the lock is released explicitly
-     * first, because the system may release a lock left on a closed handle only some time later.
+     * Appends to segment $name in $dir, in the parts of place $first: one fopen('ab') + flock + fstat + fwrite + fclose,
+     * never waiting. On Linux and macOS writers share the file (a shared lock; each request is one append) and only the
+     * flusher locks it exclusively, after claiming it by renaming: a writer that finds it locked opens the name again
+     * (a new file) once, then uses the next part. On Windows a shared lock would deny the owner's own write, so writers
+     * lock exclusively and a busy file sends the line to the next part. On Linux and macOS closing the handle releases
+     * the lock; on Windows the lock is released explicitly first, because the system may release a lock left on a
+     * closed handle only some time later.
+     *
+     * The first writer of a file starts it with an id line, "#" and 16 hex digits, in the same write: the id tells
+     * whether a file has been stored, whatever happens to its content (see Flusher). After a write that ended early,
+     * $lines holds only the lines that are not completely in the file.
      *
      * @return array{0:int,1:string,2:string}
      */
-    private static function appendIn(string $dir, string $name, string $lines): array
+    private static function appendIn(string $dir, string $name, string &$lines, int $first, ?string $mem = null): array
     {
+        self::$skipped = false;
         $hooks = class_exists(SegmentWriter::class, false) ? SegmentWriter::$hooks : null;
         $reopened = false;
         $base = $dir . DIRECTORY_SEPARATOR . $name;
-        for ($part = self::$parts[$base] ?? 0; $part <= self::MAX_PARTS; $part++) {
+        $k = $base . '|' . $first;
+        for ($part = self::$parts[$k] ?? $first; $part < $first + self::PARTS[$first]; $part++) {
             $file = $part === 0 ? $name . '.seg' : $name . '-' . $part . '.seg';
             $path = $dir . DIRECTORY_SEPARATOR . $file;
             $fh = @fopen($path, 'ab');
@@ -1363,49 +1842,71 @@ final class Recorder
                     $part--;
                     continue;
                 }
+                self::$skipped = true;
 
                 return [self::FAILED, $dir, ''];
             }
             $size = $st['size'];
-            if ($size >= self::ROTATE_BYTES && $part < self::MAX_PARTS) {
+            if ($size >= self::ROTATE_BYTES) {
                 self::close($fh, $locked);
                 continue;
             }
-            if ($size === 0 && is_file($dir . DIRECTORY_SEPARATOR . self::FULL_MARKER)) {
-                // backlog cap reached: count the request instead of starting a new segment
-                return SegmentWriter::dropInstead($fh, $dir, $path, $file, $locked);
+            $data = $lines;
+            if ($size === 0) {
+                if ($mem !== null && !self::hasRoom($dir, $mem, $first, time())) {
+                    @unlink($path);
+                    self::close($fh, $locked);
+                    self::$skipped = true;
+
+                    return [self::FAILED, $dir, ''];
+                }
+                $data = '#' . bin2hex(random_bytes(8)) . "\n" . $lines;
             }
-            $w = ($hooks !== null && isset($hooks['write'])) ? ($hooks['write'])($fh, $lines) : @fwrite($fh, $lines);
-            if ($w !== strlen($lines)) {
-                // a partial line would merge with the next request's line: end it (the flusher counts it as a bad
-                // line); with the only lock on the file (Windows) it is cut off instead, and so it is when the line
-                // cannot be ended either (no space left) and nobody has appended since
+            $w = ($hooks !== null && isset($hooks['write'])) ? ($hooks['write'])($fh, $data) : @fwrite($fh, $data);
+            if ($w !== strlen($data)) {
                 if (is_int($w) && $w > 0) {
-                    if ($locked && self::$windows) {
-                        @ftruncate($fh, $size);
-                    } else {
-                        $end = ($hooks !== null && isset($hooks['end'])) ? ($hooks['end'])($fh) : @fwrite($fh, "\n");
-                        if ($end !== 1) {
-                            $st2 = @fstat($fh);
-                            if (is_array($st2) && $st2['size'] === $size + $w) {
-                                @ftruncate($fh, $size);
-                            }
-                        }
+                    $done = (int)strrpos("\n" . substr($data, 0, $w), "\n");   // bytes of complete lines
+                    if ($w > $done) {
+                        self::endPartial($fh, $locked, $size, $w, $done, $hooks);
                     }
+                    $lines = substr($lines, max(0, $done - strlen($data) + strlen($lines)));
                 }
                 self::close($fh, $locked);
 
                 return [self::FAILED, $dir, ''];
             }
             self::close($fh, $locked);
-            if ($part > 0) {
-                self::$parts = [$base => $part];
+            if ($part > $first) {
+                self::$parts = [$k => $part];
             }
 
             return [$size === 0 ? self::CREATED : self::APPENDED, $dir, $file];
         }
+        self::$skipped = true;   // every part is full or in use
 
         return [self::FAILED, $dir, ''];
+    }
+
+    /**
+     * A line that was written only in part would merge with the next request's line: it is ended with "#", so that it
+     * can never be read as a complete one (the flusher counts it as a bad line). With the only lock on the file
+     * (Windows) it is cut off instead, and so it is when it cannot be ended either (no space left) and nobody has
+     * appended since.
+     */
+    private static function endPartial($fh, $locked, int $size, int $written, int $done, ?array $hooks): void
+    {
+        if ($locked && self::$windows) {
+            @ftruncate($fh, $size + $done);
+
+            return;
+        }
+        $end = ($hooks !== null && isset($hooks['end'])) ? ($hooks['end'])($fh) : @fwrite($fh, "#\n");
+        if ($end !== 2) {
+            $st = @fstat($fh);
+            if (is_array($st) && $st['size'] === $size + $written + (int)$end) {
+                @ftruncate($fh, $size + $done);
+            }
+        }
     }
 
     /** Closes a segment handle; on Windows a held lock is released first (see appendIn()). */
@@ -1440,10 +1941,12 @@ final class Recorder
         self::$start = 0.0;
         self::$errors = 0;
         self::$slow = 0.25;
-        self::$verySlow = 2.0;
         self::$sink = null;
         self::$lastWrite = [];
         self::$parts = [];
         self::$windows = PHP_OS_FAMILY === 'Windows';
+        self::$uid = null;
+        self::$place = null;
+        self::$skipped = false;
     }
 }

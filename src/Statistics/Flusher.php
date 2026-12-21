@@ -12,18 +12,25 @@ use Illuminate\Support\Facades\DB;
  * A segment is claimed by renaming it to <name>.<claim time>-<rand>.ing before it is read, so a line lives in exactly
  * one file; writers that open the name afterwards start a new file. The claimed file is streamed line by line and
  * aggregated per (day, hour, dimensions); segments of the same hour are stored together in one transaction on the
- * dedicated connection. stat_segment is unique on (node, name, sha1), so a file that was stored but not yet removed
- * (crash after commit) is recognised and only removed. A segment that fails three times is renamed .bad; segments
- * older than 13 days are renamed .stale without being stored. Directories of nodes that stopped writing (a recreated
- * container on a persistent volume, a replaced VM) are adopted and stored under their original node key.
+ * dedicated connection. A file is known by its id line (see Recorder::appendIn()), whatever happens to its content:
+ * stat_segment is unique on (node, name, sha1 of the id), so a file that was stored but not yet removed (crash after
+ * commit) is recognised and only removed. Files never expire by age. When a file cannot be stored, the next one is
+ * tried: two in a row mean that the database is at fault, and everything waits; a file that failed three times while
+ * others were stored after it is renamed .bad and tried again once a day. Directories of nodes that stopped writing
+ * (a recreated container on a persistent volume, a replaced VM) are adopted and stored under their original node key.
+ *
+ * A run has two passes, so a storage that does not answer never stops the storing: the first needs only memory and
+ * the database, the second works on the storage behind Standby::withStorage().
  */
 final class Flusher
 {
     public const GRACE = 5;
     public const MIN_CLOSED = 5;
     public const MIN_AGE = 300;
-    public const STALE_DAYS = 13;
+    /** Days after which a .bad file is counted, noted as a gap and removed. */
     public const KEEP_DAYS = 14;
+    /** Seconds between two attempts to store a .bad file. */
+    public const RETRY_BAD = 86400;
     public const ADOPT_IDLE = 900;
     public const ADOPT_RETRY = 3600;
     public const MAX_TRIES = 3;
@@ -32,8 +39,8 @@ final class Flusher
     public const TICK_FILE = '.tick';
 
     /**
-     * When true, no new files are created (no .try sidecars, .full markers, .claim files): a console run as root on
-     * a storage tree owned by the web server user. Null: decided per run.
+     * When true, no new files are created (no .try sidecars, .claim files): a console run as root on a storage tree
+     * owned by the web server user. Null: decided per run.
      */
     public static ?bool $noNewFiles = null;
 
@@ -73,43 +80,62 @@ final class Flusher
      * A run that cannot reach the database, finds the tables missing or fails starts or extends the node's backoff (see
      * Backoff); a run that works ends it.
      *
-     * @return array report: segments, lines, bad_lines, duplicates, bad, stale, adopted, dropped, locked, stopped
-     *               (null, budget, backoff, busy, db_unavailable, tables_missing, staging_full, db_busy,
-     *               error, ...)
+     * @return array report: segments, lines, bad_lines, duplicates, bad, moved (from memory to the storage), adopted,
+     *               locked, stopped (null, budget, backoff, busy, db_unavailable, tables_missing, staging_full,
+     *               db_busy, error), storage (only when it was left alone: 'waiting' because it does not answer,
+     *               'busy' because another run is at it)
      */
     public static function run(?Budget $b = null, array $opts = []): array
     {
         $b ??= Budget::unlimited();
         $now = (int)($opts['now'] ?? time());
         $rep = [
-            'segments' => 0, 'lines' => 0, 'bad_lines' => 0, 'duplicates' => 0, 'bad' => 0, 'stale' => 0,
-            'adopted' => 0, 'dropped' => 0, 'locked' => 0, 'stopped' => null,
+            'segments' => 0, 'lines' => 0, 'bad_lines' => 0, 'duplicates' => 0, 'bad' => 0, 'moved' => 0,
+            'adopted' => 0, 'locked' => 0, 'stopped' => null,
         ];
-        $myKey = NodeIdentity::key();
-        $noFiles = self::noNewFiles();
-        // the backlog cap needs no database, so it holds while the database is unavailable
-        self::enforceCap($myKey, $noFiles);
-        if (empty($opts['ignore_backoff']) && Backoff::active('db', $now) !== null) {
-            $rep['stopped'] = 'backoff';
-
-            return $rep;
-        }
-        if (!RunLock::acquire((bool)($opts['lock_required'] ?? PHP_SAPI !== 'cli'), (float)($opts['lock_wait'] ?? 0))) {
+        $required = (bool)($opts['lock_required'] ?? PHP_SAPI !== 'cli');
+        $wait = (float)($opts['lock_wait'] ?? 0);
+        $backoff = empty($opts['ignore_backoff']) && Backoff::active('db', $now) !== null;
+        self::$services = null;
+        $db = [];   // what the work on the database needs beyond the report
+        if (!RunLock::acquire($required, $wait)) {
             $rep['stopped'] = 'busy';
 
             return $rep;
         }
         try {
-            $rep = self::runLocked($b, $opts, $now, $myKey, $noFiles, $rep);
+            self::memoryPass($b, $opts, $now, $backoff, $db, $rep);
         } finally {
             RunLock::release();
         }
+        if (RunLock::acquire($required, $wait, RunLock::DISK)) {
+            try {
+                $done = Standby::withStorage(function () use ($b, $opts, $now, $backoff, &$db, &$rep) {
+                    self::diskPass($b, $opts, $now, $backoff, $db, $rep);
+
+                    return true;
+                }, false, $wait);
+                if (!$done) {
+                    $rep['storage'] = 'waiting';   // during a hold; what is on the storage is stored later
+                }
+            } finally {
+                RunLock::release(RunLock::DISK);
+            }
+        } else {
+            $rep['storage'] = 'busy';   // another run is at it; what was in memory is stored
+        }
+        if (!empty($db['failing'])) {
+            // the last file stored failed and nothing was stored after it: that may be the database
+            $rep['stopped'] ??= 'error';
+        }
+        if ($backoff) {
+            $rep['stopped'] = 'backoff';
+        }
         match ($rep['stopped']) {
             'db_unavailable', 'tables_missing', 'db_busy', 'error' => Backoff::failed('db', $rep['stopped'],
-                $rep['exception'] ?? null, $now),
-            default => isset($rep['db']) ? Backoff::succeeded('db') : null,
+                $db['exception'] ?? null, $now),
+            default => isset($db['ok']) ? Backoff::succeeded('db') : null,
         };
-        unset($rep['exception'], $rep['db']);
 
         return $rep;
     }
@@ -124,86 +150,156 @@ final class Flusher
         return Sql::isTransient($e) ? 'db_busy' : 'error';
     }
 
-    /** run() while holding the node's run lock. */
-    private static function runLocked(Budget $b, array $opts, int $now, string $myKey, bool $noFiles, array $rep): array
+    /**
+     * First pass: memory only, so it runs whatever the storage does. Keeps the files in memory within their limit, and
+     * stores the notes for the day's report and what directories next to this node's left behind (a container that
+     * was started again). During a hold, and for a run that wants the current requests, the files in memory are stored
+     * from here; otherwise the second pass moves them to the storage.
+     */
+    private static function memoryPass(Budget $b, array $opts, int $now, bool $backoff, array &$db, array &$rep): void
     {
+        $mem = Recorder::memory();
+        $myKey = NodeIdentity::key();
         $all = !empty($opts['all']);
         $current = $all || !empty($opts['current']);
-        $force = $all || $current || !empty($opts['force']);
-        self::$services = null;
+        $groups = [];
+        if ($mem !== null) {
+            NodeFiles::touch($mem . DIRECTORY_SEPARATOR . self::CLAIM_FILE);
+            Standby::fit($mem, [Recorder::PART_MEMORY => $mem], $myKey, Recorder::memoryLimit($mem), $now);
+            if (Standby::takeMarker($mem) && $all) {
+                usleep(self::LOCK_PAUSE_US);
+            }
+        }
+        if ($backoff) {
+            return;
+        }
+        if ($mem !== null) {
+            if ($current || Standby::hold() !== null) {
+                $items = self::candidates($mem, $myKey, $now, $current, $rep);
+                if ($items !== []) {
+                    $groups[] = [$myKey, $mem, $items, null];
+                }
+            }
+            $groups = array_merge($groups, self::siblingGroups(dirname($mem), $myKey, $now, $all, $rep));
+        }
+        if ($groups !== [] || Pauses::pending(null, $all) || ($mem !== null && Standby::beatDue($mem, $now))) {
+            self::ingest($b, $opts, $now, $groups, true, false, $db, $rep);
+        }
+    }
 
-        // 1. work lists, file housekeeping only (no database)
-        $groups = [];   // list of [node_key, dir, items[], adoptDir|null]
-        foreach (self::roots() as $root) {
+    /**
+     * Second pass, inside Standby::withStorage(): moves closed files from memory to the storage, keeps the storage and
+     * the temp directory within their limit, and stores their closed files. The first two need no database.
+     */
+    private static function diskPass(Budget $b, array $opts, int $now, bool $backoff, array &$db, array &$rep): void
+    {
+        $mem = Recorder::memory();
+        $myKey = NodeIdentity::key();
+        $noFiles = self::noNewFiles();
+        $all = !empty($opts['all']);
+        $current = $all || !empty($opts['current']);
+        $force = $current || !empty($opts['force']);
+        if ($mem !== null) {
+            // at a stop everything is moved that the first pass could not store: memory ends with the container
+            $items = self::candidates($mem, $myKey, $now, $all, $rep, $all);
+            if ($items !== []) {
+                $rep['moved'] = Standby::move($items, Recorder::root() . DIRECTORY_SEPARATOR . $myKey, $now);
+            }
+        }
+        $roots = array_filter(self::roots(), fn($r) => $mem === null || dirname($mem) !== $r);
+        $groups = [];
+        $dirs = [];
+        foreach ($roots as $root) {
             $dir = $root . DIRECTORY_SEPARATOR . $myKey;
-            if (is_dir($dir)) {
-                $items = self::candidates($dir, $myKey, $now, $current, $rep);
-                if ($items !== [] && ($force || self::thresholdMet($items, $now))) {
-                    $groups[] = [$myKey, $dir, $items, null];
-                }
+            if (@is_dir($dir)) {
+                $dirs[$root === rtrim(Recorder::root(), '/\\') ? Recorder::PART_STORAGE : Recorder::PART_TEMP] = $dir;
             }
         }
-        foreach (self::roots() as $root) {
-            foreach (self::siblings($root, $myKey, $now, $all, $noFiles) as [$key, $dir, $adopted]) {
-                $items = self::candidates($dir, $key, $now, $all || $adopted !== null, $rep, $adopted !== null);
-                $groups[] = [$key, $dir, $items, $adopted];
-                if (!$all) {
-                    break 2;   // one adopted directory per trigger
-                }
+        if ($mem !== null) {
+            Standby::fit($mem, $dirs, $myKey, Recorder::storageLimit(), $now);
+        }
+        if ($backoff || $rep['stopped'] !== null) {
+            return;
+        }
+        foreach ($dirs as $dir) {
+            $items = self::candidates($dir, $myKey, $now, $current, $rep);
+            if ($items !== [] && ($force || self::thresholdMet($items, $now))) {
+                $groups[] = [$myKey, $dir, $items, null];
+            }
+        }
+        foreach ($roots as $root) {
+            $more = self::siblingGroups($root, $myKey, $now, $all, $rep);
+            $groups = array_merge($groups, $more);
+            if ($more !== [] && !$all) {
+                break;   // one adopted directory per trigger
+            }
+        }
+        if ($groups !== []) {
+            self::ingest($b, $opts, $now, $groups, false, $noFiles, $db, $rep);
+        }
+        self::touchClaim($myKey, $noFiles);
+    }
+
+    /** Work lists of other node directories in $root: [node key, directory, files, adopted directory or null]. */
+    private static function siblingGroups(string $root, string $myKey, int $now, bool $all, array &$rep): array
+    {
+        $out = [];
+        foreach (self::siblings($root, $myKey, $now, $all) as [$key, $dir, $adopted]) {
+            $out[] = [$key, $dir, self::candidates($dir, $key, $now, $all || $adopted !== null, $rep,
+                $adopted !== null), $adopted];
+            if (!$all) {
+                break;   // one adopted directory per trigger
             }
         }
 
-        $hasWork = false;
-        foreach ($groups as $g) {
-            if ($g[2] !== [] || $g[3] !== null) {
-                $hasWork = true;
-            }
-        }
-        $dirtyDropped = self::hasDropped($myKey) || Pauses::pending($myKey);
-        if (!$hasWork && !$dirtyDropped && $rep['stale'] === 0) {
-            self::touchClaim($myKey, $noFiles);
+        return $out;
+    }
 
-            return $rep;
-        }
-
-        // 2. database
+    /** Stores the files of $groups; the first pass also stores the notes for the day's report. */
+    private static function ingest(Budget $b, array $opts, int $now, array $groups, bool $memory, bool $noFiles,
+        array &$db, array &$rep): void
+    {
+        $myKey = NodeIdentity::key();
+        $all = !empty($opts['all']);
+        $current = $all || !empty($opts['current']);
         try {
             $c = Sql::connection();
         } catch (\Throwable $e) {
             $rep['stopped'] = $e instanceof DeadlineReached ? 'db_busy' : 'db_unavailable';
-            $rep['exception'] = $e;
+            $db['exception'] = $e;
 
-            return $rep;
+            return;
         }
         try {
             if (Sql::check($c) !== 'ok') {
                 $rep['stopped'] = 'tables_missing';
 
-                return $rep;
+                return;
             }
             if (Sql::stagedEstimate($c) > Sql::$stagingCap) {
-                // the rollup is behind (or failing): the files stay, up to the backlog cap, instead of the database
+                // the rollup is behind (or failing): the files stay, within their limit, instead of the database
                 $rep['stopped'] = 'staging_full';
                 Guard::log('staging-full', 'Request statistics: more than ' . Sql::$stagingCap . ' rows wait to be ' .
                     'folded; buffered requests stay in files until the rollup catches up.', $now);
 
-                return $rep;
+                return;
             }
             $skew = $now - Sql::dbEpoch($c);
             $myId = self::nodeId($c, $myKey, $now, true, $skew);
         } catch (\Throwable $e) {
             $rep['stopped'] = self::stopReason($e);
-            $rep['exception'] = $e;
+            $db['exception'] = $e;
 
-            return $rep;
+            return;
         }
-        $rep['db'] = true;
+        $db['ok'] = true;
+        $bad = $rep['bad'];
 
         try {
             foreach ($groups as [$key, $dir, $items, $adopted]) {
                 $nodeId = $key === $myKey ? $myId : self::nodeId($c, $key, $now, false);
                 $wait = $current ? (int)($opts['wait_ms'] ?? ($all ? 1000 : 200)) : 0;
-                self::ingestItems($c, $b, $key, $nodeId, $dir, $items, $now, $wait, $rep, $noFiles);
+                self::ingestItems($c, $b, $key, $nodeId, $dir, $items, $now, $wait, $db, $rep, $noFiles, $all);
                 if ($rep['stopped'] !== null) {
                     break;
                 }
@@ -212,34 +308,41 @@ final class Flusher
                     if ($items !== []) {
                         self::bumpNode($c, $nodeId, ['adopted_segments' => count($items)]);
                     }
-                    self::finishAdopted($c, $nodeId, $dir);
+                    self::finishAdopted($c, $nodeId, $dir, $memory);
                 }
             }
-            // self-pauses noted on this node, for the quality block of their days
-            if (Pauses::pending($myKey)) {
-                $rep['pauses'] = Pauses::fold($c, $myKey, $myId, $now);
+            if ($memory && Pauses::pending(null, $all)) {
+                $rep['notes'] = Pauses::fold($c, $myId, $now, null, $all);
             }
-            $dropped = self::collectDropped($myKey);
-            if ($dropped > 0) {
-                $rep['dropped'] = $dropped;
-                self::bumpNode($c, $myId, ['dropped_lines' => $dropped]);
+            if ($rep['bad'] > $bad) {
+                self::bumpNode($c, $myId, ['bad_segments' => $rep['bad'] - $bad]);
             }
-            $counters = array_filter(['bad_segments' => $rep['bad'], 'stale_segments' => $rep['stale']]);
-            if ($counters !== []) {
-                self::bumpNode($c, $myId, $counters);
-            }
+            // a clean stop is noted by the last pass; the first one of the next run takes it back
+            Standby::beat($c, $myId, $now, false);
         } catch (\Throwable $e) {
             $rep['stopped'] = self::stopReason($e);
-            $rep['exception'] = $e;
+            $db['exception'] = $e;
         }
         if ($rep['stopped'] === null && !$b->spent()) {
             // after every write above has committed; its outcome never changes this run's result or the backoff
-            $rep['env_facts'] = EnvFacts::maybeRefresh($c, $myId, $now);
+            $rep['env_facts'] ??= EnvFacts::maybeRefresh($c, $myId, $now);
         }
-        self::enforceCap($myKey, $noFiles);
-        self::touchClaim($myKey, $noFiles);
+    }
 
-        return $rep;
+    /**
+     * Notes that this node stopped cleanly, after a run with 'all' (df:stats flush --all): nothing is left in memory,
+     * so the end of the node is no gap. The next run of the node takes the note back.
+     */
+    public static function noteCleanStop(): void
+    {
+        try {
+            $c = Sql::connection();
+            if (Sql::check($c) === 'ok') {
+                Standby::beat($c, self::nodeId($c, NodeIdentity::key(), time(), false), time(), true);
+            }
+        } catch (\Throwable $e) {
+            Guard::caught('clean-stop', $e);
+        }
     }
 
     // ---- file side --------------------------------------------------------------------------------------------
@@ -265,10 +368,11 @@ final class Flusher
     }
 
     /**
-     * Files to store from one node directory, oldest first: [path, base name, is_open]. Renames segments older than
-     * 13 days to .stale and removes .bad/.stale/.try files older than 14 days.
+     * @internal Files to store from one node directory, oldest first: [path, base name, is_open, start]. A .bad file is
+     * among them once a day; after KEEP_DAYS it is counted, noted as a gap and removed. Removes what interrupted runs
+     * left behind.
      */
-    private static function candidates(
+    public static function candidates(
         string $dir,
         string $key,
         int $now,
@@ -295,7 +399,7 @@ final class Flusher
         }
         $newest = $mtimes === [] ? 0 : max($mtimes);
         foreach ($list as $f) {
-            if (preg_match('/^\d{12}(?:-\d{1,2})?\.(?:seg|\d{9,11}-[0-9a-f]{4}\.ing)$/', $f) &&
+            if (preg_match('/^\d{12}(?:-\d{1,2})?\.(?:seg|\d{9,11}-[0-9a-f]{4}\.(?:ing|mov))$/', $f) &&
                 !self::regularFile($dir . DIRECTORY_SEPARATOR . $f)) {
                 continue;   // a directory or link with a segment name is never read or renamed
             }
@@ -306,13 +410,6 @@ final class Flusher
                     continue;
                 }
                 $start += $offset;
-                if ($start < $now - self::STALE_DAYS * 86400) {
-                    if (@rename($dir . DIRECTORY_SEPARATOR . $f, $dir . DIRECTORY_SEPARATOR . $m[1] . ($m[2] ?? '') .
-                        '.' . $now . '.stale')) {
-                        $rep['stale']++;
-                    }
-                    continue;
-                }
                 $open = $start + $period + self::GRACE > $now;
                 if ($open && $mtimes[$m[1]] < $newest && $mtimes[$m[1]] <= $now - self::GRACE) {
                     $open = false;
@@ -321,22 +418,30 @@ final class Flusher
                     continue;
                 }
                 $items[] = [$dir . DIRECTORY_SEPARATOR . $f, $m[1] . ($m[2] ?? ''), $open && !$everything, $start];
-            } elseif (preg_match('/^(\d{12}(?:-\d{1,2})?)\.(\d{9,11})-[0-9a-f]{4}\.ing$/', $f, $m)) {
+            } elseif (preg_match('/^(\d{12}(?:-\d{1,2})?)\.(\d{9,11})-[0-9a-f]{4}\.(?:ing|mov)$/', $f, $m)) {
                 $present[$m[1]] = true;
                 $start = (int)(self::nameTime(substr($m[1], 0, 12)) ?? 0) + $offset;
-                if ($start < $now - self::STALE_DAYS * 86400) {
-                    if (@rename($dir . DIRECTORY_SEPARATOR . $f, $dir . DIRECTORY_SEPARATOR . $m[1] . '.' . $now .
-                        '.stale')) {
-                        $rep['stale']++;
-                    }
-                    continue;
-                }
                 if ($everything || (int)$m[2] < $now - self::ING_RECOVER_AFTER) {
                     $items[] = [$dir . DIRECTORY_SEPARATOR . $f, $m[1], false, $start];
                 }
-            } elseif (preg_match('/\.(bad|stale)$/', $f)) {
-                $mt = @filemtime($dir . DIRECTORY_SEPARATOR . $f);
+            } elseif (preg_match('/^(\d{12}(?:-\d{1,2})?)\.(\d{9,11})\.(?:bad|stale)$/', $f, $m)) {
+                // the name holds the time of the last attempt, the file's own time that of its content
+                $path = $dir . DIRECTORY_SEPARATOR . $f;
+                $start = (int)(self::nameTime(substr($m[1], 0, 12)) ?? 0) + $offset;
+                $mt = @filemtime($path);
                 if ($mt !== false && $mt < $now - self::KEEP_DAYS * 86400) {
+                    Standby::giveUp($path, 'unreadable', $start);
+                } elseif ($everything || (int)$m[2] <= $now - self::RETRY_BAD) {
+                    $present[$m[1]] = true;
+                    $items[] = [$path, $m[1], false, $start];
+                }
+            } elseif (preg_match('/^(\d{12}(?:-\d{1,2})?)\.lost$/', $f, $m)) {
+                // counted and noted, but not removed yet (see Standby::giveUp())
+                Standby::giveUp($dir . DIRECTORY_SEPARATOR . $f, 'backlog',
+                    (int)(self::nameTime(substr($m[1], 0, 12)) ?? 0) + $offset);
+            } elseif (preg_match('/^\.(?:(?:fold|move|gap)[.-][0-9a-f]+\.tmp|hold\.\d+)$/', $f)) {
+                $mt = @filemtime($dir . DIRECTORY_SEPARATOR . $f);
+                if ($mt !== false && $mt < $now - self::ADOPT_RETRY) {
                     @unlink($dir . DIRECTORY_SEPARATOR . $f);
                 }
             }
@@ -356,13 +461,16 @@ final class Flusher
         return $items;
     }
 
-    /** php-fpm policy: act only when at least 5 closed segments exist or the oldest closed one is 300 s old. */
+    /**
+     * php-fpm policy: act only when at least 5 closed segments exist or the oldest closed one is 300 s old; at once
+     * where the storage goes away with the container.
+     */
     private static function thresholdMet(array $items, int $now): bool
     {
         $closed = 0;
         $oldest = null;
         foreach ($items as $it) {
-            if (str_ends_with($it[0], '.ing')) {
+            if (str_ends_with($it[0], '.ing') || str_ends_with($it[0], '.mov')) {
                 return true;   // recovery of an interrupted run
             }
             if (!$it[2]) {
@@ -371,8 +479,8 @@ final class Flusher
             }
         }
 
-        return $closed >= self::MIN_CLOSED || ($oldest !== null && $oldest + SegmentWriter::period() <= $now -
-                self::MIN_AGE);
+        return $closed >= self::MIN_CLOSED || ($closed > 0 && Standby::ephemeral()) ||
+            ($oldest !== null && $oldest + SegmentWriter::period() <= $now - self::MIN_AGE);
     }
 
     /** Unix time of a YmdHi segment name, null when it is not a valid time. */
@@ -393,7 +501,7 @@ final class Flusher
      *
      * @return array<int,array{0:string,1:string,2:?string}> [node_key, dir, adopted dir or null]
      */
-    private static function siblings(string $root, string $myKey, int $now, bool $all, bool $noFiles): array
+    private static function siblings(string $root, string $myKey, int $now, bool $all): array
     {
         $list = @scandir($root);
         if ($list === false) {
@@ -466,33 +574,28 @@ final class Flusher
         return $t;
     }
 
-    /** Removes an adopted directory once nothing is left to store in it; its pause notes are stored first. */
-    private static function finishAdopted(Connection $c, int $nodeId, string $dir): void
+    /**
+     * Removes an adopted directory once nothing is left to store in it; its notes for the day's report and its gap
+     * marker are stored first, under its own node, as this node's are.
+     */
+    private static function finishAdopted(Connection $c, int $nodeId, string $dir, bool $memory): void
     {
-        $left = false;
         foreach ((@scandir($dir) ?: []) as $f) {
-            if ($f === '.' || $f === '..') {
-                continue;
-            }
-            if (str_ends_with($f, '.seg') || str_ends_with($f, '.ing')) {
-                $left = true;
-                continue;
-            }
-            if ($f === SegmentWriter::DROPPED_FILE) {
-                $n = SegmentWriter::droppedCount((string)@file_get_contents($dir . DIRECTORY_SEPARATOR . $f));
-                if ($n > 0) {
-                    self::bumpNode($c, $nodeId, ['dropped_lines' => $n]);
-                }
-            }
-        }
-        if ($left) {
-            @touch($dir);
+            if (preg_match('/^\d{12}.*\.(?:seg|ing|mov|bad)$/', $f)) {
+                @touch($dir);
 
-            return;
+                return;
+            }
         }
-        // the pauses the node noted before it went away go to the quality block of their days, as this node's do
-        if (@is_file($dir . DIRECTORY_SEPARATOR . Pauses::FILE)) {
-            Pauses::fold($c, '', $nodeId, time(), [$dir]);
+        $gap = $dir . DIRECTORY_SEPARATOR . Recorder::GAP_FILE;
+        if (@is_file($gap)) {
+            @rename($gap, $gap . '.' . bin2hex(random_bytes(4)) . '.ing');
+        }
+        if (Pauses::pending($dir, true)) {
+            Pauses::fold($c, $nodeId, time(), $dir, true);
+        }
+        if ($memory) {
+            Standby::settled($c, $nodeId);
         }
         foreach ((@scandir($dir) ?: []) as $f) {
             if ($f !== '.' && $f !== '..') {
@@ -503,25 +606,25 @@ final class Flusher
     }
 
     /**
-     * Claims a segment, or a claimed file left by an interrupted run: renames it to <base>.<now>-<rand4>.ing, so
-     * that only one run reads it. Returns the new path or null.
+     * @internal Claims a segment, or a claimed file left by an interrupted run: renames it to
+     * <base>.<now>-<rand4>.ing, so that only one run reads it. Returns the new path or null. The extension .mov (see
+     * Standby::move()) stays.
      */
-    private static function claim(string $path, string $base, int $now): ?string
+    public static function claim(string $path, string $base, int $now): ?string
     {
-        $to = dirname($path) . DIRECTORY_SEPARATOR . $base . '.' . $now . '-' . bin2hex(random_bytes(2)) . '.ing';
+        $to = dirname($path) . DIRECTORY_SEPARATOR . $base . '.' . $now . '-' . bin2hex(random_bytes(2)) .
+            (str_ends_with($path, '.mov') ? '.mov' : '.ing');
 
         return @rename($path, $to) ? $to : null;
     }
 
     /**
-     * After claiming a segment that is still being written, start its successor with a comment line, so the
-     * successor's content can never be byte-identical to the claimed file (they share the name).
+     * After claiming a segment that is still being written, start its successor with its id line: the next writer then
+     * does not take it for a new segment that asks for another run. Not with 'all': when requests go on after
+     * df:stats flush --all, the first one starts a run, which takes back the note of a clean stop.
      */
-    private static function startSuccessor(string $path, bool $noFiles): void
+    private static function startSuccessor(string $path): void
     {
-        if ($noFiles) {
-            return;
-        }
         $fh = @fopen($path, 'xb');
         if ($fh !== false) {
             @fwrite($fh, '#' . bin2hex(random_bytes(8)) . "\n");
@@ -540,8 +643,10 @@ final class Flusher
         array $items,
         int $now,
         int $waitMs,
+        array &$db,
         array &$rep,
-        bool $noFiles
+        bool $noFiles,
+        bool $all
     ): void {
         $claimedOpen = false;
         $claims = [];
@@ -555,7 +660,12 @@ final class Flusher
             }
             if ($open) {
                 $claimedOpen = true;
-                self::startSuccessor($path, $noFiles);
+                if (!$noFiles && !$all) {
+                    self::startSuccessor($path);
+                }
+            } elseif (str_ends_with($path, '.bad') && !$noFiles) {
+                // one more attempt a day, not three
+                @file_put_contents($dir . DIRECTORY_SEPARATOR . $base . '.try', (string)(self::MAX_TRIES - 1));
             }
             if (self::$afterClaim !== null) {
                 (self::$afterClaim)($p, $path);
@@ -594,7 +704,7 @@ final class Flusher
                 // unprocessed claims stay as .ing and are recovered by a later run
                 break;
             }
-            self::ingestBatch($c, $b, $key, $nodeId, $dir, $batch, $now, $rep, $noFiles);
+            self::ingestBatch($c, $b, $nodeId, $dir, $batch, $now, $db, $rep, $noFiles);
         }
     }
 
@@ -622,17 +732,17 @@ final class Flusher
     }
 
     /**
-     * Reads, aggregates and stores one batch of claimed files. A batch that fails is retried file by file; a file
-     * that fails three times is renamed .bad.
+     * Reads, aggregates and stores one batch of claimed files. A batch that fails is retried file by file (see
+     * storeOne()).
      */
     private static function ingestBatch(
         Connection $c,
         Budget $b,
-        string $key,
         int $nodeId,
         string $dir,
         array $batch,
         int $now,
+        array &$db,
         array &$rep,
         bool $noFiles
     ): void {
@@ -663,52 +773,83 @@ final class Flusher
                 $b->bytes += $meta['bytes'];
                 $parts[] = [$path, $base, $agg, $meta];
             }
-            if ($parts === []) {
-                return;
-            }
-            try {
-                self::store($c, $nodeId, $parts, $now, $rep);
-                foreach ($parts as [$path, $base]) {
-                    self::done($path, $dir, $base, $held);
-                }
-            } catch (\Throwable $e) {
-                if (Sql::isTransient($e)) {
-                    $rep['stopped'] = self::stopReason($e);
-
-                    return;
-                }
-                if (count($parts) > 1 || Sql::isDuplicate($e)) {
-                    foreach ($parts as $p) {
-                        try {
-                            self::store($c, $nodeId, [$p], $now, $rep);
-                            self::done($p[0], $dir, $p[1], $held);
-                        } catch (\Throwable $e2) {
-                            if (Sql::isTransient($e2)) {
-                                $rep['stopped'] = self::stopReason($e2);
-
-                                return;
-                            }
-                            if (Sql::isDuplicate($e2)) {
-                                // another run stored the same file at the same time
-                                $rep['duplicates']++;
-                                self::done($p[0], $dir, $p[1], $held);
-                                continue;
-                            }
-                            self::release($p[0], $held);
-                            self::failed($dir, $p[0], $p[1], $now, $rep, $noFiles);
-                        }
+            if (count($parts) > 1) {
+                try {
+                    self::store($c, $nodeId, $parts, $now, $rep);
+                    self::stored($db, $now, $rep, $noFiles);
+                    foreach ($parts as [$path, $base]) {
+                        self::done($path, $dir, $base, $held);
                     }
 
                     return;
+                } catch (\Throwable $e) {
+                    if (Sql::isTransient($e)) {
+                        $rep['stopped'] = self::stopReason($e);
+                        $db['exception'] = $e;
+
+                        return;
+                    }
                 }
-                self::release($parts[0][0], $held);
-                self::failed($dir, $parts[0][0], $parts[0][1], $now, $rep, $noFiles);
+            }
+            foreach ($parts as $p) {
+                if (!self::storeOne($c, $nodeId, $dir, $p, $now, $db, $rep, $noFiles, $held)) {
+                    return;
+                }
             }
         } finally {
             foreach (array_keys($held) as $path) {
                 self::release($path, $held);
             }
         }
+    }
+
+    /**
+     * Stores one file; false when the run stops. A file that fails waits until another one was stored after it: only
+     * then the failure counts as the file's own (see stored()). Two different files in a row that fail mean that the
+     * database is at fault: the run stops, and every file stays.
+     */
+    private static function storeOne(Connection $c, int $nodeId, string $dir, array $p, int $now, array &$db,
+        array &$rep, bool $noFiles, array &$held): bool
+    {
+        [$path, $base] = $p;
+        for ($again = false; ; $again = true) {
+            try {
+                self::store($c, $nodeId, [$p], $now, $rep);
+                self::done($path, $dir, $base, $held);
+                self::stored($db, $now, $rep, $noFiles);
+
+                return true;
+            } catch (\Throwable $e) {
+                if (Sql::isTransient($e)) {
+                    $rep['stopped'] = self::stopReason($e);
+                    $db['exception'] = $e;
+
+                    return false;
+                }
+                if (Sql::isDuplicate($e) && !$again) {
+                    continue;   // another run stored the same file at the same time: now it is found
+                }
+                self::release($path, $held);
+                $db['failing'][] = [$dir, $path, $base];
+                $db['exception'] = $e;
+                if (count($db['failing']) > 1) {
+                    $rep['stopped'] = 'error';
+
+                    return false;
+                }
+
+                return true;
+            }
+        }
+    }
+
+    /** The database took a file: one that failed before it is at fault itself. */
+    private static function stored(array &$db, int $now, array &$rep, bool $noFiles): void
+    {
+        foreach ($db['failing'] ?? [] as [$dir, $path, $base]) {
+            self::failed($dir, $path, $base, $now, $rep, $noFiles);
+        }
+        $db['failing'] = [];
     }
 
     /**
@@ -734,7 +875,7 @@ final class Flusher
         }
     }
 
-    /** Poison rule: count the failure in <base>.try; the third failure renames the file to .bad. */
+    /** Counts a failure of one file in <base>.try; the third renames the file to .bad (see candidates()). */
     private static function failed(string $dir, string $path, string $base, int $now, array &$rep, bool $noFiles): void
     {
         $try = $dir . DIRECTORY_SEPARATOR . $base . '.try';
@@ -755,8 +896,9 @@ final class Flusher
 
     /**
      * Streams one file into $agg (1 MB reads) under an exclusive lock, which stays held (in $held) until the file is
-     * removed or released. Returns [sha1, lines, bytes, bad_lines], null when it is gone, or false when a writer still
-     * holds it after a few short attempts (it stays claimed and is taken again later; writers never wait for it).
+     * removed or released. Returns [sha1 (of the id line; of the content for a file without one), lines, bytes,
+     * bad_lines], null when it is gone, or false when a writer still holds it after a few short attempts (it stays
+     * claimed and is taken again later; writers never wait for it).
      */
     private static function readFile(Connection $c, string $path, array &$agg, array &$held = []): array|null|false
     {
@@ -784,6 +926,7 @@ final class Flusher
             usleep(self::LOCK_PAUSE_US);
         }
         $h = hash_init('sha1');
+        $id = null;
         $lines = 0;
         $bad = 0;
         $bytes = 0;
@@ -793,6 +936,9 @@ final class Flusher
             $chunk = @fread($fh, 1048576);
             if ($chunk === false || $chunk === '') {
                 break;
+            }
+            if ($bytes === 0) {
+                $id = Standby::idOf(substr($chunk, 0, (int)strpos($chunk, "\n")));
             }
             hash_update($h, $chunk);
             $bytes += strlen($chunk);
@@ -814,7 +960,8 @@ final class Flusher
             $bad++;   // incomplete last line
         }
 
-        return ['sha1' => hash_final($h), 'lines' => $lines, 'bytes' => $bytes, 'bad_lines' => $bad];
+        return ['sha1' => $id !== null ? sha1($id) : hash_final($h), 'lines' => $lines, 'bytes' => $bytes,
+            'bad_lines' => $bad];
     }
 
     /**
@@ -1085,7 +1232,8 @@ final class Flusher
      */
     private static function store(Connection $c, int $nodeId, array $parts, int $now, array &$rep): void
     {
-        $c->transaction(function () use ($c, $nodeId, $parts, $now, &$rep) {
+        $n = ['duplicates' => 0, 'segments' => 0, 'lines' => 0, 'bad_lines' => 0];
+        $c->transaction(function () use ($c, $nodeId, $parts, $now, &$n) {
             $names = array_map(fn($p) => $p[1], $parts);
             if (self::$beforeStore !== null) {
                 (self::$beforeStore)($names);
@@ -1094,16 +1242,20 @@ final class Flusher
             foreach ($c->table('stat_segment')->where('node_id', $nodeId)->whereIn('name', $names)
                          ->get(['name', 'sha1']) as $r) {
                 $r = (array)$r;
-                $existing[$r['name'] . '|' . $r['sha1']] = true;
+                $existing[$r['name'] . ':' . trim((string)$r['sha1'])] = true;
             }
+            $existing += Pauses::givenUp($c);
             $agg = self::newAggregate($nodeId);
             $segId = 0;
             $stored = 0;
             $seen = [];
             foreach ($parts as [$path, $base, $a, $meta]) {
-                $k = $base . '|' . $meta['sha1'];
+                $k = $base . ':' . $meta['sha1'];
                 if (isset($existing[$k]) || isset($seen[$k])) {
-                    $rep['duplicates']++;
+                    // stored before: the row is kept as long as the file can still be found (see Rollup::prune())
+                    $c->table('stat_segment')->where('node_id', $nodeId)->where('name', $base)
+                        ->where('sha1', $meta['sha1'])->update(['ingested_at' => $now]);
+                    $n['duplicates']++;
                     continue;
                 }
                 $seen[$k] = true;
@@ -1121,11 +1273,14 @@ final class Flusher
                     $segId = $id;
                     $c->table('stat_segment')->where('id', $id)->update(['batch_id' => $id]);
                 }
+                foreach (self::backup($base, $a) as $day => $requests) {
+                    Pauses::addBackup($c, $day, $nodeId, $requests, $now);
+                }
                 $agg = self::mergeAggregate($agg, $a);
                 $stored++;
-                $rep['segments']++;
-                $rep['lines'] += $meta['lines'];
-                $rep['bad_lines'] += $meta['bad_lines'];
+                $n['segments']++;
+                $n['lines'] += $meta['lines'];
+                $n['bad_lines'] += $meta['bad_lines'];
             }
             if ($stored === 0) {
                 return;
@@ -1136,6 +1291,29 @@ final class Flusher
                     ->update(['last_seen' => $agg['max_ts']]);
             }
         });
+        foreach ($n as $k => $v) {
+            $rep[$k] += $v;
+        }
+    }
+
+    /**
+     * Requests from outside per day in a file that was written to a second place because of trouble with the storage
+     * (its part number tells, see Recorder::PARTS).
+     */
+    private static function backup(string $base, array $agg): array
+    {
+        $part = (int)substr((string)strrchr($base, '-'), 1);
+        $out = [];
+        $hold = $part >= Recorder::PART_HOLD && $part < Recorder::PART_HOLD + Recorder::PARTS[Recorder::PART_HOLD];
+        if ($hold || ($part >= Recorder::PART_TEMP && $part < Recorder::PART_MEMORY)) {
+            foreach ($agg['buckets'] as $r) {
+                if ($r['kind'] === LineFormat::KIND_ENTRY && $r['origin'] === 'ext') {
+                    $out[$r['day']] = ($out[$r['day']] ?? 0) + $r['n'];
+                }
+            }
+        }
+
+        return $out;
     }
 
     /** @internal Inserts an aggregate's buckets, staged ids and hop rows under one segment id. */
@@ -1233,9 +1411,15 @@ final class Flusher
         return '';
     }
 
-    /** True when a segment root (configured or temporary) can be written. */
+    /**
+     * True when requests go to the storage: there is no hold. Without a private directory (then there are no holds),
+     * when a segment root (configured or temporary) can be written.
+     */
     public static function storageOk(): bool
     {
+        if (Recorder::memory(false) !== null) {
+            return Standby::hold() === null;
+        }
         if (self::writableDir(Recorder::root())) {
             return true;
         }
@@ -1245,8 +1429,8 @@ final class Flusher
         }
 
         // the private temp-dir root does not exist yet: it can be created where the temp directory can be written
-        return !Recorder::$windows && !@file_exists(SegmentWriter::tempRoot()) && @is_writable(sys_get_temp_dir()) &&
-            self::hasSpace(sys_get_temp_dir());
+        return SegmentWriter::tempRoot() !== '' && !@file_exists(SegmentWriter::tempRoot()) &&
+            @is_writable(sys_get_temp_dir()) && self::hasSpace(sys_get_temp_dir());
     }
 
     /** Free bytes below which a buffer directory counts as not writable (its file system is full). */
@@ -1289,71 +1473,7 @@ final class Flusher
         return !is_numeric($free) || $free >= self::MIN_FREE_BYTES;
     }
 
-    // ---- backlog cap and dropped lines ------------------------------------------------------------------------
-
-    private static function hasDropped(string $key): bool
-    {
-        foreach (self::roots() as $root) {
-            if (is_file($root . DIRECTORY_SEPARATOR . $key . DIRECTORY_SEPARATOR . SegmentWriter::DROPPED_FILE)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /** Takes the "dropped" byte counts of this node (one byte per request not recorded). */
-    private static function collectDropped(string $key): int
-    {
-        $n = 0;
-        foreach (self::roots() as $root) {
-            $f = $root . DIRECTORY_SEPARATOR . $key . DIRECTORY_SEPARATOR . SegmentWriter::DROPPED_FILE;
-            if (!is_file($f)) {
-                continue;
-            }
-            $tmp = $f . '.' . bin2hex(random_bytes(3));
-            if (@rename($f, $tmp)) {
-                $n += SegmentWriter::droppedCount((string)@file_get_contents($tmp));
-                @unlink($tmp);
-            }
-        }
-
-        return $n;
-    }
-
-    /**
-     * Writes .full in this node's directories when their segment files together (configured and temp-dir root, kept
-     * ones included) are over the cap, removes it when they are back under.
-     */
-    private static function enforceCap(string $key, bool $noFiles): void
-    {
-        $cap = Config::segmentCapMb() * 1048576;
-        $dirs = [];
-        $size = 0;
-        foreach (self::roots() as $root) {
-            $dir = $root . DIRECTORY_SEPARATOR . $key;
-            if (!is_dir($dir)) {
-                continue;
-            }
-            $dirs[] = $dir;
-            foreach ((@scandir($dir) ?: []) as $f) {
-                if (preg_match('/\.(seg|ing|bad|stale)$/', $f)) {
-                    $size += (int)@filesize($dir . DIRECTORY_SEPARATOR . $f);
-                }
-            }
-        }
-        foreach ($dirs as $dir) {
-            $marker = $dir . DIRECTORY_SEPARATOR . SegmentWriter::FULL_MARKER;
-            if ($size > $cap) {
-                if (!$noFiles && !is_file($marker)) {
-                    @touch($marker);
-                }
-            } elseif (is_file($marker)) {
-                @unlink($marker);
-            }
-        }
-    }
-
+    /** Shows other nodes that this one is alive although it has nothing to store (see siblings()). */
     private static function touchClaim(string $key, bool $noFiles): void
     {
         if ($noFiles) {
@@ -1379,12 +1499,8 @@ final class Flusher
         if (PHP_SAPI !== 'cli' || !function_exists('posix_geteuid') || posix_geteuid() !== 0) {
             return false;
         }
-        $owner = @fileowner(Config::path());
-        if ($owner === false) {
-            $owner = @fileowner(dirname(Config::path()));
-        }
 
-        return $owner !== false && $owner !== 0;
+        return Standby::owner()[0] !== 0;
     }
 
     /**
@@ -1402,18 +1518,15 @@ final class Flusher
             if (!self::noNewFiles()) {
                 return false;
             }
-            $p = Config::path();
-            if (@fileowner($p) === false) {
-                $p = dirname($p);
-            }
-            $uid = @fileowner($p);
-            $gid = @filegroup($p);
-            if (!is_int($uid) || !is_int($gid) || $uid === 0) {
+            [$uid, $gid] = Standby::owner();
+            if ($uid === 0) {
                 return false;
             }
             $ok = self::$setUser !== null ? (bool)(self::$setUser)($uid, $gid) : self::setUser($uid, $gid);
             if ($ok) {
                 self::$noNewFiles = null;
+                Recorder::asUser(null);
+                NodeFiles::reset();
             }
 
             return $ok;
@@ -1446,7 +1559,8 @@ final class Flusher
     // ---- request-path triggers --------------------------------------------------------------------------------
 
     /**
-     * Called by the recorder after a write that started a new segment.
+     * Called by the recorder after a write that started a new segment, and once a minute while requests can only be
+     * counted.
      *
      * On php-fpm and LiteSpeed, once the response has been sent: store closed segments and run the rollup, each with a
      * small budget, behind the node's run lock and backoff, with bounded database waits (see Sql). Elsewhere (IIS
@@ -1456,7 +1570,7 @@ final class Flusher
      * server API, and where the client still waits the rollup and the licence report are left to a tick. A request
      * whose response was not sent the usual way (it ended with exit) does nothing.
      */
-    public static function onSegmentCreated(string $dir, string $file, int $now, bool $responseSent = true): void
+    public static function onSegmentCreated(string $file, int $now, bool $responseSent = true): void
     {
         try {
             $mode = Config::inlineFlush();
@@ -1477,7 +1591,7 @@ final class Flusher
             }
             // the budgets are checked between steps; the deadline also stops a slow database from adding up many
             // quick statements, so the worker is free again after a few seconds whatever the database does
-            Sql::withDeadline(Sql::WEB_RUN_SECONDS, function () use ($now, $dir, $file, $early) {
+            Sql::withDeadline(Sql::WEB_RUN_SECONDS, function () use ($now, $file, $early) {
                 $rep = self::run(new Budget(500, 2097152), ['now' => $now]);
                 if ($rep['stopped'] !== null && $rep['stopped'] !== 'budget' && $rep['stopped'] !== 'staging_full') {
                     return;
@@ -1487,8 +1601,8 @@ final class Flusher
                 if (!$early && Tick::spawn(substr($file, 0, 12))) {
                     return;
                 }
-                // the node directory keeps the next due time, so most minutes need no database connection
-                Rollup::maybeRun(new Budget(2000), ['now' => $now, 'hint_dir' => $dir, 'inline' => true,
+                // the node's private directory keeps the next due time, so most minutes need no database connection
+                Rollup::maybeRun(new Budget(2000), ['now' => $now, 'hint_dir' => NodeFiles::dir(), 'inline' => true,
                     'no_send' => !$early]);
             });
         } catch (\Throwable $e) {

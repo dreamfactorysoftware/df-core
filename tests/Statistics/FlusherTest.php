@@ -9,12 +9,11 @@ use DreamFactory\Core\Statistics\Flusher;
 use DreamFactory\Core\Statistics\LineFormat;
 use DreamFactory\Core\Statistics\Names;
 use DreamFactory\Core\Statistics\NodeIdentity;
+use DreamFactory\Core\Statistics\Pauses;
 use DreamFactory\Core\Statistics\Recorder;
 use DreamFactory\Core\Statistics\SegmentWriter;
 use DreamFactory\Core\Statistics\Sql;
-use Illuminate\Foundation\Http\Events\RequestHandled;
-use Illuminate\Http\Request;
-use Illuminate\Http\Response;
+use DreamFactory\Core\Statistics\Standby;
 
 class FlusherTest extends StatsDbTestCase
 {
@@ -63,10 +62,11 @@ class FlusherTest extends StatsDbTestCase
 
         $rep = Flusher::run(null, ['current' => true, 'wait_ms' => 0]);
         $this->assertSame(1, $rep['segments']);
-        // the successor of a claimed open segment starts with a comment line, so it never equals the claimed file
+        // the successor of a claimed open segment starts with its id line
         $files = $this->files();
         $this->assertCount(1, $files);
-        $this->assertStringStartsWith('#', file_get_contents($this->nodeDir() . '/' . $files[0]));
+        $this->assertMatchesRegularExpression('/^#[0-9a-f]{16}\n$/',
+            file_get_contents($this->nodeDir() . '/' . $files[0]));
     }
 
     public function testSegmentIsClosedOnceANewerNameIsWrittenWhateverThePeriod()
@@ -120,6 +120,31 @@ class FlusherTest extends StatsDbTestCase
         $this->assertSame(1, $rep['duplicates']);
         $this->assertSame(2, $this->sum('stat_bucket', 'n'));
         $this->assertSame([], $this->files());
+    }
+
+    public function testAStoredFileIsRecognisedByItsIdWhateverItsContent()
+    {
+        $t = time() - 3600;
+        $id = "#0123456789abcdef\n";
+        $lines = $this->line(['ts' => $t]) . $this->line(['ts' => $t]) . $this->line(['ts' => $t, 'verb' => 'PUT']);
+        $path = $this->segment($t, $id . $lines);
+        $this->assertSame(1, Flusher::run()['segments']);
+        $this->assertSame(sha1(rtrim($id)), $this->c->table('stat_segment')->value('sha1'));
+        // the file could not be removed after the commit, and was compacted before the next attempt
+        $this->c->table('stat_segment')->update(['ingested_at' => 1000]);
+        file_put_contents($path, $id . $lines);
+        [$claimed] = Standby::compact($path, basename($path, '.seg'), 1, time() - 1000);
+        $this->assertSame(4, substr_count(file_get_contents($claimed), "\n"), 'id, step and two sets of facts');
+        $rep = Flusher::run();
+        $this->assertSame([0, 1], [$rep['segments'], $rep['duplicates']]);
+        $this->assertSame(3, $this->sum('stat_bucket', 'n'));
+        $this->assertSame([], $this->files());
+        // and the row that recognises it is kept as long as the file turns up
+        $this->assertGreaterThanOrEqual(time() - 5, (int)$this->c->table('stat_segment')->value('ingested_at'));
+        // the same content under another id is another file
+        file_put_contents($path, "#fedcba9876543210\n" . $lines);
+        $this->assertSame(1, Flusher::run()['segments']);
+        $this->assertSame(6, $this->sum('stat_bucket', 'n'));
     }
 
     public function testInterruptedClaimIsRecoveredOnlyWhenOld()
@@ -181,16 +206,78 @@ class FlusherTest extends StatsDbTestCase
         $rep = Flusher::run();
         // the younger segment of the same hour is not blocked: the batch is retried file by file
         $this->assertSame(1, $rep['segments']);
+        $this->assertNull($rep['stopped']);
         $this->assertSame('1', file_get_contents($this->nodeDir() . '/' . $badName . '.try'));
-        $this->forceRecovery();
-        Flusher::run();
-        $this->forceRecovery();
-        $rep = Flusher::run();
+        for ($i = 1; $i < 3; $i++) {
+            // a failure counts only when another file was stored after it
+            $this->forceRecovery();
+            $this->segment($t + 1800 + 300 * $i, $this->line(['ts' => $t + 1800 + 300 * $i]));
+            $rep = Flusher::run();
+        }
         $this->assertSame(1, $rep['bad']);
         $files = $this->files();
         $this->assertCount(1, $files);
         $this->assertMatchesRegularExpression('/^' . $badName . '\.\d+\.bad$/', $files[0]);
         $this->assertSame(1, (int)$this->c->table('stat_node')->value('bad_segments'));
+
+        // it is tried again once a day: one failed attempt puts it aside again
+        $rep = Flusher::run(null, ['now' => time() + 3600]);
+        $this->assertSame([0, 0], [$rep['segments'], $rep['bad']]);
+        $this->segment(time() - 3600, $this->line(['ts' => time() - 3600]));
+        $rep = Flusher::run(null, ['now' => time() + Flusher::RETRY_BAD + 10]);
+        $this->assertSame([1, 1], [$rep['segments'], $rep['bad']]);
+        $this->assertCount(1, $this->files());
+        // and when the cause is gone it is stored
+        Flusher::$beforeStore = null;
+        $rep = Flusher::run(null, ['now' => time() + 2 * Flusher::RETRY_BAD + 20]);
+        $this->assertSame(1, $rep['segments']);
+        $this->assertSame([], $this->files());
+        $this->assertSame(5, $this->sum('stat_bucket', 'n'));
+    }
+
+    public function testADatabaseThatRefusesEveryFileIsAtFaultNotTheFiles()
+    {
+        $t = time() - 7200;
+        for ($i = 0; $i < 4; $i++) {
+            $this->segment($t + 600 * $i, $this->line(['ts' => $t + 600 * $i]));
+        }
+        $tried = 0;
+        Flusher::$beforeStore = function (array $names) use (&$tried) {
+            $tried += count($names) === 1 ? 1 : 0;
+            throw new \RuntimeException('INSERT command denied');
+        };
+        for ($i = 0; $i < 6; $i++) {
+            $rep = Flusher::run(null, ['ignore_backoff' => true]);
+            $this->assertSame('error', $rep['stopped']);
+            $this->assertSame(0, $rep['bad']);
+            $this->forceRecovery();
+        }
+        $this->assertSame(12, $tried, 'two files are enough to tell');
+        $this->assertNotNull(\DreamFactory\Core\Statistics\Backoff::active('db'));
+        $this->assertCount(4, $this->files(), 'no .bad and no count of tries');
+        // one file that fails at the end of a run may be the database as well
+        Flusher::$beforeStore = null;
+        Flusher::run(null, ['ignore_backoff' => true]);
+        $this->assertSame(4, $this->sum('stat_bucket', 'n'));
+        $this->segment($t, $this->line(['ts' => $t]));
+        Flusher::$beforeStore = fn() => throw new \RuntimeException('INSERT command denied');
+        $this->assertSame('error', Flusher::run()['stopped']);
+        $this->assertCount(1, $this->files());
+    }
+
+    public function testABadFileIsCountedAsAGapBeforeItIsRemoved()
+    {
+        $t = time() - 15 * 86400;
+        $bad = $this->segment($t, "#0123456789abcdef\n" . $this->line(['ts' => $t]) . $this->line(['ts' => $t + 9]) .
+            $this->line(['ts' => $t + 5, 'origin' => 'scheduler']) . "broken\n");
+        rename($bad, $to = substr($bad, 0, -4) . '.' . (time() - 600) . '.bad');
+        touch($to, $t);
+        Flusher::run();
+        $this->assertSame([], $this->files());
+        $this->assertSame(0, $this->rows('stat_bucket'));
+        $note = json_decode((string)file_get_contents($this->mem() . '/' . Pauses::FILE) ?: '{}', true);
+        $this->assertSame(['gap', 'unreadable', $t, $t + 9, 2, 1], [$note['c'], $note['r'], $note['f'], $note['u'],
+            $note['n'], $note['o']]);
     }
 
     public function testEntriesWithASegmentNameThatAreNotFilesAreLeftAlone()
@@ -251,15 +338,18 @@ class FlusherTest extends StatsDbTestCase
         }
     }
 
-    public function testSegmentsOlderThanThirteenDaysBecomeStale()
+    public function testFilesDoNotExpireByAge()
     {
-        $t = time() - 14 * 86400;
-        $this->segment($t, $this->line(['ts' => $t]));
+        // the database was away for 20 days
+        for ($d = 20; $d > 0; $d--) {
+            $t = time() - $d * 86400;
+            $this->segment($t, $this->line(['ts' => $t]));
+        }
         $rep = Flusher::run();
-        $this->assertSame(1, $rep['stale'], json_encode($rep) . json_encode($this->files()));
-        $this->assertSame(0, $this->rows('stat_bucket'));
-        $this->assertMatchesRegularExpression('/\.stale$/', $this->files()[0]);
-        $this->assertSame(1, (int)$this->c->table('stat_node')->value('stale_segments'));
+        $this->assertSame(20, $rep['segments']);
+        $this->assertSame([], $this->files());
+        $this->assertSame(20, $this->sum('stat_bucket', 'n'));
+        $this->assertSame(0, (int)$this->c->table('stat_node')->value('stale_segments'));
     }
 
     public function testOrphanDirectoryIsAdoptedUnderItsOwnNodeKey()
@@ -379,26 +469,6 @@ class FlusherTest extends StatsDbTestCase
         $this->assertCount(1, $this->files());
     }
 
-    public function testBacklogCapAndDroppedCount()
-    {
-        $this->setConfig(['df.stats.segment_cap_mb' => 1]);
-        $t = time() - 3600;
-        $this->segment($t, str_repeat($this->line(['ts' => $t]), 20000));   // > 1 MB
-        $this->c->getSchemaBuilder()->drop('stat_bucket');
-        Flusher::run();
-        $this->assertFileExists($this->nodeDir() . '/' . SegmentWriter::FULL_MARKER);
-
-        $this->migrate($this->c);
-        file_put_contents($this->nodeDir() . '/' . SegmentWriter::DROPPED_FILE, "\0\0\0");
-        $this->assertSame('backoff', Flusher::run()['stopped']);     // the node waits after the failure
-        $rep = Flusher::run(null, ['ignore_backoff' => true]);         // an administrator's command does not
-        $this->assertSame(3, $rep['dropped']);
-        $this->assertSame(20000, $this->sum('stat_bucket', 'n'));
-        $this->assertSame(3, (int)$this->c->table('stat_node')->value('dropped_lines'));
-        $this->assertFileDoesNotExist($this->nodeDir() . '/' . SegmentWriter::FULL_MARKER);
-        $this->assertFileDoesNotExist($this->nodeDir() . '/' . SegmentWriter::DROPPED_FILE);
-    }
-
     public function testClaimedFileStaysLockedUntilItIsRemoved()
     {
         $t = time() - 3600;
@@ -416,26 +486,6 @@ class FlusherTest extends StatsDbTestCase
         $this->assertTrue($locked);
         $this->assertSame(1, $rep['segments']);
         $this->assertSame([], $this->files());
-    }
-
-    public function testBacklogCapCoversBothRootsTogether()
-    {
-        $this->setConfig(['df.stats.segment_cap_mb' => 1]);
-        $temp = SegmentWriter::usableTempRoot();
-        $tempNode = $temp . '/' . NodeIdentity::key();
-        @mkdir($tempNode, 0775, true);
-        try {
-            $t = time() - 3600;
-            // 0.6 MB in each root: each under the cap, together over it
-            $this->segment($t, str_repeat('x', 629146) . "\n");
-            file_put_contents($tempNode . '/' . gmdate('YmdHi', $t - 600) . '.seg', str_repeat('x', 629146) . "\n");
-            $this->c->getSchemaBuilder()->drop('stat_bucket');
-            Flusher::run();
-            $this->assertFileExists($this->nodeDir() . '/' . SegmentWriter::FULL_MARKER);
-            $this->assertFileExists($tempNode . '/' . SegmentWriter::FULL_MARKER);
-        } finally {
-            $this->rmrf($temp);
-        }
     }
 
     public function testFlusherSkipsAFileAWriterStillHoldsInsteadOfWaiting()
@@ -476,8 +526,15 @@ class FlusherTest extends StatsDbTestCase
         Flusher::$afterClaim = function (string $claimed) use (&$seen) {
             $seen[] = $claimed;
         };
-        // another run committed the same file first: the insert fails on the unique key
-        Flusher::$beforeStore = function () {
+        // another run committed the same file between the check and the insert, which fails on the unique key
+        $calls = 0;
+        Flusher::$beforeStore = function () use (&$calls, $name, $content) {
+            if (++$calls > 1) {
+                $this->c->table('stat_segment')->insert(['node_id' => $this->c->table('stat_node')->value('id'),
+                    'name' => $name, 'sha1' => sha1($content), 'ingested_at' => time()]);
+
+                return;
+            }
             throw new \RuntimeException('UNIQUE constraint failed: stat_segment.node_id, stat_segment.name');
         };
         $rep = Flusher::run();
@@ -492,61 +549,6 @@ class FlusherTest extends StatsDbTestCase
         $this->assertFileDoesNotExist($dir . '/' . $name . '.try');
     }
 
-    public function testADroppedRequestClearsAStaleBacklogMarker()
-    {
-        Flusher::$early = true;
-        $dir = $this->nodeDir();
-        @mkdir($dir, 0775, true);
-        $marker = $dir . '/' . SegmentWriter::FULL_MARKER;
-        touch($marker, time() - 30);
-        $req = \Illuminate\Http\Request::create('/api/v2/db/_table/t');
-        // marker younger than a minute: the request is only counted
-        Recorder::armForTest();
-        Recorder::onRequestHandled(new RequestHandled($req, new Response('x', 200)));
-        Recorder::onShutdown();
-        $this->assertSame(SegmentWriter::DROPPED, Recorder::$lastWrite[0]);
-        $this->assertFileExists($marker);
-
-        // older marker, directory under the cap: the request path starts flush work, which removes it
-        touch($marker, time() - 120);
-        Recorder::armForTest();
-        Recorder::onRequestHandled(new RequestHandled($req, new Response('x', 200)));
-        Recorder::onShutdown();
-        $this->assertSame(SegmentWriter::DROPPED_FLUSH, Recorder::$lastWrite[0]);
-        $this->assertFileDoesNotExist($marker);
-        $this->assertFileDoesNotExist($dir . '/' . SegmentWriter::DROPPED_FILE);
-        $this->assertSame(2, (int)$this->c->table('stat_node')->value('dropped_lines'));
-
-        // the next request starts a segment again
-        Recorder::armForTest();
-        Recorder::onRequestHandled(new RequestHandled($req, new Response('x', 200)));
-        Recorder::onShutdown();
-        $this->assertContains(Recorder::$lastWrite[0], [SegmentWriter::CREATED, SegmentWriter::APPENDED]);
-    }
-
-    public function testUnwritableBufferDropsAndCountsWithoutUsingTheDatabase()
-    {
-        Flusher::$early = true;
-        $queries = 0;
-        $this->c->listen(function () use (&$queries) {
-            $queries++;
-        });
-        $dir = $this->nodeDir();
-        @mkdir($dir, 0775, true);
-        $req = Request::create('/api/v2/db/_table/t', 'GET');
-        // no segment can be written (every write fails), but the node directory can hold the counter
-        SegmentWriter::$hooks = ['write' => fn() => false];
-        for ($i = 0; $i < 3; $i++) {
-            Recorder::armForTest();
-            Recorder::onRequestHandled(new RequestHandled($req, new Response('x', 200)));
-            Recorder::onShutdown();
-            $this->assertSame(SegmentWriter::FAILED, Recorder::$lastWrite[0]);
-        }
-        $this->assertSame(0, $queries);
-        $this->assertSame(0, $this->rows('stat_segment'));
-        $this->assertSame(3, SegmentWriter::droppedCount(file_get_contents($dir . '/' . SegmentWriter::DROPPED_FILE)));
-    }
-
     public function testABufferDirectoryOnAFullFileSystemCountsAsNotWritable()
     {
         $dir = $this->nodeDir();
@@ -554,8 +556,12 @@ class FlusherTest extends StatsDbTestCase
         $this->assertTrue(Flusher::writableDir($this->dir));
         Flusher::$freeSpace = fn(string $d) => Flusher::MIN_FREE_BYTES - 1;
         $this->assertFalse(Flusher::writableDir($this->dir));
+        $this->mem();
+        $this->assertTrue(Flusher::storageOk(), 'with a private directory the hold decides');
+        $this->assertSame('memory', \DreamFactory\Core\Statistics\Report::storage($this->c, time())['this_node']);
+        Recorder::startHold($this->mem(), 'failed', time());
         $this->assertFalse(Flusher::storageOk());
-        $this->rmrf(SegmentWriter::tempRoot());   // also when the temp-dir root does not exist yet
+        $this->noMemory();
         $this->assertFalse(Flusher::storageOk());
         $this->assertSame('none', \DreamFactory\Core\Statistics\Report::storage($this->c, time())['this_node']);
         // free space that cannot be read does not count as full

@@ -5,8 +5,10 @@ namespace DreamFactory\Core\Tests\Statistics;
 require_once __DIR__ . '/StatsDbTestCase.php';
 
 use DreamFactory\Core\Statistics\Backoff;
-use DreamFactory\Core\Statistics\SegmentWriter;
 use DreamFactory\Core\Statistics\ConsoleSink;
+use DreamFactory\Core\Statistics\Flusher;
+use DreamFactory\Core\Statistics\Pauses;
+use DreamFactory\Core\Statistics\Recorder;
 use DreamFactory\Core\Statistics\Sql;
 
 class ConsoleSinkTest extends StatsDbTestCase
@@ -22,7 +24,7 @@ class ConsoleSinkTest extends StatsDbTestCase
         ConsoleSink::flush();
         $this->assertSame(0, ConsoleSink::pending());
         $seg = (array)$this->c->table('stat_segment')->first();
-        $this->assertMatchesRegularExpression('/^console-\d+-[0-9a-f]{8}$/', $seg['name']);
+        $this->assertMatchesRegularExpression('/^\d{12}-[789]\d$/', $seg['name']);
         $this->assertSame(3, (int)$seg['lines']);
         $b = (array)$this->c->table('stat_bucket')->first();
         $this->assertSame(1, $this->rows('stat_bucket'));
@@ -61,11 +63,14 @@ class ConsoleSinkTest extends StatsDbTestCase
         $this->assertLessThan(ConsoleSink::RUN_SECONDS + 1.0, $took, "$statements statements");
         $this->assertSame('db_busy', Backoff::active('db')['reason']);
         $this->assertSame(0.0, Sql::$deadline);
-        $this->assertSame(40, ConsoleSink::droppedPending());
+        $this->assertSame(0, ConsoleSink::droppedPending());
         $this->assertSame(0, $this->rows('stat_segment'));
+        $kept = $this->segments($this->mem());
+        $this->assertCount(1, $kept);
+        $this->assertSame(41, substr_count(file_get_contents($this->mem() . '/' . $kept[0]), "\n"));
     }
 
-    public function testDatabaseFailureCountsDroppedLinesWithTheNextWrite()
+    public function testLinesTheDatabaseDoesNotTakeAreKeptInMemoryAndStoredLater()
     {
         ConsoleSink::$manual = true;
         $this->c->getSchemaBuilder()->drop('stat_bucket');
@@ -73,39 +78,62 @@ class ConsoleSinkTest extends StatsDbTestCase
         ConsoleSink::add($this->line(['ts' => $t]) . $this->line(['ts' => $t]), $t);
         ConsoleSink::flush();
         $this->assertSame(0, ConsoleSink::pending());
-        $this->assertSame(2, ConsoleSink::droppedPending());
+        $this->assertSame(0, ConsoleSink::droppedPending());
         $this->assertNotNull(Backoff::active('db'));
 
-        // while the database is paused nothing is attempted
+        // while the database is paused nothing is attempted, and the lines are kept as well (here at exit)
         $queries = 0;
         $this->c->listen(function () use (&$queries) {
             $queries++;
         });
         ConsoleSink::add($this->line(['ts' => $t]), $t);
-        ConsoleSink::flush();
+        ConsoleSink::atExit();
         $this->assertSame(0, $queries);
-        $this->assertSame(3, ConsoleSink::droppedPending());
+        $kept = $this->segments($this->mem());
+        $this->assertCount(2, $kept, 'a file of its own each time');
+        $this->assertMatchesRegularExpression('/^\d{12}-[789]\d\.seg$/', $kept[0]);
 
-        // the next write after the pause counts the dropped lines with it
+        // the next flush stores them, not as requests recorded during a hold
+        $this->migrate($this->c);
+        Backoff::succeeded('db');
+        $rep = Flusher::run(null, ['all' => true, 'wait_ms' => 0]);
+        $this->assertSame(3, $rep['lines']);
+        $this->assertSame(3, $this->sum('stat_bucket', 'n'));
+        $this->assertSame([], $this->segments($this->mem()));
+        $this->assertSame(0, $this->c->table('stat_state')->where('name', 'like', Pauses::BACKUP . '%')->count());
+    }
+
+    public function testLinesWithoutRoomInMemoryAreCounted()
+    {
+        ConsoleSink::$manual = true;
+        $this->c->getSchemaBuilder()->drop('stat_bucket');
+        $t = time();
+        $this->mem();
+        Recorder::$shmSpace = fn() => [67108864, 1000];   // less than a quarter is free
+        ConsoleSink::add($this->line(['ts' => $t]) . $this->line(['ts' => $t, 'origin' => 'scheduler']), $t);
+        ConsoleSink::flush();
+        $this->assertSame([], $this->segments($this->mem()));
+        $this->assertSame(0, ConsoleSink::droppedPending());
+        $cells = array_filter(str_split(file_get_contents($this->mem() . '/' . Recorder::GAP_FILE), 16),
+            fn($cell) => trim($cell, "\0") !== '');
+        $this->assertSame([1, 1], array_slice(array_values(unpack('V4', reset($cells))), 2));
+    }
+
+    public function testWithoutAPrivateDirectoryLinesAreCountedWithTheNextWrite()
+    {
+        ConsoleSink::$manual = true;
+        $this->noMemory();
+        $this->c->getSchemaBuilder()->drop('stat_bucket');
+        $t = time();
+        ConsoleSink::add($this->line(['ts' => $t]) . $this->line(['ts' => $t]), $t);
+        ConsoleSink::flush();
+        $this->assertSame(2, ConsoleSink::droppedPending());
         $this->migrate($this->c);
         Backoff::succeeded('db');
         ConsoleSink::add($this->line(['ts' => $t]), $t);
         ConsoleSink::flush();
-        $this->assertSame('3', Sql::state($this->c, 'console_dropped'));
+        $this->assertSame('2', Sql::state($this->c, 'console_dropped'));
         $this->assertSame(0, ConsoleSink::droppedPending());
         $this->assertSame(1, $this->sum('stat_bucket', 'n'));
-    }
-
-    public function testLinesDroppedAtExitAreCountedInTheNodeDirectory()
-    {
-        ConsoleSink::$manual = true;
-        mkdir($this->nodeDir(), 0775, true);
-        $this->c->getSchemaBuilder()->drop('stat_bucket');
-        $t = time();
-        ConsoleSink::add($this->line(['ts' => $t]) . $this->line(['ts' => $t]), $t);
-        ConsoleSink::atExit();
-        $this->assertSame(0, ConsoleSink::droppedPending());
-        $this->assertSame(2, SegmentWriter::droppedCount(
-            file_get_contents($this->nodeDir() . '/' . SegmentWriter::DROPPED_FILE)));
     }
 }

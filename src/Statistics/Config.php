@@ -161,9 +161,10 @@ final class Config
         return self::string('internal_base_url', '');
     }
 
+    /** Limit of the buffered files on the storage and in the temp directory together, at least 64 (see Recorder). */
     public static function segmentCapMb(): int
     {
-        return max(1, self::int('segment_cap_mb', 64));
+        return intdiv(Recorder::storageLimit(), 1048576);
     }
 
     public static function retentionDays(): int

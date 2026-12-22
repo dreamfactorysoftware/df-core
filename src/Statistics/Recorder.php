@@ -1453,6 +1453,31 @@ final class Recorder
     }
 
     /**
+     * Notes the hold so far for the day's report and goes on with it from now. For a stop: a hold is otherwise noted
+     * when it ends, and memory ends with the container.
+     */
+    public static function noteHold(string $mem): void
+    {
+        $f = $mem . DIRECTORY_SEPARATOR . self::HOLD_FILE;
+        $since = $mem . DIRECTORY_SEPARATOR . self::SINCE_FILE;
+        clearstatcache(true, $f);
+        clearstatcache(true, $since);
+        $from = @filemtime($since);
+        $until = time();
+        if (!@is_file($f) || $from === false || $until <= $from) {
+            return;
+        }
+        $reason = (string)@file_get_contents($f);
+        $notes = $mem . DIRECTORY_SEPARATOR . self::NOTES_FILE;
+        clearstatcache(true, $notes);
+        if ((int)@filesize($notes) < self::NOTES_MAX && @file_put_contents($notes, json_encode(['c' => 'hold',
+            'r' => $reason === '' ? 'unknown' : $reason, 'f' => $from, 'u' => $until]) . "\n", FILE_APPEND) !== false) {
+            self::giveAway($notes);
+            @touch($since, $until);
+        }
+    }
+
+    /**
      * Counts what no place could record: the first and last time, the requests from outside and the other entries, in
      * the cell of this process. The file has its full size from the start, so this works when nothing else can be
      * written; processes use different cells, so no lock is needed.

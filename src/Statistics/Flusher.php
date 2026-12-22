@@ -166,6 +166,9 @@ final class Flusher
         $others = [];
         if ($mem !== null) {
             NodeFiles::touch($mem . DIRECTORY_SEPARATOR . self::CLAIM_FILE);
+            if ($all) {
+                Recorder::noteHold($mem);   // a stop: a hold still going on is noted so far
+            }
             Standby::fit($mem, [Recorder::PART_MEMORY => $mem], $myKey, Recorder::memoryLimit($mem), $now);
             $taken = Standby::takeMarker($mem);
             // the other private directory of this node had the role of memory while this one could not be used, or

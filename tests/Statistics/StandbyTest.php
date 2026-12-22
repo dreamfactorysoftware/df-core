@@ -363,6 +363,27 @@ class StandbyTest extends StatsDbTestCase
         $this->assertCount(1, array_values($this->state(Pauses::RECORDING))[0]['holds']);
     }
 
+    public function testAStopNotesTheHoldSoFarAndItGoesOn()
+    {
+        $now = time();
+        $this->append();
+        Recorder::startHold($this->mem(), 'hung', $now - 100);
+        Flusher::run(null, ['all' => true, 'wait_ms' => 0]);
+        $r = array_values($this->state(Pauses::RECORDING));
+        $this->assertCount(1, $r);
+        $this->assertSame('hung', Standby::hold()[1], 'the hold goes on');
+        $this->assertSame([$now - 100, 'hung'], [$r[0]['holds'][0][0], $r[0]['holds'][0][2]]);
+        $this->assertEqualsWithDelta($now, $r[0]['holds'][0][1], 2);
+        // when it ends, only the rest is added: one period, its seconds counted once
+        clearstatcache();
+        $this->assertEqualsWithDelta($now, filemtime($this->mem() . '/' . Recorder::SINCE_FILE), 2);
+        Recorder::endHold($this->mem());
+        Flusher::run(null, ['all' => true, 'wait_ms' => 0]);
+        $r = array_values($this->state(Pauses::RECORDING));
+        $this->assertCount(1, $r[0]['holds']);
+        $this->assertEqualsWithDelta(101, $r[0]['s'], 3);
+    }
+
     public function testALockFileThatWasRemovedIsMadeAgain()
     {
         $shm = $this->mem();

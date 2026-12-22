@@ -20,6 +20,11 @@ class RestException extends DfServiceException
      */
     protected $statusCode;
 
+    /**
+     * @var array HTTP headers sent with the error response, such as Retry-After.
+     */
+    protected $headers = [];
+
     //*************************************************************************
     //* Methods
     //*************************************************************************
@@ -77,6 +82,26 @@ class RestException extends DfServiceException
     public function getStatusCode()
     {
         return $this->statusCode;
+    }
+
+    /**
+     * @param array $headers HTTP headers to send with the error response
+     *
+     * @return $this
+     */
+    public function setHeaders(array $headers)
+    {
+        $this->headers = $headers;
+
+        return $this;
+    }
+
+    /**
+     * @return array HTTP headers to send with the error response
+     */
+    public function getHeaders()
+    {
+        return $this->headers;
     }
 
     public function toArray()

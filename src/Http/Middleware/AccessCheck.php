@@ -91,7 +91,9 @@ class AccessCheck
                     'You can also use URL query parameters session_token and/or api_key.';
                 throw new BadRequestException($msg);
             } elseif (empty($roleId)) {
-                if (empty($apiKey)) {
+                if (null !== $msg = Session::getMissingAppRoleMessage()) {
+                    throw new ForbiddenException($msg);
+                } elseif (empty($apiKey)) {
                     throw new BadRequestException(
                         "No API Key provided. Please provide a valid API Key using X-DreamFactory-API-Key request header or 'api_key' url query parameter."
                     );

@@ -4,11 +4,17 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
 ### Added
+- `GET {service}/_spec?model=true&enrich=true` and `?model=semantics` name tables, columns and relationships the way the API accepts them. An aliased table carries its database name as `table`, as an aliased column does in `column`.
+- The enriched model uses the table or column comment stored in the database when no description was recorded (table comments on MySQL and PostgreSQL).
 - `DreamFactory\Core\Utility\ScriptingSetting` reads `DF_SCRIPTING_DISABLE` for all packages. With `all` (or `true`, `1`, `yes`, `on`), packages refuse service settings that start a program, load native code or use files chosen in a service configuration, with a 503 when the configuration is saved and when the service runs.
 - With `DF_SCRIPTING_DISABLE=all`, a SQLite service database must be a name without a folder or a path inside the SQLite storage folder.
 - `ScriptingSetting::checkPostgresValues()` for PostgreSQL connection values, and ODBC driver names with `;`, `{`, `}` or a line break are refused by `ScriptingSetting::checkOdbcDriver()`.
 - `ScriptingSetting::checkHttpUrl()` and `ScriptingSetting::checkCurlOptions()` for services that make HTTP requests with configured URLs and cURL options.
 - Config `df.scripting_disable` (from `DF_SCRIPTING_DISABLE`), read by `ScriptingSetting` when df-script is not installed, so the setting also applies with a cached configuration.
+
+### Fixed
+- `?model=true` returns the full model for databases with binary columns; such values are shown as `<binary>`.
+- A data model enricher that cannot be loaded is reported in the log.
 
 ## [1.0.19] - 2026-11-18
 ### Changed

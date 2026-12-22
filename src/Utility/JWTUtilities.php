@@ -6,12 +6,19 @@ use Carbon\Carbon;
 use DreamFactory\Core\Exceptions\UnauthorizedException;
 use DreamFactory\Core\Models\User;
 use DreamFactory\Core\Models\UserAppRole;
+use Tymon\JWTAuth\Blacklist;
+use Tymon\JWTAuth\Claims\Collection as ClaimCollection;
+use Tymon\JWTAuth\Claims\Custom;
 use Tymon\JWTAuth\Exceptions\JWTException;
 use Tymon\JWTAuth\Exceptions\TokenExpiredException;
 use Tymon\JWTAuth\Exceptions\TokenInvalidException;
 use Tymon\JWTAuth\Token;
 use Tymon\JWTAuth\Payload;
+use Tymon\JWTAuth\Validators\PayloadValidator;
 use DB;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use JWTAuth;
 use JWTFactory;
 
@@ -51,7 +58,7 @@ class JWTUtilities
         /** @type Token $token */
         $token = JWTAuth::manager()->encode($payload);
         $tokenValue = $token->get();
-        static::setTokenMap($payload, $tokenValue);
+        static::addTokenRecord($payload);
 
         return $tokenValue;
     }
@@ -126,8 +133,8 @@ class JWTUtilities
                 $newToken = JWTAuth::refresh(true);
                 JWTAuth::setToken($newToken);
                 $payload = JWTAuth::getPayload();
-                // Add new token to our token mapping
-                static::setTokenMap($payload, $newToken);
+                // Record the new token
+                static::addTokenRecord($payload);
                 Session::setSessionToken($newToken);
                 $userInfo = $user->toArray();
                 $userInfo['is_sys_admin'] = $user->is_sys_admin;
@@ -157,35 +164,97 @@ class JWTUtilities
     {
         JWTAuth::setToken($token);
         $payload = JWTAuth::manager()->getJWTProvider()->decode($token);
-        $userId = array_get($payload, 'user_id');
-        $exp = array_get($payload, 'exp');
-        static::removeTokenMap($userId, $exp);
+        static::removeTokenRecord($payload, $token);
         try {
             JWTAuth::invalidate();
         } catch (TokenExpiredException $e) {
-            //If the token is expired already then do nothing here. The token map is already removed above.
+            //If the token is expired already then do nothing here. The token record is already removed above.
         }
     }
 
+    /**
+     * Clears the records of sessions that can neither be used nor refreshed any more. A session
+     * that has expired but can still be refreshed keeps its record, so ending the user's sessions
+     * covers it too. Expired sessions that earlier versions listed in token_map leave that table;
+     * those that can still be refreshed get a record in token_record.
+     *
+     * @return int
+     */
     public static function clearAllExpiredTokenMaps()
     {
-        $now = Carbon::now()->format('U');
+        $now = (int)Carbon::now()->format('U');
+        $refreshableSince = $now - static::refreshWindow();
 
-        return DB::table('token_map')->where('exp', '<', $now)->delete();
+        if (!static::hasTokenRecordTable()) {
+            return DB::table('token_map')->where('exp', '<', $now)->delete();
+        }
+
+        $cleared = DB::table('token_record')
+            ->where('exp', '<', $now)
+            ->where('iat', '<', $refreshableSince)
+            ->delete();
+
+        $expired = DB::table('token_map')->where('exp', '<', $now);
+        $refreshable = (clone $expired)->where('iat', '>=', $refreshableSince)->get(['user_id', 'token']);
+        foreach ($refreshable as $row) {
+            try {
+                $claims = JWTAuth::manager()->getJWTProvider()->decode($row->token);
+            } catch (JWTException $e) {
+                continue; // A token that does not decode with the current key cannot be refreshed either.
+            }
+            if (!empty($claims['jti'])) {
+                DB::table('token_record')->insert([
+                    'user_id' => $row->user_id,
+                    'jti'     => (string)$claims['jti'],
+                    'iat'     => (int)array_get($claims, 'iat'),
+                    'exp'     => (int)array_get($claims, 'exp'),
+                ]);
+            }
+        }
+
+        return $cleared + $expired->delete();
     }
 
+    /**
+     * Seconds after its issue time during which an expired session can still be refreshed
+     * (jwt.refresh_ttl, in minutes). When that is not a positive number, a session ends when it
+     * expires, as it does for the JWT blacklist.
+     *
+     * @return int
+     */
+    protected static function refreshWindow()
+    {
+        return max(0, (int)config('jwt.refresh_ttl')) * 60;
+    }
+
+    /**
+     * Ends every session of the user.
+     *
+     * @param $userId
+     *
+     * @return int
+     */
     public static function invalidateTokenByUserId($userId)
     {
-        DB::table('token_map')->where('user_id', $userId)->get()->each(function ($map){
-            try {
-                JWTAuth::setToken($map->token);
-                JWTAuth::invalidate();
-            } catch (TokenExpiredException $e) {
-                //If the token is expired already then do nothing here.
-            }
-        });
+        if (!static::hasTokenRecordTable()) {
+            return static::invalidateTokenMapByUserId($userId);
+        }
 
-        return DB::table('token_map')->where('user_id', $userId)->delete();
+        $records = DB::table('token_record')->where('user_id', $userId)->get(['id', 'jti', 'iat', 'exp']);
+        foreach ($records as $record) {
+            static::blacklistTokenRecord($record->jti, $record->iat, $record->exp);
+        }
+
+        $removed = 0;
+        if ($records->isNotEmpty()) {
+            // Sessions started meanwhile have higher ids and stay recorded.
+            $removed = DB::table('token_record')
+                ->where('user_id', $userId)
+                ->where('id', '<=', $records->max('id'))
+                ->delete();
+        }
+
+        return $removed + static::invalidateTokenMapByUserId($userId);
     }
 
     public static function invalidateTokenByRoleId($roleId)
@@ -211,31 +280,127 @@ class JWTUtilities
     }
 
     /**
-     * @param $userId
-     * @param $exp
+     * Adds a session to the blacklist from its token id (jti), issue time and expiry time, so a
+     * session can be ended without its token. Nothing is added once the session can neither be
+     * used nor refreshed any more.
      *
-     * @return int
+     * @param string         $jti
+     * @param int            $iat
+     * @param int            $exp
+     * @param Blacklist|null $blacklist defaults to the blacklist JWTAuth checks
+     *
+     * @return bool true when the session is on the blacklist
      */
-    protected static function removeTokenMap($userId, $exp)
+    public static function blacklistTokenRecord($jti, $iat, $exp, ?Blacklist $blacklist = null)
     {
-        return DB::table('token_map')->where('user_id', $userId)->where('exp', $exp)->delete();
+        $blacklist = $blacklist ?: JWTAuth::manager()->getBlacklist();
+        $usableUntil = max((int)$exp, (int)$iat + (int)$blacklist->getRefreshTTL() * 60);
+        if (!is_string($jti) || '' === $jti || $usableUntil < time()) {
+            return false;
+        }
+
+        // The blacklist keys the entry on the jti and keeps it as long as iat and exp require.
+        $claims = new ClaimCollection([
+            new Custom('jti', $jti),
+            new Custom('iat', (int)$iat),
+            new Custom('exp', (int)$exp),
+        ]);
+        $validator = (new PayloadValidator())->setRequiredClaims([])->setRefreshTTL(null);
+
+        return $blacklist->add(new Payload($claims, $validator, true));
     }
 
     /**
+     * Ends the user's sessions listed in token_map, where versions before token_record kept them.
+     *
+     * @param $userId
+     *
+     * @return int
+     */
+    protected static function invalidateTokenMapByUserId($userId)
+    {
+        $rows = DB::table('token_map')->where('user_id', $userId)->get(['token']);
+        if ($rows->isEmpty()) {
+            return 0;
+        }
+
+        foreach ($rows as $row) {
+            try {
+                $claims = JWTAuth::manager()->getJWTProvider()->decode($row->token);
+                static::blacklistTokenRecord(
+                    array_get($claims, 'jti'),
+                    array_get($claims, 'iat'),
+                    array_get($claims, 'exp')
+                );
+            } catch (JWTException $e) {
+                // A token that does not decode with the current key cannot be used either.
+            }
+        }
+
+        return DB::table('token_map')->where('user_id', $userId)->delete();
+    }
+
+    /**
+     * @param array  $claims claims of the token being ended
+     * @param string $token
+     *
+     * @return int
+     */
+    protected static function removeTokenRecord($claims, $token)
+    {
+        $removed = 0;
+        if (static::hasTokenRecordTable()) {
+            $removed = DB::table('token_record')->where('jti', (string)array_get($claims, 'jti'))->delete();
+        }
+
+        // An earlier version may have listed the same token in token_map.
+        return $removed + DB::table('token_map')
+                ->where('user_id', array_get($claims, 'user_id'))
+                ->where('token', (string)$token)
+                ->delete();
+    }
+
+    /**
+     * Records the token id (jti) with its issue and expiry times, which is what ending the
+     * session later needs. The token itself is not stored.
+     *
      * @param Payload $payload
-     * @param string  $token
      *
      * @return bool
      */
-    protected static function setTokenMap($payload, $token)
+    protected static function addTokenRecord($payload)
     {
-        $map = [
+        if (!static::hasTokenRecordTable()) {
+            return false;
+        }
+
+        return DB::table('token_record')->insert([
             'user_id' => $payload->get('user_id'),
+            'jti'     => $payload->get('jti'),
             'iat'     => $payload->get('iat'),
             'exp'     => $payload->get('exp'),
-            'token'   => $token
-        ];
+        ]);
+    }
 
-        return DB::table('token_map')->insert($map);
+    /**
+     * Whether the token_record table is there. php artisan migrate adds it; until then sign-in and
+     * refresh work without recording the session, and ending a user's sessions covers only those
+     * listed in token_map. A warning is logged at most once an hour meanwhile.
+     *
+     * @return bool
+     */
+    protected static function hasTokenRecordTable()
+    {
+        if (Schema::hasTable('token_record')) {
+            return true;
+        }
+
+        if (Cache::add('jwt:token_record_missing_logged', true, 3600)) {
+            Log::warning(
+                'Table token_record not found: run "php artisan migrate". Sessions are not recorded until then.'
+            );
+        }
+
+        return false;
     }
 }

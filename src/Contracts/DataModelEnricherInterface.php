@@ -17,6 +17,9 @@ use DreamFactory\Core\Services\BaseRestService;
  * $model['tables']) and must not add row data. An enricher that throws is
  * skipped; the model is served without it.
  *
+ * Tables are keyed by the name the API accepts. When that is an alias, the
+ * entry's `table` holds the database name, as `column` does for an aliased column.
+ *
  * Order: an implementation may declare `public function priority(): int`
  * (not part of this interface, so existing enrichers keep working). Lower runs
  * first; absent means 0; equal priorities keep their tag order. An enricher

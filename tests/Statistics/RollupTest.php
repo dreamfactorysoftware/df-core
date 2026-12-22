@@ -13,6 +13,7 @@ use DreamFactory\Core\Statistics\Lease;
 use DreamFactory\Core\Statistics\LineFormat;
 use DreamFactory\Core\Statistics\Rollup;
 use DreamFactory\Core\Statistics\Sql;
+use DreamFactory\Core\Statistics\Standby;
 
 class RollupTest extends StatsDbTestCase
 {
@@ -215,6 +216,52 @@ class RollupTest extends StatsDbTestCase
         $this->assertFalse(DayCloser::staged($this->c, self::DAY));
         Rollup::$dbNow = $now;
         $this->assertSame([self::DAY], Rollup::closeDays($lease, Budget::unlimited(), $now));
+    }
+
+    /** Node 1's sign of life with a hold from $h, ended at $e (0: still on), given at $t. */
+    private function held(int $h, int $e, int $t): void
+    {
+        Sql::setState($this->c, Standby::BEAT . '1', json_encode(['t' => $t, 'b' => 0, 'c' => 0, 'h' => $h, 'e' => $e]),
+            $t);
+    }
+
+    public function testTracesWaitWhileANodeRecordsThroughMemoryAndPairAfterwards()
+    {
+        $now = time();
+        // since 30 minutes the node records through memory: an MCP call it kept there is stored, the request that made
+        // it was written to the storage (it tried whether the storage was fast again) and waits there
+        $this->held($now - 1800, 0, $now - 60);
+        $this->hop('abababab', 'i', 2, 2, $now - 1700);
+        $this->hop('cdcdcdcd', 'i', 1, 1, $now - 3600);   // from long before the hold: an orphan as before
+        $lease = $this->lease($now);
+        $this->assertSame(1, Rollup::reconcileHops($lease, $now));
+        $this->assertSame(1, $this->sum('stat_hour', 'n', ['flags' => LineFormat::HOP_ORPHAN]));
+        $this->assertSame(1, $this->rows('stat_hop'));
+        // the hold ended 5 minutes ago and the storage gave the request: it still waits 15 minutes after the end
+        $this->held($now - 1800, $now - 300, $now - 60);
+        $this->hop('abababab', 'e', 1, 1, $now - 1690);
+        $this->assertSame(0, Rollup::reconcileHops($lease, $now));
+        $later = $now - 300 + Rollup::HOP_WAIT;
+        $this->assertSame(1, Rollup::reconcileHops($this->lease($later), $later));
+        $this->assertSame(0, $this->rows('stat_hop'));
+        $this->assertSame(2, $this->sum('stat_hour', 'n', ['kind' => 'i', 'origin' => 'mcp']));
+        $this->assertSame(1, $this->sum('stat_hour', 'n', ['flags' => LineFormat::HOP_ORPHAN]), 'only the old one');
+    }
+
+    public function testAHoldKeepsTracesWaitingAtMostTwoHours()
+    {
+        $now = time();
+        $this->held($now - 3 * 3600, 0, $now - 60);
+        $this->hop('efefefef', 'i', 1, 1, $now - Rollup::HOP_CEILING - 100);
+        $this->hop('fefefefe', 'i', 1, 1, $now - Rollup::HOP_CEILING + 100);
+        $lease = $this->lease($now);
+        $this->assertSame(1, Rollup::reconcileHops($lease, $now));
+        $this->assertSame(1, $this->sum('stat_hour', 'n', ['flags' => LineFormat::HOP_ORPHAN]));
+        $this->assertSame(1, $this->rows('stat_hop'));
+        // a node that has not given a sign of life for that long keeps nothing waiting
+        $this->held($now - 1800, 0, $now - Rollup::HOP_CEILING - 1);
+        $this->assertSame(1, Rollup::reconcileHops($lease, $now));
+        $this->assertSame(0, $this->rows('stat_hop'));
     }
 
     public function testRecentRowsOfAYoungTraceStillWait()

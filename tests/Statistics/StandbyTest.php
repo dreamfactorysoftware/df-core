@@ -689,6 +689,64 @@ class StandbyTest extends StatsDbTestCase
         $this->assertSame([1, [Standby::BEAT . '1']], Standby::lost($this->c, $day, $now + 7302 + Flusher::ADOPT_IDLE));
     }
 
+    public function testTheSignOfLifeSaysAtOnceWhenAHoldBeginsAndEnds()
+    {
+        $now = time();
+        $row = fn() => $this->state(Standby::BEAT)[Standby::BEAT . '1'];
+        Standby::beat($this->c, 1, $now - 1000, false);
+        $this->assertArrayNotHasKey('h', $row());
+        $this->assertFalse(Standby::beatDue($this->mem(), $now - 990));
+        $this->assertNull(Standby::heldSince($this->c, $now - 990));
+        Recorder::startHold($this->mem(), 'slow', $now - 990);
+        $this->assertTrue(Standby::beatDue($this->mem(), $now - 980));
+        Standby::beat($this->c, 1, $now - 980, false);   // well within BEAT_EVERY
+        $this->assertSame([$now - 980, $now - 990, 0], [$row()['t'], $row()['h'], $row()['e']]);
+        $this->assertFalse(Standby::beatDue($this->mem(), $now - 970));
+        Standby::beat($this->c, 1, $now - 970, false);
+        $this->assertSame($now - 980, $row()['t'], 'nothing changed');
+        $this->assertSame($now - 990, Standby::heldSince($this->c, $now - 970));
+        Recorder::endHold($this->mem());
+        $this->assertTrue(Standby::beatDue($this->mem(), $now - 700));
+        Standby::beat($this->c, 1, $now - 700, false);
+        $this->assertSame([$now - 990, $now - 700], [$row()['h'], $row()['e']]);
+        // later signs of life keep it until HOP_WAIT after its end
+        @unlink($this->mem() . '/.beat');
+        Standby::beat($this->c, 1, $now - 700 + Rollup::HOP_WAIT - 1, false);
+        $this->assertSame([$now - 990, $now - 700], [$row()['h'], $row()['e']]);
+        $this->assertSame($now - 990, Standby::heldSince($this->c, $now - 700 + Rollup::HOP_WAIT - 1));
+        $this->assertNull(Standby::heldSince($this->c, $now - 700 + Rollup::HOP_WAIT));
+        @unlink($this->mem() . '/.beat');
+        Standby::beat($this->c, 1, $now - 700 + Rollup::HOP_WAIT, false);
+        $this->assertArrayNotHasKey('h', $row());
+        $this->assertSame([], array_column($this->state(Pauses::RECORDING), 'restarts'));
+    }
+
+    public function testAnMcpRequestThatWaitedOnTheStorageDuringAHoldKeepsItsCalls()
+    {
+        // during a hold of 25 minutes the request that tried the storage was an MCP tool call: its line waited there
+        // until the end, while the call it made to the API was kept in memory and stored at once
+        $now = time();
+        $t = $now - 1500;
+        Recorder::startHold($this->mem(), 'slow', $t - 60);
+        $this->segment($t, "#00000000000000aa\n" . $this->line(['ts' => $t, 'channel' => 'mcp', 'svc_id' => 8,
+            'mcp_method' => 'tools/call', 'units' => 1, 'trace8' => '5a5a5a5a']));
+        $this->inMemory($t, 1, true, ['kind' => 'i', 'origin' => 'mcp', 'trace8' => '5a5a5a5a', 'parent_svc' => 8]);
+        $rep = Flusher::run(null, ['now' => $t + 120]);
+        $this->assertSame([1, 'waiting'], [$rep['lines'], $rep['storage']]);
+        Rollup::maybeRun(null, ['force' => true, 'now' => $now]);
+        $this->assertSame(1, $this->rows('stat_hop'), 'the call waits for its request');
+        Recorder::endHold($this->mem());
+        $rep = Flusher::run(null, ['now' => $now]);
+        $this->assertSame([1, null], [$rep['lines'], $rep['storage'] ?? null]);
+        Rollup::maybeRun(null, ['force' => true, 'now' => $now]);
+        $this->assertSame(2, $this->rows('stat_hop'));
+        Rollup::maybeRun(null, ['force' => true, 'now' => $now + Rollup::HOP_WAIT]);
+        $this->assertSame(0, $this->rows('stat_hop'));
+        $this->assertSame(1, $this->sum('stat_hour', 'n', ['kind' => 'i', 'origin' => 'mcp']));
+        $this->assertSame(1, $this->sum('stat_hour', 'n', ['kind' => 'e']));
+        $this->assertSame(0, $this->rows('stat_hour', ['flags' => LineFormat::HOP_ORPHAN]));
+    }
+
     public function testMemoryThatMovesToTheOtherPlaceIsNoRestart()
     {
         $now = time();

@@ -672,12 +672,20 @@ final class Rollup
      * rows older than 15 minutes are taken, and the allowance comes from the entry rows among them. Per trace, inner
      * calls are kept as internal up to max(50, 20 x units of the entry rows); the rest, and every inner row of a trace
      * without an entry, become external entries flagged HOP_ORPHAN. Returns the number of traces handled.
+     *
+     * While a node records through memory (a hold, see Standby::heldSince()), what it wrote to the storage from shortly
+     * before the hold on is stored only after the hold, later than the lines it kept in memory: rows from 15 minutes
+     * before the start of the hold on wait until 15 minutes after its end, at most 2 hours.
      */
     public static function reconcileHops(Lease $lease, int $now): int
     {
         $c = $lease->connection();
         $g = $c->getQueryGrammar();
         $cut = $now - self::HOP_WAIT;
+        $held = Standby::heldSince($c, $now);
+        if ($held !== null) {
+            $cut = max($now - self::HOP_CEILING, min($cut, $held - self::HOP_WAIT));
+        }
         $traces = $c->table('stat_hop')->groupBy('trace8')
             ->havingRaw('MAX(' . $g->wrap('ts') . ') < ? OR MIN(' . $g->wrap('ts') . ') < ?',
                 [$cut, $now - self::HOP_CEILING])

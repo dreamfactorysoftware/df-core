@@ -29,7 +29,10 @@ final class Standby
     public const RESTART_SECONDS = 300;
     /** Seconds between two updates of a node's sign of life. */
     public const BEAT_EVERY = 240;
-    /** stat_state row of a node's sign of life: beat:<node id> = {"t": time, "b": start of its memory, "c": clean stop}. */
+    /**
+     * stat_state row of a node's sign of life: beat:<node id> = {"t": time, "b": start of its memory, "c": clean stop},
+     * during a hold and for Rollup::HOP_WAIT seconds after it also "h": its start and "e": its end (0 while it lasts).
+     */
     public const BEAT = 'beat:';
 
     private static int $depth = 0;
@@ -45,10 +48,10 @@ final class Standby
 
     // ---- access to the storage ------------------------------------------------------------------------------------
 
-    /** The current hold as [start, reason], or null while requests go to the storage. */
-    public static function hold(): ?array
+    /** The current hold (of the private directory $mem) as [start, reason], or null while requests go to the storage. */
+    public static function hold(?string $mem = null): ?array
     {
-        $mem = Recorder::memory(false);
+        $mem ??= Recorder::memory(false);
         if ($mem === null) {
             return null;
         }
@@ -758,6 +761,10 @@ final class Standby
      * stop in between: what was only in memory then may be missing. A clean stop is a run of df:stats flush --all with
      * nothing after it. Memory that only moved to the node's other private directory (see Recorder::memory()) while
      * the earlier one is still there is no restart: nothing of it is missing.
+     *
+     * The sign of life also says when a hold began and ended, at once when that changes: what the node wrote to the
+     * storage shortly before and during a hold is stored only after it, so the rollup waits with pairing internal calls
+     * and their request (see heldSince()).
      */
     public static function beat(Connection $c, int $nodeId, int $now, bool $clean): void
     {
@@ -768,23 +775,61 @@ final class Standby
         $f = $mem . DIRECTORY_SEPARATOR . '.beat';
         clearstatcache(true, $f);
         $t = @filemtime($f);
-        if (!$clean && $t !== false && $now - $t < self::BEAT_EVERY && (string)@file_get_contents($f) !== 'clean') {
+        $hold = self::hold($mem);
+        $mark = $hold === null ? '' : 'h' . $hold[0];
+        $was = (string)@file_get_contents($f);
+        if (!$clean && $t !== false && $now - $t < self::BEAT_EVERY && $was !== 'clean' && $was === $mark) {
             return;
         }
         $born = (int)(@filemtime($mem . DIRECTORY_SEPARATOR . Recorder::BORN_FILE) ?: 0);
-        $c->transaction(function (Connection $c) use ($nodeId, $now, $clean, $born, $mem) {
+        $c->transaction(function (Connection $c) use ($nodeId, $now, $clean, $born, $mem, $hold) {
             $v = json_decode((string)Sql::state($c, self::BEAT . $nodeId), true);
-            if (is_array($v) && Dims::int($v['b'] ?? 0) !== $born && empty($v['c']) &&
+            $v = is_array($v) ? $v : null;
+            if ($v !== null && Dims::int($v['b'] ?? 0) !== $born && empty($v['c']) &&
                 !self::stillThere(Dims::int($v['b'] ?? 0), $mem)) {
                 $last = Dims::int($v['t'] ?? 0);
                 Pauses::addRestart($c, Sql::day($last), $nodeId, max(1, min(self::RESTART_SECONDS, $born - $last)), $now);
             }
-            Sql::setState($c, self::BEAT . $nodeId, json_encode(['t' => $now, 'b' => $born, 'c' => $clean ? 1 : 0]),
-                $now);
+            $row = ['t' => $now, 'b' => $born, 'c' => $clean ? 1 : 0];
+            // an earlier hold stays in the row until HOP_WAIT after its end; one that ended since the last beat ends now
+            $h = Dims::int($v['h'] ?? 0);
+            $e = Dims::int($v['e'] ?? 0);
+            $keep = $h > 0 && ($e === 0 || $e > $now - Rollup::HOP_WAIT);
+            if ($hold !== null) {
+                $row['h'] = $keep ? min($h, $hold[0]) : $hold[0];
+                $row['e'] = 0;
+            } elseif ($keep) {
+                $row['h'] = $h;
+                $row['e'] = $e > 0 ? $e : $now;
+            }
+            Sql::setState($c, self::BEAT . $nodeId, json_encode($row), $now);
         });
-        @file_put_contents($f, $clean ? 'clean' : '');
+        @file_put_contents($f, $clean ? 'clean' : $mark);
         @touch($f, $now);
         NodeFiles::giveToDirOwner($f);
+    }
+
+    /**
+     * Start of the earliest hold of any node that is still on or ended less than Rollup::HOP_WAIT ago, by the signs of
+     * life of the last Rollup::HOP_CEILING seconds; null when there is none.
+     */
+    public static function heldSince(Connection $c, int $now): ?int
+    {
+        $from = null;
+        foreach ($c->table('stat_state')->where('name', 'like', self::BEAT . '%')->pluck('value') as $v) {
+            $v = json_decode((string)$v, true);
+            if (!is_array($v)) {
+                continue;
+            }
+            $h = Dims::int($v['h'] ?? 0);
+            $e = Dims::int($v['e'] ?? 0);
+            if ($h > 0 && ($e === 0 || $e > $now - Rollup::HOP_WAIT) &&
+                Dims::int($v['t'] ?? 0) > $now - Rollup::HOP_CEILING) {
+                $from = $from === null ? $h : min($from, $h);
+            }
+        }
+
+        return $from;
     }
 
     /** True when another private directory of this node than $mem, begun at $born, is still there. */
@@ -804,14 +849,19 @@ final class Standby
         return false;
     }
 
-    /** True when the sign of life is due although there is nothing to store, or a clean stop was noted and work goes on. */
+    /**
+     * True when the sign of life is due although there is nothing to store, a clean stop was noted and work goes on, or
+     * a hold began or ended since it was last given.
+     */
     public static function beatDue(string $mem, int $now): bool
     {
         $f = $mem . DIRECTORY_SEPARATOR . '.beat';
         clearstatcache(true, $f);
         $t = @filemtime($f);
+        $was = (string)@file_get_contents($f);
+        $hold = self::hold($mem);
 
-        return $t === false || $now - $t >= 3600 || (string)@file_get_contents($f) === 'clean';
+        return $t === false || $now - $t >= 3600 || $was === 'clean' || $was !== ($hold === null ? '' : 'h' . $hold[0]);
     }
 
     /** The memory of node $nodeId was taken over and stored: nothing of it is missing. */

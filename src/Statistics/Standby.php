@@ -756,7 +756,8 @@ final class Standby
     /**
      * Keeps this node's sign of life, and counts a restart when its memory began after the last one without a clean
      * stop in between: what was only in memory then may be missing. A clean stop is a run of df:stats flush --all with
-     * nothing after it.
+     * nothing after it. Memory that only moved to the node's other private directory (see Recorder::memory()) while
+     * the earlier one is still there is no restart: nothing of it is missing.
      */
     public static function beat(Connection $c, int $nodeId, int $now, bool $clean): void
     {
@@ -771,9 +772,10 @@ final class Standby
             return;
         }
         $born = (int)(@filemtime($mem . DIRECTORY_SEPARATOR . Recorder::BORN_FILE) ?: 0);
-        $c->transaction(function (Connection $c) use ($nodeId, $now, $clean, $born) {
+        $c->transaction(function (Connection $c) use ($nodeId, $now, $clean, $born, $mem) {
             $v = json_decode((string)Sql::state($c, self::BEAT . $nodeId), true);
-            if (is_array($v) && Dims::int($v['b'] ?? 0) !== $born && empty($v['c'])) {
+            if (is_array($v) && Dims::int($v['b'] ?? 0) !== $born && empty($v['c']) &&
+                !self::stillThere(Dims::int($v['b'] ?? 0), $mem)) {
                 $last = Dims::int($v['t'] ?? 0);
                 Pauses::addRestart($c, Sql::day($last), $nodeId, max(1, min(self::RESTART_SECONDS, $born - $last)), $now);
             }
@@ -783,6 +785,23 @@ final class Standby
         @file_put_contents($f, $clean ? 'clean' : '');
         @touch($f, $now);
         NodeFiles::giveToDirOwner($f);
+    }
+
+    /** True when another private directory of this node than $mem, begun at $born, is still there. */
+    private static function stillThere(int $born, string $mem): bool
+    {
+        foreach (Recorder::places() as $root) {
+            $dir = $root === null ? null : $root . DIRECTORY_SEPARATOR . Recorder::nodeKey();
+            if ($dir !== null && $dir !== $mem) {
+                $f = $dir . DIRECTORY_SEPARATOR . Recorder::BORN_FILE;
+                clearstatcache(true, $f);
+                if ((int)(@filemtime($f) ?: -1) === $born) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /** True when the sign of life is due although there is nothing to store, or a clean stop was noted and work goes on. */

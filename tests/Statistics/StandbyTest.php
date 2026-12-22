@@ -668,6 +668,39 @@ class StandbyTest extends StatsDbTestCase
         $this->assertSame([1, [Standby::BEAT . '1']], Standby::lost($this->c, $day, $now + 7302 + Flusher::ADOPT_IDLE));
     }
 
+    public function testMemoryThatMovesToTheOtherPlaceIsNoRestart()
+    {
+        $now = time();
+        $restarts = fn() => array_column($this->state(Pauses::RECORDING), 'restarts');
+        $beat = function (int $at) {
+            @unlink(Recorder::memory() . '/.beat');   // due now
+            Standby::beat($this->c, 1, $at, false);
+        };
+        $shm = $this->mem();
+        touch($shm . '/' . Recorder::BORN_FILE, $now - 1000);
+        $beat($now - 900);
+        // memory cannot be written for a while: the temp directory takes its role, the first one is still there
+        $lock = $shm . '/' . Recorder::SLOT . '0';
+        unlink($lock);
+        mkdir($lock);
+        $temp = Recorder::memory();
+        $this->assertNotSame($shm, $temp);
+        touch($temp . '/' . Recorder::BORN_FILE, $now - 800);
+        $beat($now - 700);
+        rmdir($lock);
+        touch($lock);
+        $this->assertSame($shm, Recorder::memory());
+        $beat($now - 600);
+        $this->assertSame([], $restarts());
+        // memory that is gone is a restart
+        $this->rmrf($shm);
+        $this->assertSame($shm, $this->mem());
+        touch($shm . '/' . Recorder::BORN_FILE, $now - 500);
+        $this->rmrf($temp);
+        $beat($now - 400);
+        $this->assertSame([[1, 100]], $restarts());
+    }
+
     public function testTheStopCommandNotesACleanStop()
     {
         $this->inMemory(time(), 2);

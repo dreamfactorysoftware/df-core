@@ -10,6 +10,7 @@ use DreamFactory\Core\Commands\Import;
 use DreamFactory\Core\Commands\ImportPackage;
 use DreamFactory\Core\Commands\Request;
 use DreamFactory\Core\Commands\Setup;
+use DreamFactory\Core\Commands\Stats;
 use DreamFactory\Core\Components\DbSchemaExtensions;
 use DreamFactory\Core\Database\Connectors\SQLiteConnector;
 use DreamFactory\Core\Facades\DbSchemaExtensions as DbSchemaExtensionsFacade;
@@ -25,10 +26,18 @@ use DreamFactory\Core\Models\BaseModel;
 use DreamFactory\Core\Models\SystemTableModelMapper;
 use DreamFactory\Core\Providers\CorsServiceProvider;
 use DreamFactory\Core\Services\ServiceManager;
+use DreamFactory\Core\Statistics\ConsoleSink;
+use DreamFactory\Core\Statistics\Recorder;
+use DreamFactory\Core\Statistics\StatContext;
+use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Database\DatabaseManager;
 use Illuminate\Database\Events\MigrationsEnded;
 use Illuminate\Database\SQLiteConnection;
 use Illuminate\Foundation\AliasLoader;
+use Illuminate\Foundation\Http\Events\RequestHandled;
+use Illuminate\Queue\Events\JobFailed;
+use Illuminate\Queue\Events\JobProcessed;
+use Illuminate\Queue\Events\JobProcessing;
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Event;
@@ -58,6 +67,8 @@ class LaravelServiceProvider extends ServiceProvider
         }
         $this->publishes([$configPath => $publishPath], 'config');
 
+        $this->registerStatistics();
+
         $this->addAliases();
 
         $this->addMiddleware();
@@ -66,6 +77,7 @@ class LaravelServiceProvider extends ServiceProvider
 
         // add routes (loadRoutesFrom handles the route-cache check internally)
         $this->loadRoutesFrom(__DIR__ . '/../routes/routes.php');
+        $this->loadRoutesFrom(__DIR__ . '/../routes/stats.php');
 
         // add commands, https://laravel.com/docs/5.4/packages#commands
         $this->addCommands();
@@ -140,6 +152,49 @@ class LaravelServiceProvider extends ServiceProvider
         $this->registerExtensions();
     }
 
+    /**
+     * Request statistics: arm the recorder for web requests and keep console state per queued job.
+     */
+    protected function registerStatistics()
+    {
+        try {
+            if ($this->app->runningInConsole()) {
+                // queue:work runs many jobs in one process; each job starts with empty request statistics state
+                $reset = function () {
+                    try {
+                        if (StatContext::snapshot()['depth'] === 0) {
+                            ConsoleSink::flush();
+                            StatContext::reset();
+                        }
+                    } catch (\Throwable $e) {
+                        \DreamFactory\Core\Statistics\Guard::caught('job', $e);
+                    }
+                };
+                Event::listen(JobProcessing::class, $reset);
+                Event::listen(JobProcessed::class, $reset);
+                Event::listen(JobFailed::class, $reset);
+                // where cron runs schedule:run. In the background, so the other scheduled tasks never wait for it; no
+                // overlap lock (it would need the cache store; the run lock and the rollup lease prevent overlaps)
+                $this->callAfterResolving(Schedule::class, function (Schedule $schedule) {
+                    try {
+                        $schedule->command('df:stats rollup --scheduled')->everyFiveMinutes()->runInBackground();
+                    } catch (\Throwable $e) {
+                    }
+                });
+            } else {
+                // the request path needs only Recorder and StatContext: their files are loaded directly (no
+                // autoloader lookups; Recorder::arm() loads StatContext when it arms)
+                if (!class_exists(Recorder::class, false)) {
+                    require_once __DIR__ . '/Statistics/Recorder.php';
+                }
+                Recorder::arm();
+                Event::listen(RequestHandled::class, [Recorder::class, 'onRequestHandled']);
+            }
+        } catch (\Throwable $e) {
+            // request statistics never prevent the application from starting
+        }
+    }
+
     protected function addAliases()
     {
         $this->app->alias('df.service', ServiceManager::class);
@@ -195,6 +250,7 @@ class LaravelServiceProvider extends ServiceProvider
             ImportPackage::class,
             Request::class,
             Setup::class,
+            Stats::class,
         ]);
     }
 

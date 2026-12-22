@@ -130,5 +130,34 @@ return [
         // list of allowed lookup modifying functions like urlencode, trim, etc.
         'allowed_modifiers' => explode(',', env('DF_LOOKUP_MODIFIERS',
             'strtoupper,strtolower,ucfirst,lcfirst,ucwords,urlencode,urldecode,rawurlencode,rawurldecode,base64_encode,base64_decode,trim')),
-    ]
+    ],
+    // Request statistics for administrators and licence reports. They are always recorded, and a daily licence report
+    // is sent to DreamFactory. Every value here has the same literal default in DreamFactory\Core\Statistics\Config,
+    // so a configuration cached before these keys existed behaves the same.
+    'stats'                        => [
+        // Declared environment of this instance: production, non-production or unspecified.
+        'environment'       => env('DF_STATS_ENVIRONMENT', 'unspecified'),
+        // Buffer directory for recorded requests. Empty means storage/framework/stats. Relative values resolve
+        // against the install root.
+        'path'              => env('DF_STATS_PATH', ''),
+        // Keep a second copy of the closed daily records in a journal directory.
+        'journal'           => env('DF_STATS_JOURNAL', true),
+        // Journal directory. Empty means storage/framework/stats-journal. Keep it outside every file service root.
+        'journal_path'      => env('DF_STATS_JOURNAL_PATH', ''),
+        // When buffered records are moved into the database by the web request that starts a new buffer file: auto
+        // (after the response on php-fpm, else by a short request to the server itself, the tick), always (in that
+        // request on every server API) or never (always by the tick). The scheduler (df:stats rollup --scheduled), an
+        // administrator's statistics read and df:stats commands store them too. Installs that cache routes need
+        // route:cache (or route:clear) after an upgrade for the tick route to exist.
+        'inline_flush'      => env('DF_STATS_INLINE_FLUSH', 'auto'),
+        // Origin (scheme://host[:port]) DreamFactory uses to call itself, for example http://127.0.0.1.
+        'internal_base_url' => env('DF_STATS_INTERNAL_BASE_URL', ''),
+        // Per-node limit of buffered, not yet stored records, in MB.
+        'segment_cap_mb'    => env('DF_STATS_SEGMENT_CAP_MB', 64),
+        // Days the daily records are kept (minimum 400).
+        'retention_days'    => env('DF_STATS_RETENTION_DAYS', 400),
+        // Outbound proxy for the daily licence report to DreamFactory (scheme://host:port). Empty: the HTTPS_PROXY
+        // (or ALL_PROXY) and NO_PROXY environment variables apply, as for other HTTPS clients.
+        'proxy'             => env('DF_STATS_PROXY', ''),
+    ],
 ];

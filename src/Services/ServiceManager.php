@@ -10,6 +10,7 @@ use DreamFactory\Core\Enums\VerbsMask;
 use DreamFactory\Core\Exceptions\BadRequestException;
 use DreamFactory\Core\Exceptions\NotFoundException;
 use DreamFactory\Core\Models\Service;
+use DreamFactory\Core\Statistics\StatContext;
 use DreamFactory\Core\Utility\ServiceRequest;
 use DreamFactory\Core\Utility\ServiceResponse;
 use DreamFactory\Core\Utility\Session;
@@ -495,7 +496,32 @@ class ServiceManager
             }
         }
 
-        return $this->getService($service)->handleRequest($request, $resource);
+        return $this->callService($this->getService($service), $request, $resource);
+    }
+
+    /**
+     * Runs one service call and notes it for request statistics (entry or internal call, status).
+     *
+     * @param \DreamFactory\Core\Contracts\ServiceInterface $svc
+     * @param ServiceRequestInterface                       $request
+     * @param string|null                                   $resource
+     *
+     * @return \DreamFactory\Core\Contracts\ServiceResponseInterface|mixed
+     * @throws \Exception
+     */
+    private function callService($svc, $request, $resource)
+    {
+        $token = StatContext::enter($svc, $request);
+        try {
+            $response = $svc->handleRequest($request, $resource);
+        } catch (\Throwable $e) {
+            // the status is read inside StatContext, which never throws
+            StatContext::leave($token, $e, true);
+            throw $e;
+        }
+        StatContext::leave($token, $response, false);
+
+        return $response;
     }
 
     /**
@@ -550,7 +576,7 @@ class ServiceManager
             }
         }
 
-        return $this->getService($service)->handleRequest($request, $resource);
+        return $this->callService($this->getService($service), $request, $resource);
     }
 
     /**
@@ -571,7 +597,7 @@ class ServiceManager
             $request->setParameters(array_merge($query, ['as_list' => true]));
             
             // Handle the request without permission checks
-            $response = $serviceInstance->handleRequest($request, '_schema');
+            $response = $this->callService($serviceInstance, $request, '_schema');
             
             // Filter the response based on user permissions
             $content = $response->getContent();

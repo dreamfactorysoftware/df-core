@@ -1,0 +1,13 @@
+{
+    "about": "Acknowledgement signed by DreamFactory with the ack key shipped in config/df.php, for a fixed synthetic environment (day 2000-01-01, head of zeros). Public data only.",
+    "ack": {
+        "ack_day": 20000101,
+        "ack_head": "0000000000000000000000000000000000000000000000000000000000000000",
+        "env_id": "00000000-0000-4000-8000-000000000000",
+        "kid": "df-stat-ack-2026-12",
+        "server_time": 946684800,
+        "status": "kat",
+        "sig": "HQrc1WTylIjP+rToFb/208Eq2ZnODQdJo7ZKucs38LHOv02yKbHMszmbuiFtKS+8As4vJGTadN5EX2XLn5c5DA=="
+    },
+    "line": "DF-STAT-ACK v1 env=00000000-0000-4000-8000-000000000000 day=20000101 head=0000000000000000000000000000000000000000000000000000000000000000 kid=df-stat-ack-2026-12 sig=M/8oMRhTR7b6///cmcNfScKvdslreOzgTeoefSZf/yVfkVrnKrEdtniN+Q0N8UY03BKTcigfsmByl5Q6abpvAw=="
+}

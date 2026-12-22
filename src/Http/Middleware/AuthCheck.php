@@ -8,6 +8,7 @@ use DreamFactory\Core\Enums\ServiceRequestorTypes;
 use DreamFactory\Core\Exceptions\UnauthorizedException;
 use DreamFactory\Core\Models\App;
 use DreamFactory\Core\Models\User;
+use DreamFactory\Core\Statistics\StatContext;
 use DreamFactory\Core\Utility\JWTUtilities;
 use DreamFactory\Core\Utility\LoginAttemptLimiter;
 use DreamFactory\Core\Utility\ResponseFactory;
@@ -285,6 +286,11 @@ class AuthCheck
 
                 return $next($request);
             } catch (\Exception $e) {
+                try {
+                    StatContext::stop('auth');
+                } catch (\Throwable $e2) {
+                }
+
                 return ResponseFactory::sendException($e);
             }
         }

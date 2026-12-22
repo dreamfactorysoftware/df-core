@@ -23,8 +23,9 @@ trait ExceptionResponse
             :
             ServiceResponseInterface::HTTP_INTERNAL_SERVER_ERROR;
         $content = ['error' => self::exceptionToArray($exception)];
+        $headers = ($exception instanceof RestException) ? $exception->getHeaders() : [];
 
-        return new ServiceResponse($content, null, $status);
+        return new ServiceResponse($content, null, $status, $headers);
     }
 
     public static function exceptionFromResponse(ServiceResponseInterface $response)

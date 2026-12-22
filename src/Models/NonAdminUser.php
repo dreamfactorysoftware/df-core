@@ -11,10 +11,7 @@ class NonAdminUser extends User
     public static function selectById($id, array $options = [], array $fields = ['*'])
     {
         $fields = static::cleanFields($fields);
-        $related = array_get($options, ApiOptions::RELATED, []);
-        if (is_string($related)) {
-            $related = explode(',', $related);
-        }
+        $related = static::cleanRelated(array_get($options, ApiOptions::RELATED));
         if ($model = static::whereIsSysAdmin(0)->with($related)->find($id, $fields)) {
             return static::cleanResult($model, $fields);
         }

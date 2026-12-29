@@ -12,6 +12,9 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 - `ScriptingSetting::checkHttpUrl()` and `ScriptingSetting::checkCurlOptions()` for services that make HTTP requests with configured URLs and cURL options.
 - Config `df.scripting_disable` (from `DF_SCRIPTING_DISABLE`), read by `ScriptingSetting` when df-script is not installed, so the setting also applies with a cached configuration.
 
+### Changed
+- Role record filters with a value of the caller (`{user.id}`, `{user.email}`, a lookup key) need that value. A call by a caller who has none is answered with 403 and a sentence that says what is needed, for example the session token of a user. The log names the value. Filters without such values work as before.
+
 ### Fixed
 - `?model=true` returns the full model for databases with binary columns; such values are shown as `<binary>`.
 - A data model enricher that cannot be loaded is reported in the log.

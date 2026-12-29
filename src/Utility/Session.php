@@ -358,15 +358,18 @@ class Session
      * @param string $service
      * @param string $component
      * @param int    $requestor - Entity type requesting the service
+     * @param bool   $apply     - Set false to get the filters without checking that the caller has the values
      *
      * @returns array
      * @throws \DreamFactory\Core\Exceptions\NotImplementedException
+     * @throws ForbiddenException when a filter depends on a value the caller does not have
      */
     public static function getServiceFilters(
         $action,
         $service,
         $component = null,
-        $requestor = ServiceRequestorTypes::API
+        $requestor = ServiceRequestorTypes::API,
+        $apply = true
     ) {
         if (static::isSysAdmin()) {
             return null;
@@ -452,6 +455,9 @@ class Session
         if ($info) {
             if (empty($filters = array_get($info, 'filters'))) {
                 return null;
+            }
+            if ($apply) {
+                FilterValues::refuseWithout((array)$filters, $service, $component);
             }
 
             return ['filters' => $filters, 'filter_op' => array_get($info, 'filter_op', 'AND')];

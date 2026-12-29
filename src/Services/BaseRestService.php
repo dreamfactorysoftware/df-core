@@ -958,7 +958,7 @@ class BaseRestService extends RestHandler implements ServiceInterface, CacheInte
                     continue;
                 }
                 // Record-filtered tables: schema only, no counts or row-derived values.
-                $rowScoped = !empty(Session::getServiceFilters(Verbs::GET, $this->name, '_table/' . $apiTable));
+                $rowScoped = !empty(Session::getServiceFilters(Verbs::GET, $this->name, '_table/' . $apiTable, apply: false));
                 try {
                     $schema = $this->getTableSchema($tableName);
                     if (!$schema) {

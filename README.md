@@ -65,6 +65,40 @@ contain the characters that separate settings in those connection strings, confi
 and cURL options that use files, sockets or engines of the instance, set the URL or protocols, or take a callback are
 not available.
 
+## The address of the server for itself
+
+`DreamFactory\Core\Utility\OwnAddress` lets the server call itself, for example to try the rules every day (df-system). It tries
+`DF_INTERNAL_URL`, `MCP_INTERNAL_BASE_URL`, `http://127.0.0.1` and `APP_URL`, and uses the first at which this server answers. Set
+`DF_INTERNAL_URL` (for example `http://web`) where none of the others leads to it.
+
+## Status codes for refused calls
+
+`DF_ACCESS_STATUS_CODES` chooses the status codes of calls that are refused for who sent them or for what they may do:
+
+| Call | `classic` (default) | `standard` |
+| --- | --- | --- |
+| No key and no session | 400 | 401 |
+| Key that is not valid (unknown, replaced, deleted), or without a role | 400 | 401 |
+| The same key, together with the session of a person | 403 | 401 for a key that is not valid, 403 without a role |
+| Session that has expired or is not valid | 401 | 401 |
+| Session that was signed out | 403 | 401 |
+| Wrong password with HTTP Basic | 500 | 401 |
+| Signed in, but no key | 400 | 403 |
+| Signed in, but no role for the app | 403 | 403 |
+| The role of the key does not cover the call | 401 | 403 |
+| The role of the person does not cover the call | 403 | 403 |
+| Key or role switched off | 403 | 403 |
+
+The messages are the same with both, and so are all other codes: 400 for a mistake in the call, 404, 409, 429 and the
+answers to signing in. With `standard`, a 401 has the header `WWW-Authenticate: Bearer realm="DreamFactory"`, with
+`error="invalid_token"` when a session token was sent that no longer counts. Clients that decide by the status code
+should be checked before the setting is changed.
+
+The setting is read from the configuration (`df.access_status_codes`), so after a change in `.env` run
+`php artisan config:clear` (or `config:cache` again) and restart PHP-FPM. With df-system, administrators can change it
+at runtime with `PATCH /api/v2/system/server_setting/access_status_codes` and `{"value": "standard"}`; `DELETE` goes back
+to `.env`. `GET /api/v2/system/environment` tells administrators which one is active (`platform.access_status_codes`).
+
 ## Feedback and Contributions
 
 * Feedback is welcome in the form of pull requests and/or issues.

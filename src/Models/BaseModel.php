@@ -91,11 +91,7 @@ class BaseModel extends Model
             /** @var BaseModel $model */
             $model = new static($attributes);
 
-            $userId = SessionUtility::getCurrentUserId();
-            if ($userId && static::isField('created_by_id')) {
-                $model->created_by_id = $userId;
-            }
-
+            static::noteCreator($model);
             $model->save();
 
             foreach ($relations as $name => $value) {
@@ -105,7 +101,7 @@ class BaseModel extends Model
                     if (empty($value)) {
                         $model->getHasOneByRelationName($name)->delete();
                     } else {
-                        $newModel = new $relatedModel($value);
+                        $newModel = static::newRelated($relatedModel, $value);
                         $model->getHasOneByRelationName($name)->save($newModel);
                     }
                 } elseif (RelationSchema::HAS_MANY === $relationType) {
@@ -121,7 +117,7 @@ class BaseModel extends Model
                     }
 
                     foreach ($value as $record) {
-                        $newModels[] = new $relatedModel($record);
+                        $newModels[] = static::newRelated($relatedModel, $record);
                     }
 
                     $model->getHasManyByRelationName($name)->saveMany($newModels);
@@ -144,6 +140,30 @@ class BaseModel extends Model
         }
 
         return $model;
+    }
+
+    /**
+     * A record that is made together with the one it belongs to.
+     *
+     * @param string $class
+     * @param array  $attributes
+     *
+     * @return Model
+     */
+    protected static function newRelated($class, $attributes)
+    {
+        $model = new $class($attributes);
+        static::noteCreator($model);
+
+        return $model;
+    }
+
+    private static function noteCreator(Model $model): void
+    {
+        $userId = SessionUtility::getCurrentUserId();
+        if ($userId && $model instanceof self && $model::isField('created_by_id')) {
+            $model->created_by_id = $userId;
+        }
     }
 
     public static function isField($field)
@@ -1403,7 +1423,7 @@ class BaseModel extends Model
                     }
                 } else {
                     // not found, create a new one
-                    $model = new $relatedModel($data);
+                    $model = static::newRelated($relatedModel, $data);
                     $hasOne->save($model);
                 }
             }
@@ -1457,7 +1477,7 @@ class BaseModel extends Model
                     }
                 } else {
                     // not found, create a new one
-                    $model = new $relatedModel($d);
+                    $model = static::newRelated($relatedModel, $d);
                 }
                 $models[] = $model;
             }

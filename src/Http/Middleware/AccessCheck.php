@@ -11,6 +11,7 @@ use DreamFactory\Core\Exceptions\RestException;
 use DreamFactory\Core\Exceptions\UnauthorizedException;
 use DreamFactory\Core\Models\Role;
 use DreamFactory\Core\Statistics\StatContext;
+use DreamFactory\Core\Utility\AccessStatusCodes;
 use DreamFactory\Core\Utility\ResponseFactory;
 use DreamFactory\Core\Utility\Session;
 use DreamFactory\Core\Enums\Verbs;
@@ -98,9 +99,13 @@ class AccessCheck
                     throw new BadRequestException(
                         "No API Key provided. Please provide a valid API Key using X-DreamFactory-API-Key request header or 'api_key' url query parameter."
                     );
+                } elseif (Session::getBool('api_key_unknown')) {
+                    $msg = 'The API key is not valid. It may have been replaced or deleted.';
+                    throw empty($token) ? new BadRequestException($msg) : new ForbiddenException($msg);
                 } elseif (empty($token)) {
                     throw new BadRequestException(
-                        "No session token (JWT) provided. Please provide a valid JWT using X-DreamFactory-Session-Token request header or 'session_token' url query parameter."
+                        "No session token (JWT) provided. Please provide a valid JWT using X-DreamFactory-Session-Token request header or 'session_token' url query parameter. " .
+                        'Without a session token, the API key needs a role.'
                     );
                 } else {
                     throw new ForbiddenException(
@@ -108,9 +113,19 @@ class AccessCheck
                     );
                 }
             } elseif (!Role::getCachedInfo($roleId, 'is_active')) {
-                throw new ForbiddenException("Access Forbidden. The role assigned to you or your application or the default role of your application is not active.");
+                throw new ForbiddenException(
+                    'Access Forbidden. ' .
+                    (Session::isAuthenticated() ? 'The role that applies to this user' : "This API key's role") .
+                    ' is switched off. An administrator can switch it on again.'
+                );
             } elseif (!Session::isAuthenticated()) {
-                throw new UnauthorizedException('Unauthorized. User is not authenticated.');
+                // The key is fine, its role does not cover the call. Clients that read the text take
+                // "Access forbidden" as a matter of the role, not of the credentials (df-mcp-server).
+                throw new UnauthorizedException(
+                    'Access forbidden. ' . Session::getKeyRoleMessage($method, $service, $component) .
+                    ' An administrator can change the role, or the call can add the session token of a user who has ' .
+                    'access (X-DreamFactory-Session-Token request header).'
+                );
             } else {
                 if ($permException) {
                     // Try to get a detail error message if possible.
@@ -121,9 +136,11 @@ class AccessCheck
                 throw new ForbiddenException($msg);
             }
         } catch (\Exception $e) {
+            // The codes above are the classic ones; the standard ones follow from who is calling.
+            $e = AccessStatusCodes::refused($e);
             // 401: the caller is not authenticated (bad or expired JWT, no user); otherwise access was refused
             try {
-                StatContext::stop($e instanceof UnauthorizedException ? 'auth' : 'access');
+                StatContext::stop($e instanceof RestException && 401 === $e->getStatusCode() ? 'auth' : 'access');
             } catch (\Throwable $e2) {
             }
 

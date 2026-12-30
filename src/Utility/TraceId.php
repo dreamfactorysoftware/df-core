@@ -21,20 +21,40 @@ class TraceId
         if (self::$id === null) {
             // request() throws outside an HTTP context (artisan, queue workers,
             // bare unit-test containers) — those hops mint a fresh id instead.
-            $inbound = app()->bound('request')
-                ? request()?->header(self::HEADER)
-                : null;
-            self::$id = self::isValid($inbound) ? $inbound : (string) Str::uuid();
+            $inbound = null;
+            $test = false;
+            if (app()->bound('request')) {
+                $test = TestMark::isTest(); // leaves the id without the mark of a test
+                $inbound = request()?->header(self::HEADER);
+            }
+            $new = (string) Str::uuid();
+            if ($test) {
+                // Its id says so in every log, and further hops know it by that.
+                $new = TestMark::TRACE . substr(str_replace('-', '', $new), 0, 28);
+            }
+            self::$id = self::isValid($inbound) ? $inbound : $new;
         }
 
         return self::$id;
     }
 
     /**
+     * The id for a further hop of this server that passes on nothing else, as an MCP daemon does: the id of a test
+     * with its mark (see TestMark), any other as get() has it. Only for headers of such calls, never for a log.
+     */
+    public static function forward(): string
+    {
+        $id = self::get();
+        $mark = TestMark::isTestTrace($id) ? TestMark::of() : null;
+
+        return $mark === null ? $id : TestMark::TRACE . $mark . '-' . substr($id, strlen(TestMark::TRACE));
+    }
+
+    /**
      * Accept a sane external id (agents, gateways, retries of parked tasks)
      * without letting a caller inject junk into audit rows.
      */
-    private static function isValid(?string $id): bool
+    public static function isValid(?string $id): bool
     {
         return is_string($id) && preg_match('/^[A-Za-z0-9._-]{8,64}$/', $id) === 1;
     }

@@ -19,7 +19,8 @@ use Psr\Log\AbstractLogger;
  * log at error level. app.debug keeps the full message in the response. Status
  * codes and error codes do not change.
  *
- * Runs on a bare container (config and log only), no application boot.
+ * Runs on a bare container (config and log only), no application boot, at log level "debug", which keeps
+ * messages as they are. ErrorMessageLogTest has the other levels.
  */
 class ErrorMessageTest extends TestCase
 {
@@ -50,7 +51,7 @@ class ErrorMessageTest extends TestCase
         $logged = &$this->logged;
         $container = new Container();
         Container::setInstance($container);
-        $container->instance('config', new Repository(['app' => ['debug' => $debug], 'df' => ['resources_wrapper' => 'resource']]));
+        $container->instance('config', new Repository(['app' => ['debug' => $debug], 'logging' => ['log_level' => 'debug'], 'df' => ['resources_wrapper' => 'resource']]));
         $container->instance('log', new class($logged) extends AbstractLogger {
             private $entries;
 

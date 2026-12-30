@@ -8,9 +8,11 @@ namespace DreamFactory\Core\Statistics;
  * Channels: 'db' (connecting, missing tables, timeouts, any failed write) stops every statistics database run of the
  * node; 'rollup' (a rollup that failed for another reason) stops only the rollup; 'close' (closing a day failed)
  * stops only closing days, so the rollup still stores, keeps the journal and sends reports of days already closed;
- * 'send' (a licence report attempt that ended without storing its outcome) stops only sending. The first failure
- * pauses the channel for one minute, each further failure after the pause ended doubles it, up to one hour. The first
- * run that works again clears it. Each pause is noted for the quality block of its day (see Pauses). The state is
+ * 'send' (a licence report attempt that ended without storing its outcome) stops only sending; 'interim' (building
+ * the interim report failed) stops only the interim report, is never noted for a day and pauses at least an hour
+ * (see Interim). The first failure pauses the channel for one minute, each further failure after the pause ended
+ * doubles it, up to one hour. The first run that works again clears it. Each pause of the other channels is noted for
+ * the quality block of its day (see Pauses). The state is
  * a small JSON file in the node directory (.backoff), read at most every few seconds, and also kept in memory for
  * processes that cannot write it.
  *
@@ -42,8 +44,12 @@ final class Backoff
         return (is_array($s) && (int)($s['until'] ?? 0) > $now) ? $s : null;
     }
 
-    /** Records a failure on $channel and returns the new state. Never throws. */
-    public static function failed(string $channel, string $reason, ?\Throwable $e = null, ?int $now = null): array
+    /**
+     * Records a failure on $channel and returns the new state. Never throws. With $note false the pause is not noted
+     * for the day's quality block (see Pauses); $minPause is the shortest pause in seconds.
+     */
+    public static function failed(string $channel, string $reason, ?\Throwable $e = null, ?int $now = null,
+                                  bool $note = true, int $minPause = 0): array
     {
         $now ??= time();
         try {
@@ -56,7 +62,7 @@ final class Backoff
                 $until = (int)$prev['until'];
             } else {
                 $level = min(7, (int)($prev['level'] ?? 0) + 1);
-                $until = $now + min(self::MAX, self::FIRST * (2 ** ($level - 1)));
+                $until = $now + max($minPause, min(self::MAX, self::FIRST * (2 ** ($level - 1))));
                 $started = true;
             }
             $s = [
@@ -69,7 +75,7 @@ final class Backoff
             ];
             $all[$channel] = $s;
             self::save($all);
-            if ($started) {
+            if ($started && $note) {
                 // the day's quality block shows the pause (see Pauses)
                 Pauses::note($channel, $reason, $now, $until);
             }
@@ -79,7 +85,8 @@ final class Backoff
 
             return $s;
         } catch (\Throwable $e2) {
-            return ['until' => $now + self::FIRST, 'level' => 1, 'reason' => $reason, 'since' => $now, 'failures' => 1,
+            return ['until' => $now + max($minPause, self::FIRST), 'level' => 1, 'reason' => $reason, 'since' => $now,
+                    'failures' => 1,
                     'at' => $now];
         }
     }

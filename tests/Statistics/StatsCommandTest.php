@@ -31,8 +31,9 @@ class StatsCommandTest extends StatsClosedTestCase
     {
         [$code, $out] = $this->stats('status');
         $this->assertSame(0, $code);
-        $this->assertMatchesRegularExpression('/licence report\s*\|\s*sent daily to ' . preg_quote(Checkin::URL, '/') .
-            '; not sent yet/', $out);
+        $this->assertMatchesRegularExpression('/licence report\s*\|\s*sent to ' . preg_quote(Checkin::URL, '/') .
+            ' after each day closes; not sent yet/', $out);
+        $this->assertMatchesRegularExpression('/interim report\s*\|\s*every 4 h/', $out);
         $this->assertSame(2, $this->stats('nonsense')[0]);
     }
 

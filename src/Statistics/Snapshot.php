@@ -132,9 +132,18 @@ final class Snapshot
 
     // ---- sections ---------------------------------------------------------------------------------------------
 
+    /**
+     * Edition, trial and the sha256 of the licence key. The key is read through the application configuration
+     * (app.license_key, so it holds when the configuration is cached), false counting as empty, with the environment
+     * as the fallback.
+     */
     public static function edition(): array
     {
-        $key = trim((string)env('DF_LICENSE_KEY', ''));
+        $key = config('app.license_key');
+        $key = is_string($key) ? trim($key) : '';
+        if ($key === '') {
+            $key = trim((string)env('DF_LICENSE_KEY', ''));
+        }
 
         return [
             'level'              => (string)Environment::getLicenseLevel(),

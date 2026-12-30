@@ -161,6 +161,7 @@ final class Rollup
         $rep = ['folded' => 0, 'hops' => 0, 'ids' => 0, 'closed' => [], 'pruned' => 0, 'stopped' => null];
         $next = $now + self::NEXT_IDLE;
         $handOff = false;
+        $sent = null;
         try {
             if (self::$beforeRun !== null) {
                 (self::$beforeRun)();
@@ -250,6 +251,19 @@ final class Rollup
                 }
                 Sql::setState($c, 'rollup:last_ok_at', (string)$now, $now);
             }, $now);
+            // the interim report, last: after the close, the journal, the licence report and the state above, so it
+            // never takes their turn; it never changes $next or another backoff channel (see Interim::maybeSend())
+            if (!$foldOnly && !$b->spent() && empty($opts['no_send']) && class_exists(Interim::class)) {
+                try {
+                    $rep['interim'] = Interim::maybeSend($lease, $b, $now, ['limited' => Sql::$deadline > 0,
+                        'daily_attempted' => $sent !== null,
+                        'daily_reason' => is_array($sent) ? ($sent['reason'] ?? null) : null]);
+                } catch (LeaseLost $e) {
+                    throw $e;
+                } catch (\Throwable $e) {
+                    Guard::caught('interim', $e);
+                }
+            }
         } catch (LeaseLost $e) {
             $rep['stopped'] = 'lease_lost';
 

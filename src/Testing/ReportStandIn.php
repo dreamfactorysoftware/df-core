@@ -8,9 +8,9 @@ use GuzzleHttp\Psr7\Response;
 use Psr\Http\Message\RequestInterface;
 
 /**
- * Stand-in for DreamFactory's licence report destination in tests. TestCase binds it before every test as the HTTP
- * handler of the report requests (Checkin::$handler): each request is recorded and answered here, so nothing leaves
- * the test process, whatever a test does.
+ * Stand-in for DreamFactory's report destination in tests. TestCase binds it before every test as the HTTP handler
+ * of the report requests (Checkin::$handler, used by the licence report and the interim report): each request is
+ * recorded and answered here, so nothing leaves the test process, whatever a test does.
  */
 final class ReportStandIn
 {
@@ -50,6 +50,29 @@ final class ReportStandIn
         self::bind();
 
         return 'The licence report stand-in was replaced during this test; tests must never send reports.';
+    }
+
+    /** The recorded interim report requests (header X-DreamFactory-Report-Kind: interim), oldest first. */
+    public static function interimRequests(): array
+    {
+        return array_values(array_filter(self::$requests, fn(array $r) => self::kind($r) === 'interim'));
+    }
+
+    /** The recorded licence report requests (no kind header), oldest first. */
+    public static function licenceRequests(): array
+    {
+        return array_values(array_filter(self::$requests, fn(array $r) => self::kind($r) === ''));
+    }
+
+    private static function kind(array $r): string
+    {
+        foreach ($r['headers'] as $name => $values) {
+            if (strcasecmp((string)$name, Checkin::KIND_HEADER) === 0) {
+                return (string)($values[0] ?? '');
+            }
+        }
+
+        return '';
     }
 
     public static function clear(): void

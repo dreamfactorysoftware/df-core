@@ -10,6 +10,7 @@ use DreamFactory\Core\Statistics\Config;
 use DreamFactory\Core\Statistics\Dims;
 use DreamFactory\Core\Statistics\Flusher;
 use DreamFactory\Core\Statistics\Guard;
+use DreamFactory\Core\Statistics\Interim;
 use DreamFactory\Core\Statistics\Journal;
 use DreamFactory\Core\Statistics\Keys;
 use DreamFactory\Core\Statistics\Lease;
@@ -40,12 +41,12 @@ use Illuminate\Console\Command;
 class Stats extends Command
 {
     public const ACTIONS = [
-        'show', 'status', 'flush', 'rollup', 'export', 'attest', 'ack', 'verify', 'rebuild', 'checkin', 'rekey',
-        'new-env', 'install', 'repair',
+        'show', 'status', 'flush', 'rollup', 'export', 'attest', 'ack', 'verify', 'rebuild', 'checkin', 'interim',
+        'rekey', 'new-env', 'install', 'repair',
     ];
 
     protected $signature = 'df:stats
-                            {action=status : show, status, flush, rollup, export, attest, ack, verify, rebuild, checkin, rekey, new-env, install or repair}
+                            {action=status : show, status, flush, rollup, export, attest, ack, verify, rebuild, checkin, interim, rekey, new-env, install or repair}
                             {--from= : First day (YYYY-MM-DD)}
                             {--to= : Last day (YYYY-MM-DD)}
                             {--month= : Month (YYYY-MM)}
@@ -59,7 +60,7 @@ class Stats extends Command
                             {--file= : verify: an exported file; ack: an acknowledgement file}
                             {--line= : ack: an acknowledgement line}
                             {--from-journal : rebuild: restore days from the journal}
-                            {--dry-run : rebuild, checkin: show what would be done}
+                            {--dry-run : rebuild, checkin, interim: show what would be done}
                             {--json : print JSON}
                             {--scheduled : (set by the scheduler entry)}';
 
@@ -165,13 +166,19 @@ class Stats extends Command
         return 'stopped: ' . (string)$dc['reason'];
     }
 
-    /** Status rows of the daily licence report: where it goes, the last day sent and the last failure. */
-    private function reportRows(array $st, int $now): array
+    /**
+     * Status rows of the reports: where the licence report goes, the last day sent and the last failure; when the
+     * interim report goes (see interimRow()).
+     */
+    private function reportRows(array $st, int $now, ?array $interim = null): array
     {
         $lastOk = Dims::int($st['last_ok_at'] ?? 0);
-        $rows = [['licence report', 'sent daily to ' . Checkin::URL . ($lastOk > 0 ? '; last sent ' .
-            gmdate('Y-m-d H:i:s', $lastOk) . 'Z (days up to ' . Dims::int($st['last_day_sent'] ?? 0) . ')' :
-            '; not sent yet')]];
+        $rows = [['licence report', 'sent to ' . Checkin::URL . ' after each day closes' . ($lastOk > 0 ?
+            '; last sent ' . gmdate('Y-m-d H:i:s', $lastOk) . 'Z (days up to ' .
+            Dims::int($st['last_day_sent'] ?? 0) . ')' : '; not sent yet')]];
+        if ($interim !== null) {
+            $rows[] = $this->interimRow($interim);
+        }
         if (!empty($st['last_error'])) {
             $until = Dims::int($st['backoff_until'] ?? 0);
             $rows[] = ['last attempt', 'failed (' . $st['last_error'] . ') at ' .
@@ -181,6 +188,22 @@ class Stats extends Command
         }
 
         return $rows;
+    }
+
+    /** Status row of the interim report: interval and who set it, last sent, next slot, last failure or skip. */
+    private function interimRow(array $i): array
+    {
+        $every = (int)$i['every'];
+        $text = 'every ' . ($every % 3600 === 0 ? intdiv($every, 3600) . ' h' : intdiv($every, 60) . ' min') .
+            ($i['every_source'] === 'dreamfactory' ? ' (set by DreamFactory)' : ' (until DreamFactory sets it)') .
+            '; ' . ($i['last_ok_at'] !== null ? 'last sent ' . gmdate('Y-m-d H:i:s', (int)$i['last_ok_at']) . 'Z' :
+                'not sent yet') .
+            ($i['next_at'] !== null ? '; next after ' . gmdate('Y-m-d H:i:s', (int)$i['next_at']) . 'Z' : '') .
+            ($i['last_error'] !== null ? '; last attempt failed (' . $i['last_error'] . ')' : '') .
+            (($i['last_skip'] ?? null) === 'too_many_rows' ? '; too many stored rows for a run started by a request: ' .
+                'sent by the scheduled run or df:stats interim' : '');
+
+        return ['interim report', $text];
     }
 
     /**
@@ -258,7 +281,7 @@ class Stats extends Command
                 $rows[] = ['day close', $this->dayCloseLine(Report::dayClose($c))];
                 $rows[] = ['storage', $this->storageLine(Report::storage($c, time()))];
                 $rows[] = ['journal', Config::journal() ? (string)(Sql::state($c, Journal::STATUS) ?? 'on') : 'off'];
-                foreach ($this->reportRows(Checkin::state($c), time()) as $row) {
+                foreach ($this->reportRows(Checkin::state($c), time(), Interim::status($c, time())) as $row) {
                     $rows[] = $row;
                 }
             }
@@ -395,6 +418,8 @@ class Stats extends Command
             return 1;
         }
         if ($this->option('view') === null && $this->option('by') === null && $this->option('from') === null) {
+            // brought up to date first, as an administrator's read does, so today matches the interim report
+            Statistics::refresh();
             $s = Statistics::summary();
             if ($this->option('json')) {
                 $this->line(json_encode($s, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
@@ -686,6 +711,8 @@ class Stats extends Command
             $this->line($p === null ? 'No closed day is waiting to be sent.' :
                 json_encode($p, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
             $this->line('Licence reports are sent to ' . Checkin::URL . '.');
+            $this->line('Interim reports (the running totals of the days not closed yet) go there too; see ' .
+                'php artisan df:stats interim --dry-run.');
 
             return 0;
         }
@@ -711,6 +738,42 @@ class Stats extends Command
         }
 
         return $r['sent'] || ($r['reason'] ?? '') === 'nothing_pending' ? 0 : 1;
+    }
+
+    /**
+     * The interim report: with --dry-run the document a send would carry now; otherwise built and sent now (as the web
+     * server's user, like checkin), whatever the slot and the backoff.
+     */
+    protected function doInterim(): int
+    {
+        $c = Sql::connection();
+        if ($this->option('dry-run')) {
+            $b = Interim::build($c, time(), null, true);
+            $this->line($b['doc'] === null ? 'No day after the last closed day has stored requests.' :
+                json_encode($b['doc'], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+            $this->line('Interim reports are sent to ' . Checkin::URL . '.');
+
+            return 0;
+        }
+        $lease = $this->lease();
+        if ($lease === null) {
+            return 1;
+        }
+        try {
+            $r = Interim::maybeSend($lease, Budget::unlimited(), time(), ['force' => true, 'limited' => false]);
+        } finally {
+            $lease->release(time());
+        }
+        $this->printReport($r);
+        if (($r['reason'] ?? '') === 'root_run') {
+            $this->warn('Nothing was sent: as root, df:stats creates no files, and every report sent is kept in a ' .
+                'file. Run it as the user of the web server.');
+        } elseif (!$r['sent'] && ($r['reason'] ?? '') !== 'no_open_days') {
+            $this->warn('The interim report was not sent (' . ($r['reason'] ?? '') . '). The licence report is not ' .
+                'affected.');
+        }
+
+        return $r['sent'] || ($r['reason'] ?? '') === 'no_open_days' ? 0 : 1;
     }
 
     protected function doRekey(): int

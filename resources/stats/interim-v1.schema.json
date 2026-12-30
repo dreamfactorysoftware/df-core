@@ -20,7 +20,8 @@
     "basis",
     "site",
     "days",
-    "coverage"
+    "coverage",
+    "signature"
   ],
   "definitions": {
     "hex64": {

@@ -131,9 +131,10 @@ return [
         'allowed_modifiers' => explode(',', env('DF_LOOKUP_MODIFIERS',
             'strtoupper,strtolower,ucfirst,lcfirst,ucwords,urlencode,urldecode,rawurlencode,rawurldecode,base64_encode,base64_decode,trim')),
     ],
-    // Request statistics for administrators and licence reports. They are always recorded, and a daily licence report
-    // is sent to DreamFactory. Every value here has the same literal default in DreamFactory\Core\Statistics\Config,
-    // so a configuration cached before these keys existed behaves the same.
+    // Request statistics for administrators and licence reports. They are always recorded; a licence report is sent to
+    // DreamFactory after each day closes, and an interim report with the running totals of the open days every few
+    // hours (4 h by default, set by DreamFactory between 1 and 24 h). Every value here has the same literal default in
+    // DreamFactory\Core\Statistics\Config, so a configuration cached before these keys existed behaves the same.
     'stats'                        => [
         // Declared environment of this instance: production, non-production or unspecified.
         'environment'       => env('DF_STATS_ENVIRONMENT', 'unspecified'),
@@ -156,8 +157,8 @@ return [
         'segment_cap_mb'    => env('DF_STATS_SEGMENT_CAP_MB', 64),
         // Days the daily records are kept (minimum 400).
         'retention_days'    => env('DF_STATS_RETENTION_DAYS', 400),
-        // Outbound proxy for the daily licence report to DreamFactory (scheme://host:port). Empty: the HTTPS_PROXY
-        // (or ALL_PROXY) and NO_PROXY environment variables apply, as for other HTTPS clients.
+        // Outbound proxy for the reports to DreamFactory (scheme://host:port). Empty: the HTTPS_PROXY (or ALL_PROXY)
+        // and NO_PROXY environment variables apply, as for other HTTPS clients.
         'proxy'             => env('DF_STATS_PROXY', ''),
     ],
 ];

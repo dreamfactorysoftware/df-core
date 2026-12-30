@@ -40,6 +40,28 @@ class SnapshotTest extends StatsDbTestCase
         parent::tearDown();
     }
 
+    public function testTheEditionReadsTheLicenceKeyThroughTheApplicationConfiguration()
+    {
+        $prev = getenv('DF_LICENSE_KEY');
+        try {
+            putenv('DF_LICENSE_KEY=from-the-environment');
+            // as with a cached configuration: the configured key counts, whatever the environment says
+            config(['app.license_key' => ' configured-key ']);
+            $this->assertSame(hash('sha256', 'configured-key'), Snapshot::edition()['license_key_sha256']);
+            // false (DF_LICENSE_KEY unset when the configuration was read) and absent: the environment
+            config(['app.license_key' => false]);
+            $this->assertSame(hash('sha256', 'from-the-environment'), Snapshot::edition()['license_key_sha256']);
+            config(['app.license_key' => null]);
+            $this->assertSame(hash('sha256', 'from-the-environment'), Snapshot::edition()['license_key_sha256']);
+            putenv('DF_LICENSE_KEY');
+            $this->assertNull(Snapshot::edition()['license_key_sha256']);
+            config(['app.license_key' => 'unknown']);
+            $this->assertNull(Snapshot::edition()['license_key_sha256']);
+        } finally {
+            $prev === false ? putenv('DF_LICENSE_KEY') : putenv('DF_LICENSE_KEY=' . $prev);
+        }
+    }
+
     public function testInventoryIsTakenOncePerDayWithoutNames()
     {
         $now = Sql::dayStart(20261201) + 3600;

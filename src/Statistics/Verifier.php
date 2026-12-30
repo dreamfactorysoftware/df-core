@@ -325,6 +325,29 @@ final class Verifier
         return $data;
     }
 
+    /**
+     * Verifies the signature of an answer {..., kid, sig} signed over the canonical JSON without 'sig' with one of
+     * $keys (kid => base64 Ed25519 public key). Returns the answer without 'sig', or null. Used for the answers to
+     * interim reports, which name no day or head (see Interim::checkAck()).
+     */
+    public static function verifySigned(array $ack, ?array $keys = null): ?array
+    {
+        $keys ??= Config::ackKeys();
+        if (!function_exists('sodium_crypto_sign_verify_detached') || $keys === []) {
+            return null;
+        }
+        $sig = base64_decode((string)($ack['sig'] ?? ''), true);
+        $data = $ack;
+        unset($data['sig']);
+        $pk = base64_decode((string)($keys[$data['kid'] ?? ''] ?? ''), true);
+        if ($sig === false || $pk === false || strlen($pk) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES ||
+            strlen($sig) !== SODIUM_CRYPTO_SIGN_BYTES) {
+            return null;
+        }
+
+        return sodium_crypto_sign_verify_detached($sig, Canonical::encode($data), $pk) ? $data : null;
+    }
+
     /** Chain rows up to $to, oldest first, read 100 at a time. */
     private static function chainRows(Connection $c, ?int $to): \Generator
     {

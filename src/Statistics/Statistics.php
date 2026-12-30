@@ -179,6 +179,7 @@ final class Statistics
                     'next_attempt'  => Dims::int($st['backoff_until'] ?? 0) > $now ? $st['backoff_until'] : null,
                     'sent'          => $st['sent'] ?? [],
                 ],
+                'interim'      => Interim::status($c, $now),
                 'ack'          => Report::ack($c),
                 'attestation'  => [
                     'previous_month' => Report::attestation($c, $fmt($prev), true, $now),

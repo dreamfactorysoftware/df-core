@@ -12,7 +12,10 @@ use Illuminate\Support\Facades\Log;
  * the file to DreamFactory.
  *
  * The rollup runner sends the closed days not yet sent (at most 31 and about PAGE_BYTES of plaintext per request, at
- * least one day; at most once a day unless a backlog remains): the report document (counts and keyed hashes only,
+ * least one day) after each day closes: the oldest day not yet sent is due spread(env) seconds after it may close (a
+ * per-installation offset of at most daily_spread seconds, which DreamFactory's signed answers set between 0 and
+ * 86400), at most one send per MIN_GAP, BACKLOG_NEXT while a backlog remains (see dueAt()): the report document
+ * (counts and keyed hashes only,
  * see Report::payload()) sealed to DreamFactory's public key, with the sha256 of the plaintext in a header. Every
  * plaintext sent is kept under storage/framework/stats-sent so administrators can read exactly what left the
  * instance. The answer is an acknowledgement signed by DreamFactory that echoes the plaintext's sha256 and the chain
@@ -44,7 +47,15 @@ final class Checkin
     public const STATE = 'checkin:state';
     public const ALG = 'x25519-sealedbox';
     public const MAX_DAYS = 31;
+    /** No longer used for the schedule (see dueAt()); kept for code that reads it. */
     public const INTERVAL = 86400;
+    /** Shortest time between two sends, except backlog pages (BACKLOG_NEXT). */
+    public const MIN_GAP = 3600;
+    /** Largest per-installation offset after a day may close, until DreamFactory's answers set it (see spread()). */
+    public const SPREAD_DEFAULT = 21600;
+    public const SPREAD_MAX = 86400;
+    /** Header that names the kind of report; absent for the licence report (see Interim). */
+    public const KIND_HEADER = 'X-DreamFactory-Report-Kind';
     public const BACKLOG_NEXT = 600;
     public const BACKOFF_MIN = 3600;
     public const BACKOFF_MAX = 86400;
@@ -114,14 +125,14 @@ final class Checkin
     {
         $c = $lease->connection();
         if (!Journal::mayCreate()) {
-            return !$force && !$onlyOverdue && self::due(self::state($c), $now) && self::pendingDays($c, $now) !== []
+            return !$force && !$onlyOverdue && self::due($c, self::state($c), $now)
                 ? ['sent' => false, 'reason' => 'root_run'] : null;
         }
         if ($force) {
             return self::send($lease, $now);
         }
         $st = self::state($c);
-        if (!self::due($st, $now) || Backoff::active('send', $now) !== null) {
+        if (!self::due($c, $st, $now) || Backoff::active('send', $now) !== null) {
             return null;
         }
         if (($onlyOverdue || (self::limited() && self::schedulerRuns($c, $now))) && !self::overdue($c, $st, $now)) {
@@ -132,44 +143,97 @@ final class Checkin
     }
 
     /**
-     * True when a report has been due for more than OVERDUE_AFTER seconds and is still not sent: due (see due()), with
-     * closed days pending, since the later of its due time after the last success and the earliest close of the
-     * oldest pending day (DayCloser::CLOSE_AFTER after the day ends).
+     * True when a report has been due for more than OVERDUE_AFTER seconds and is still not sent: due (see due()) since
+     * its due time (see dueAt(), without the backoff).
      */
     public static function overdue(Connection $c, array $st, int $now): bool
     {
-        if (!self::due($st, $now)) {
+        if (!self::due($c, $st, $now)) {
             return false;
         }
         $pending = self::pendingDays($c, $now);
-        if ($pending === []) {
-            return false;
-        }
-        $lastOk = Dims::int($st['last_ok_at'] ?? 0);
-        $wait = !empty($st['backlog']) ? self::BACKLOG_NEXT : self::INTERVAL;
-        $dueSince = max($lastOk > 0 ? $lastOk + $wait : 0,
-            Sql::dayStart($pending[0]) + 86400 + DayCloser::CLOSE_AFTER);
 
-        return $now >= $dueSince + self::OVERDUE_AFTER;
+        return $pending !== [] && $now >= self::scheduledAt($c, $st, $pending[0]) + self::OVERDUE_AFTER;
     }
 
-    /** Due by the schedule (a day after the last success, 10 minutes while a backlog remains) and not backing off. */
-    public static function due(array $st, int $now): bool
+    /** Due (see dueAt()) and not backing off. */
+    public static function due(Connection $c, array $st, int $now): bool
     {
         if (Dims::int($st['backoff_until'] ?? 0) > $now) {
             return false;
         }
-        $lastOk = Dims::int($st['last_ok_at'] ?? 0);
-        $wait = !empty($st['backlog']) ? self::BACKLOG_NEXT : self::INTERVAL;
+        $at = self::dueAt($c, $st, $now);
 
-        return $lastOk <= 0 || $now >= $lastOk + $wait;
+        return $at !== null && $now >= $at;
+    }
+
+    /**
+     * When the next send is due, or null when no closed day is pending: while a backlog remains BACKLOG_NEXT after the
+     * last success; otherwise when the oldest pending day may close (DayCloser::CLOSE_AFTER after its end) plus
+     * spread(), and at least MIN_GAP after the last success. Never before the end of a backoff.
+     */
+    public static function dueAt(Connection $c, array $st, int $now): ?int
+    {
+        $pending = self::pendingDays($c, $now);
+        if ($pending === []) {
+            return null;
+        }
+
+        return max(self::scheduledAt($c, $st, $pending[0]), Dims::int($st['backoff_until'] ?? 0));
+    }
+
+    /** The due time of a send whose oldest pending day is $oldest, without the backoff. */
+    private static function scheduledAt(Connection $c, array $st, int $oldest): int
+    {
+        $lastOk = Dims::int($st['last_ok_at'] ?? 0);
+        if (!empty($st['backlog']) && $lastOk > 0) {
+            return $lastOk + self::BACKLOG_NEXT;
+        }
+        $at = Sql::dayStart($oldest) + 86400 + DayCloser::CLOSE_AFTER + self::spread($c, $st);
+
+        return $lastOk > 0 ? max($at, $lastOk + self::MIN_GAP) : $at;
+    }
+
+    /**
+     * This installation's offset after a day may close: the first 4 bytes of sha256('df-stat-spread|' . env id)
+     * modulo (spreadMax() + 1), so installations do not all send at once.
+     */
+    public static function spread(Connection $c, array $st): int
+    {
+        $max = self::spreadMax($c, $st);
+        if ($max <= 0) {
+            return 0;
+        }
+        $env = (string)Sql::state($c, 'env_id');
+
+        return unpack('N', hash('sha256', 'df-stat-spread|' . $env, true))[1] % ($max + 1);
+    }
+
+    /**
+     * The largest offset: the newest daily_spread received in a signed answer (to the licence report or the interim
+     * report), else SPREAD_DEFAULT.
+     */
+    public static function spreadMax(Connection $c, array $st): int
+    {
+        $v = isset($st['daily_spread']) ? Dims::int($st['daily_spread']) : null;
+        $at = Dims::int($st['daily_spread_at'] ?? 0);
+        try {
+            $i = Interim::state($c);
+            if (isset($i['daily_spread']) && Dims::int($i['daily_spread_at'] ?? 0) > $at) {
+                $v = Dims::int($i['daily_spread']);
+            }
+        } catch (\Throwable $e) {
+        }
+
+        return $v === null ? self::SPREAD_DEFAULT : max(0, min(self::SPREAD_MAX, $v));
     }
 
     /**
      * Called by the scheduled run (df:stats rollup --scheduled) before its rollup; does nothing when this run cannot
      * keep the sent copy (a root run, see Journal::mayCreate()) or the database work of the node is paused. Notes
      * that a scheduler runs, so runs with a time limit leave the sending to it, and says whether a report is due with
-     * days to send, so the rollup runs now (it sends at its end).
+     * days to send or an interim report slot is due (see Interim::slotDue()), so the rollup runs now (it sends at its
+     * end).
      */
     public static function scheduledRun(int $now): bool
     {
@@ -180,14 +244,15 @@ final class Checkin
             $c = Sql::connection();
             Sql::setState($c, self::SCHEDULED, (string)$now, $now);
 
-            return self::due(self::state($c), $now) && self::pendingDays($c, $now) !== [];
+            return self::due($c, self::state($c), $now) || (class_exists(Interim::class) &&
+                    Interim::slotDue($c, $now));
         } catch (\Throwable $e) {
             return false;
         }
     }
 
     /** A scheduled run looked for due reports within SCHEDULER_WINDOW. */
-    private static function schedulerRuns(Connection $c, int $now): bool
+    public static function schedulerRuns(Connection $c, int $now): bool
     {
         $at = Dims::int(Sql::state($c, self::SCHEDULED));
 
@@ -316,7 +381,9 @@ final class Checkin
                 'X-DreamFactory-Report-Digest' => $digest,
             ];
             $attempted = true;
+            $t0 = microtime(true);
             [$status, $resp] = self::post(self::URL, $body, $headers, $timeout, $connect);
+            $rtt = (int)round((microtime(true) - $t0) * 1000);
             if ($status === 413) {
                 // too large for the receiving side or a proxy: later pages carry about half as much
                 $st['page_bytes'] = max(1, intdiv(strlen($json), 2));
@@ -337,12 +404,21 @@ final class Checkin
             $st['fails'] = 0;
             $st['backoff_until'] = 0;
             $st['last_error'] = null;
+            $st['rtt_ms'] = $rtt;
+            if ($ack['daily_spread'] !== null) {
+                $st['daily_spread'] = $ack['daily_spread'];
+                $st['daily_spread_at'] = $now;
+            }
             $digests = (array)($st['sent'] ?? []);
             $digests[] = ['day' => $st['last_day_sent'], 'sha256' => $digest, 'at' => $now];
             $st['sent'] = array_slice($digests, -self::KEEP_DIGESTS);
             self::saveState($lease, $st, $now);
             Backoff::succeeded('send');
             Keys::settleChange($c, $ack['ack_day'], isset($plain['install_pk_change']));
+            if ($ack['interim_every'] !== null && class_exists(Interim::class)) {
+                // the interim cadence DreamFactory set; the licence report is stored whatever happens here
+                Guard::run('interim-steer', fn() => Interim::steer($lease, $ack['interim_every'], null, $now));
+            }
             try {
                 Standby::withStorage(fn() => Log::info('stat report sent day=' . $st['last_day_sent'] . ' head=' .
                     substr($ack['ack_head'], 0, 16)));
@@ -423,6 +499,17 @@ final class Checkin
 
     /** @return array [status, body] */
     private static function post(string $url, string $body, array $headers, float $timeout, float $connect): array
+    {
+        return self::request($url, $body, $headers, $timeout, $connect);
+    }
+
+    /**
+     * The HTTP request of every report (the licence report and the interim report; internal): through the test hook
+     * $sender or the Guzzle handler $handler when set (see ReportStandIn), with requestOptions().
+     *
+     * @return array [status, body]
+     */
+    public static function request(string $url, string $body, array $headers, float $timeout, float $connect): array
     {
         $opts = self::requestOptions($url, $timeout, $connect);
         if (self::$sender !== null) {
@@ -577,8 +664,10 @@ final class Checkin
     }
 
     /**
-     * Checks the acknowledgement: signed with a configured acknowledgement key, echoing the plaintext's sha256, for
-     * this environment, and naming a day and head that are in this instance's chain.
+     * Checks the acknowledgement: signed with a configured acknowledgement key, of a licence report ('kind' absent or
+     * 'daily'), echoing the plaintext's sha256, for this environment, and naming a day and head that are in this
+     * instance's chain. Also returns the signed steering values interim_every and daily_spread, clamped (see
+     * Interim::clampEvery(), Interim::clampSpread()), or null when absent.
      */
     public static function checkAck(Connection $c, mixed $ack, string $digest, array $plain): array
     {
@@ -601,6 +690,9 @@ final class Checkin
         if ($data === null) {
             throw new CheckinError('ack_signature');
         }
+        if (isset($data['kind']) && $data['kind'] !== 'daily') {
+            throw new CheckinError('ack_kind');
+        }
         if (($data['plaintext_sha256'] ?? '') !== $digest) {
             throw new CheckinError('ack_digest_mismatch');
         }
@@ -613,7 +705,12 @@ final class Checkin
             throw new CheckinError('ack_head_mismatch');
         }
 
-        return ['ack_day' => $day, 'ack_head' => $head];
+        return [
+            'ack_day'       => $day,
+            'ack_head'      => $head,
+            'interim_every' => Interim::clampEvery($data['interim_every'] ?? null),
+            'daily_spread'  => Interim::clampSpread($data['daily_spread'] ?? null),
+        ];
     }
 
     /** Keeps the plaintext sent for day $day; returns the path, or null when it cannot be written. */

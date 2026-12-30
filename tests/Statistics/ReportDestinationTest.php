@@ -35,6 +35,34 @@ class ReportDestinationTest extends StatsClosedTestCase
         ReportStandIn::clear();
     }
 
+    public function testInterimReportsInTestsGoToTheStandIn()
+    {
+        $this->assertTrue(ReportStandIn::bound());
+        ReportStandIn::clear();
+        // requests on a day that has not closed: the rollup sends an interim report
+        $day = 20261210;
+        $this->stageDay($day);
+        \DreamFactory\Core\Statistics\Sql::setState($this->c, 'first_day', (string)$day);
+        $t = \DreamFactory\Core\Statistics\Sql::dayStart($day) + 12 * 3600;
+        \DreamFactory\Core\Statistics\Rollup::$dbNow = $t;
+        $rep = \DreamFactory\Core\Statistics\Rollup::maybeRun(\DreamFactory\Core\Statistics\Budget::unlimited(),
+            ['now' => $t, 'force' => true]);
+        $this->assertSame('http_503', $rep['interim']['reason']);
+        $this->assertCount(1, ReportStandIn::$requests);
+        $this->assertCount(1, ReportStandIn::interimRequests());
+        $this->assertSame([], ReportStandIn::licenceRequests());
+        $r = ReportStandIn::interimRequests()[0];
+        $this->assertSame('POST', $r['method']);
+        $this->assertSame(Checkin::URL, $r['url']);
+        $this->assertSame(['interim'], $r['headers'][Checkin::KIND_HEADER]);
+        $this->assertSame('df-stat-seal-2026-12', json_decode($r['body'], true)['kid']);
+        // the stand-in answered 503: the interim report waits an hour; the licence report state is untouched
+        $st = \DreamFactory\Core\Statistics\Interim::state($this->c);
+        $this->assertSame('http_503', $st['last_error']);
+        $this->assertSame([], Checkin::state($this->c));
+        ReportStandIn::clear();
+    }
+
     public function testATestThatRemovesTheStandInFails()
     {
         Checkin::$handler = null;

@@ -120,6 +120,7 @@ abstract class StatsTestCase extends TestCase
         Backoff::reset();
         Guard::reset();
         \DreamFactory\Core\Statistics\EnvFacts::reset();
+        \DreamFactory\Core\Statistics\Interim::reset();
     }
 
     protected function rmrf(string $path): void

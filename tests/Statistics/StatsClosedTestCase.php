@@ -72,11 +72,15 @@ abstract class StatsClosedTestCase extends StatsDbTestCase
         $b(['service_id' => 5, 'agent' => 1], 1);
     }
 
-    /** Folds staged rows and closes every day up to $lastDay (first_day = $firstDay). Returns the rollup report. */
+    /**
+     * Folds staged rows and closes every day up to $lastDay (first_day = $firstDay), at the time the licence report of
+     * $lastDay is due (this installation's spread after the day may close, see Checkin::spread()). Returns the rollup
+     * report.
+     */
     protected function closeThrough(int $firstDay, int $lastDay): array
     {
         Sql::setState($this->c, 'first_day', (string)$firstDay);
-        $t = Sql::dayStart($lastDay) + 86400 + 2 * 86400 + 60;
+        $t = Sql::dayStart($lastDay) + 86400 + 2 * 86400 + 60 + Checkin::spread($this->c, Checkin::state($this->c));
         Rollup::$dbNow = $t;
 
         return Rollup::maybeRun(Budget::unlimited(), ['now' => $t, 'force' => true]) ?? [];

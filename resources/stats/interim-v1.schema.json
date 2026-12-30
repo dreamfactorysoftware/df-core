@@ -1,0 +1,363 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "urn:dreamfactory:stats:interim-v1",
+  "title": "DreamFactory request statistics interim report, version 1",
+  "description": "Running totals so far of the days of one DreamFactory environment that have not closed yet: counts and keyed hashes only. Provisional: the licence report of the closed day replaces them. It contains no rows, names of services, tools, hosts, databases, apps, users or custom types, no ids of apps, roles or users, no host names, IP addresses, emails, request or response data, queries or credentials.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "payload",
+    "payload_version",
+    "env_id",
+    "parent_env_id",
+    "install_pk",
+    "product",
+    "environment",
+    "generated_at",
+    "seq",
+    "every",
+    "rv",
+    "basis",
+    "site",
+    "days",
+    "coverage"
+  ],
+  "definitions": {
+    "hex64": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "day": {
+      "type": "integer",
+      "minimum": 19700101,
+      "maximum": 99991231
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "properties": {
+    "payload": {
+      "const": "df-stat-interim"
+    },
+    "payload_version": {
+      "const": 1
+    },
+    "env_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f-]{36}$"
+    },
+    "parent_env_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f-]{36}$"
+    },
+    "install_pk": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[A-Za-z0-9+/=]{44}$"
+    },
+    "product": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "edition",
+        "is_trial",
+        "license_key_sha256"
+      ],
+      "properties": {
+        "version": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "edition": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 32
+        },
+        "is_trial": {
+          "type": "boolean"
+        },
+        "license_key_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "environment": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "production",
+        "non-production",
+        "unspecified",
+        null
+      ]
+    },
+    "generated_at": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "every": {
+      "type": "integer",
+      "minimum": 3600,
+      "maximum": 86400
+    },
+    "rv": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "basis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "first_day",
+        "last_closed_day",
+        "head",
+        "ack_day"
+      ],
+      "properties": {
+        "first_day": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 99991231
+        },
+        "last_closed_day": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 19700101,
+          "maximum": 99991231
+        },
+        "head": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "ack_day": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 19700101,
+          "maximum": 99991231
+        }
+      }
+    },
+    "site": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{16}$"
+    },
+    "days": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "day",
+          "through_hour",
+          "totals",
+          "request_hours",
+          "nodes",
+          "nodes_seen"
+        ],
+        "properties": {
+          "day": {
+            "$ref": "#/definitions/day"
+          },
+          "through_hour": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 23
+          },
+          "totals": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "requests",
+              "requests_incl_admin_ui",
+              "requests_uncached",
+              "calls",
+              "calls_uncached",
+              "mcp_tool_calls",
+              "system_mcp_tool_calls",
+              "ai_gw",
+              "failed",
+              "internal",
+              "scripts",
+              "console",
+              "entries",
+              "unique_apis"
+            ],
+            "properties": {
+              "requests": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "requests_incl_admin_ui": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "requests_uncached": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "calls": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "calls_uncached": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "mcp_tool_calls": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "system_mcp_tool_calls": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "ai_gw": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "failed": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "internal": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "scripts": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "console": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "entries": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "unique_apis": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "request_hours": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "minItems": 24,
+            "maxItems": 24,
+            "items": {
+              "$ref": "#/definitions/count"
+            }
+          },
+          "nodes": {
+            "type": "object",
+            "maxProperties": 21,
+            "required": [
+              "other"
+            ],
+            "propertyNames": {
+              "pattern": "^([0-9a-f]{12}|other)$"
+            },
+            "additionalProperties": {
+              "$ref": "#/definitions/count"
+            }
+          },
+          "nodes_seen": {
+            "$ref": "#/definitions/count"
+          }
+        }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "nodes_24h",
+        "nodes_stored_15m",
+        "staged_rows",
+        "hop_rows",
+        "recording",
+        "close",
+        "hours"
+      ],
+      "properties": {
+        "nodes_24h": {
+          "$ref": "#/definitions/count"
+        },
+        "nodes_stored_15m": {
+          "$ref": "#/definitions/count"
+        },
+        "staged_rows": {
+          "$ref": "#/definitions/count"
+        },
+        "hop_rows": {
+          "$ref": "#/definitions/count"
+        },
+        "recording": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "held",
+            "gaps"
+          ]
+        },
+        "close": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "staged_wait",
+            "name_salt_missing",
+            "backoff",
+            "db_busy"
+          ]
+        },
+        "hours": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "omitted"
+          ]
+        }
+      }
+    },
+    "signature": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9+/=]{88}$"
+    }
+  }
+}

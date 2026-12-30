@@ -546,8 +546,7 @@ final class Checkin
             // checkHeaders() sees the receiving side's answer only, not a proxy's answer to CONNECT
             $curl[CURLOPT_SUPPRESS_CONNECT_HEADERS] = true;
         }
-        if (self::$windows && defined('CURLOPT_SSL_OPTIONS') && defined('CURLSSLOPT_NATIVE_CA') &&
-            trim((string)ini_get('curl.cainfo')) === '') {
+        if (self::nativeCa()) {
             $curl[CURLOPT_SSL_OPTIONS] = CURLSSLOPT_NATIVE_CA;
         }
         if ($curl !== []) {
@@ -559,6 +558,23 @@ final class Checkin
         }
 
         return $opts;
+    }
+
+    /**
+     * True when certificates are checked against the Windows certificate store: on Windows, unless curl.cainfo names
+     * a CA file (PHP for Windows ships without one).
+     */
+    public static function nativeCa(): bool
+    {
+        return self::$windows && defined('CURLOPT_SSL_OPTIONS') && defined('CURLSSLOPT_NATIVE_CA') &&
+            trim((string)ini_get('curl.cainfo')) === '';
+    }
+
+    /** Certificate options of a request: checks on, as for the reports (see requestOptions()). */
+    public static function certificateOptions(): array
+    {
+        return self::nativeCa() ? ['verify' => true, 'curl' => [CURLOPT_SSL_OPTIONS => CURLSSLOPT_NATIVE_CA]]
+            : ['verify' => true];
     }
 
     /** Refuses an answer before its body is read: too large, or a 200 that is not JSON. */

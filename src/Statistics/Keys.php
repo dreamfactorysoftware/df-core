@@ -39,6 +39,9 @@ final class Keys
 
     private static ?string $stat = null;
 
+    /** Registration references read in this run, by connection name (see installRef()). */
+    private static array $refs = [];
+
     /** Raw bytes of APP_KEY ('base64:' values decoded). */
     public static function appKeyBytes(): string
     {
@@ -100,6 +103,43 @@ final class Keys
         }
 
         return ($pk === null || $pk === '') ? null : $pk;
+    }
+
+    /**
+     * The registration reference (InstallRef::of() of the instance id), read through the statistics connection. The
+     * instance_id row is never created here: it belongs to the first administrator account. Null when it does not
+     * exist, cannot be read, or DF_STATS_LINK=false. A value found is kept for the rest of the run (newRun()).
+     */
+    public static function installRef(Connection $c): ?string
+    {
+        if (!InstallRef::enabled()) {
+            return null;
+        }
+        $name = (string)$c->getName();
+        if (isset(self::$refs[$name])) {
+            return self::$refs[$name];
+        }
+        try {
+            $read = fn() => $c->table('instance_id')->orderBy('id')->value('instance_id');
+            // inside a transaction a failed read must not abort it (PostgreSQL): read under a savepoint
+            $id = $c->transactionLevel() > 0 ? $c->transaction($read) : $read();
+        } catch (LeaseLost|DeadlineReached $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            return null;
+        }
+        $ref = InstallRef::of($id);
+        if ($ref !== null) {
+            self::$refs[$name] = $ref;
+        }
+
+        return $ref;
+    }
+
+    /** Drops the registration references read so far (start of a rollup run). */
+    public static function newRun(): void
+    {
+        self::$refs = [];
     }
 
     /**
@@ -508,5 +548,6 @@ final class Keys
     {
         self::$stat = null;
         self::$beforeIdentityInsert = null;
+        self::$refs = [];
     }
 }

@@ -626,6 +626,14 @@
       ],
       "pattern": "^[A-Za-z0-9+/]{43}=$"
     },
+    "install_ref": {
+      "description": "Registration reference: sha256 of \"df-install-ref-v1|\" and the instance id, or null when withheld or unknown.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{64}$"
+    },
     "product": {
       "type": "object",
       "additionalProperties": false,

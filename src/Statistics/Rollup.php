@@ -166,6 +166,7 @@ final class Rollup
             if (self::$beforeRun !== null) {
                 (self::$beforeRun)();
             }
+            Keys::newRun();
             // the installation identity is created at the first rollup (in its own short transaction); when that
             // fails, folding goes on and no day closes until a later run creates it
             try {

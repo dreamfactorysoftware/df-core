@@ -63,6 +63,13 @@
       ],
       "pattern": "^[A-Za-z0-9+/=]{44}$"
     },
+    "install_ref": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{64}$"
+    },
     "product": {
       "type": "object",
       "additionalProperties": false,

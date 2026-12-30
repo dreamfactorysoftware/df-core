@@ -160,5 +160,8 @@ return [
         // Outbound proxy for the reports to DreamFactory (scheme://host:port). Empty: the HTTPS_PROXY (or ALL_PROXY)
         // and NO_PROXY environment variables apply, as for other HTTPS clients.
         'proxy'             => env('DF_STATS_PROXY', ''),
+        // Send the registration reference (a hash of the instance id) with the reports and the install
+        // notification. false sends them without it; the reports are sent either way.
+        'link'              => env('DF_STATS_LINK', true),
     ],
 ];

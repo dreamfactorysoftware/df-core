@@ -221,6 +221,27 @@ class InterimFailSafeTest extends InterimTestCase
         $this->assertSame(1, Interim::state($this->c)['last_seq']);
     }
 
+    public function testARequestOutOfTimeWithNoTimeLeftToStoreThatPausesNothing()
+    {
+        $t = $this->openDays();
+        // the request runs out of the run's time and leaves too little of it to store the count of such runs
+        $this->interim = function () {
+            $d = new \ReflectionProperty(Sql::class, 'deadline');
+            $d->setValue(null, microtime(true) - 1);
+            throw new \GuzzleHttp\Exception\ConnectException('Operation timed out after 900 milliseconds',
+                new \GuzzleHttp\Psr7\Request('POST', Checkin::URL), null, ['errno' => 28]);
+        };
+        $rep = Sql::withDeadline(Sql::WEB_RUN_SECONDS, fn() => $this->runAt($t));
+        $this->assertSame('no_time', $rep['interim']['reason']);
+        $this->assertNull(Backoff::active('interim', $t));
+        // the next run without a time limit sends the prepared document
+        $prepared = Interim::state($this->c)['prepared'];
+        $this->interim = fn(string $plain) => [200, $this->interimAck($plain)];
+        $rep = $this->runAt($t + 300);
+        $this->assertTrue($rep['interim']['sent']);
+        $this->assertSame($prepared['sha256'], hash('sha256', $this->got('interim')[0]));
+    }
+
     public function testRunsWithATimeLimitLeaveManyRowsToARunWithoutOne()
     {
         $t = $this->openDays();

@@ -346,7 +346,7 @@ final class Interim
                 $st['no_time_tries'] = (Dims::int($st['no_time_slot'] ?? 0) === $slot ?
                         Dims::int($st['no_time_tries'] ?? 0) : 0) + 1;
                 $st['no_time_slot'] = $slot;
-                self::saveQuietly($lease, $st, $now);
+                self::saveQuietly($lease, $st, $now, true);
 
                 return ['sent' => false, 'reason' => 'no_time', 'seq' => $seq];
             }
@@ -429,13 +429,21 @@ final class Interim
         $lease->transaction(fn(Connection $c) => Sql::setState($c, self::STATE, Canonical::encode($st), $now), $now);
     }
 
-    /** save(); when the state cannot be stored, the 'interim' channel pauses instead (a file, no database). */
-    private static function saveQuietly(Lease $lease, array $st, int $now): void
+    /**
+     * save(); when the state cannot be stored, the 'interim' channel pauses instead (a file, no database). With
+     * $outOfTime (the request ran out of the run's time) the run's time limit is no failure either: nothing pauses,
+     * the count of such runs is left as it was and a later run continues.
+     */
+    private static function saveQuietly(Lease $lease, array $st, int $now, bool $outOfTime = false): void
     {
         try {
             self::save($lease, $st, $now);
         } catch (LeaseLost $e) {
             throw $e;
+        } catch (DeadlineReached $e) {
+            if (!$outOfTime) {
+                Backoff::failed('interim', 'state', $e, $now, false, self::BACKOFF_MIN);
+            }
         } catch (\Throwable $e) {
             Backoff::failed('interim', 'state', $e, $now, false, self::BACKOFF_MIN);
         }

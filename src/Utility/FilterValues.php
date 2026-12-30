@@ -47,7 +47,9 @@ class FilterValues
         $path = rtrim($service . '/' . ltrim((string)$component, '/'), '/');
         $signIn = !Session::isAuthenticated() && static::arePersonal($missing);
 
-        throw new ForbiddenException("Access to $path " . ($signIn ? static::NEEDS_PERSON : static::NO_VALUE));
+        throw AccessStatusCodes::refused(
+            new ForbiddenException("Access to $path " . ($signIn ? static::NEEDS_PERSON : static::NO_VALUE))
+        );
     }
 
     /**

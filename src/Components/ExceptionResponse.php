@@ -5,6 +5,7 @@ namespace DreamFactory\Core\Components;
 use DreamFactory\Core\Contracts\ServiceResponseInterface;
 use DreamFactory\Core\Exceptions\DfException;
 use DreamFactory\Core\Exceptions\RestException;
+use DreamFactory\Core\Utility\AccessStatusCodes;
 use DreamFactory\Core\Utility\ErrorMessage;
 use DreamFactory\Core\Utility\ServiceResponse;
 
@@ -24,6 +25,10 @@ trait ExceptionResponse
             ServiceResponseInterface::HTTP_INTERNAL_SERVER_ERROR;
         $content = ['error' => self::exceptionToArray($exception)];
         $headers = ($exception instanceof RestException) ? $exception->getHeaders() : [];
+        // A plain RestException passes on what another server or a script has answered.
+        if (401 === $status && RestException::class !== get_class($exception)) {
+            $headers += AccessStatusCodes::challenge();
+        }
 
         return new ServiceResponse($content, null, $status, $headers);
     }

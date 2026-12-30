@@ -2,6 +2,7 @@
 
 namespace DreamFactory\Core\Statistics;
 
+use DreamFactory\Core\Utility\TestMark;
 use DreamFactory\Core\Utility\TraceId;
 use Illuminate\Http\Request;
 
@@ -103,7 +104,9 @@ final class InternalHop
         if ($exp < $now - self::PAST_GRACE || $exp > $now + self::FUTURE_LIMIT) {
             return null;
         }
-        $trace = $r->headers->get(TraceId::HEADER);
+        TestMark::isTest($r); // leaves the trace id without the mark of a test, as mint() had it
+        // A call the server makes to itself to test access (OwnAddress) comes without a trace id: its mark stands in.
+        $trace = $r->headers->get(TraceId::HEADER) ?? TestMark::ofServer($r);
         if (!is_string($trace) || !preg_match('/^[A-Za-z0-9._-]{8,64}$/', $trace)) {
             return null;
         }

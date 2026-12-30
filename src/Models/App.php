@@ -2,6 +2,7 @@
 
 namespace DreamFactory\Core\Models;
 
+use DreamFactory\Core\Components\KeyOverlap;
 use DreamFactory\Core\Enums\AppTypes;
 use DreamFactory\Core\Exceptions\ForbiddenException;
 use DreamFactory\Core\Exceptions\NotFoundException;
@@ -26,6 +27,7 @@ use ServiceManager;
  * @property string  $url
  * @property string  $created_date
  * @property string  $last_modified_date
+ * @property string  $old_key_until UTC; an earlier key works beside api_key until then, or did (see KeyOverlap)
  * @method static Builder|App whereId($value)
  * @method static Builder|App whereName($value)
  * @method static Builder|App whereApiKey($value)
@@ -65,7 +67,15 @@ class App extends BaseSystemModel
         'role_id'                 => 'integer',
         'type'                    => 'integer',
         'storage_service_id'      => 'integer',
+        'old_key_until'           => 'datetime:Y-m-d H:i:s',
     ];
+
+    /**
+     * Hours the present key goes on working when the next save() gives the app another one. None by default.
+     *
+     * @var int
+     */
+    public $oldKeyHours = 0;
 
     protected $rules = [
         'api_key' => 'min:64|alpha_num'
@@ -115,7 +125,7 @@ class App extends BaseSystemModel
     {
         $model = static::whereApiKey($key)->first(['id']);
 
-        return (empty($model)) ? true : false;
+        return empty($model) && (empty($key) || !KeyOverlap::isTaken((string)$key));
     }
 
     public function getLaunchUrlAttribute()
@@ -159,6 +169,16 @@ class App extends BaseSystemModel
     {
         parent::boot();
 
+        static::saving(
+            function (App $app){
+                if ($app->exists && $app->isDirty('api_key')) {
+                    if (null !== $until = KeyOverlap::untilAfterReplacing($app, (int)$app->oldKeyHours)) {
+                        $app->old_key_until = $until;
+                    }
+                }
+            }
+        );
+
         static::saved(
             function (App $app){
                 if (!$app->is_active) {
@@ -167,7 +187,13 @@ class App extends BaseSystemModel
                 \Cache::forget('app:' . $app->id);
                 // A refreshed key must stop working at once, not when the cache expires.
                 if ($app->wasChanged('api_key')) {
-                    \Cache::forget('apikey2appid:' . $app->getOriginal('api_key'));
+                    // Noted as no app's key for a minute.
+                    \Cache::put('apikey2appid:' . $app->getOriginal('api_key'), 0, 60);
+                    \Cache::forget('apikey2appid:' . $app->api_key);
+                    if (KeyOverlap::available()) {
+                        KeyOverlap::replaced($app, (string)$app->getOriginal('api_key'), (int)$app->oldKeyHours);
+                    }
+                    $app->oldKeyHours = 0;
                 }
             }
         );
@@ -177,6 +203,9 @@ class App extends BaseSystemModel
                 JWTUtilities::invalidateTokenByAppId($app->id);
                 \Cache::forget('app:' . $app->id);
                 \Cache::forget('apikey2appid:' . $app->api_key);
+                if (KeyOverlap::available()) {
+                    KeyOverlap::forgetApp($app->id);
+                }
             }
         );
     }
@@ -203,7 +232,10 @@ class App extends BaseSystemModel
                 }
 
                 if (!$app->is_active) {
-                    throw new ForbiddenException("App is not active.");
+                    // Also reached without a key in the call, e.g. by a scheduled task set to run as an app.
+                    throw new ForbiddenException(
+                        'The API key (app) used for this call is switched off. An administrator can switch it on again.'
+                    );
                 }
 
                 return $app->toArray();
@@ -244,18 +276,36 @@ class App extends BaseSystemModel
      */
     public static function getAppIdByApiKey($api_key)
     {
+        return static::resolveApiKey($api_key)['app_id'] ?? null;
+    }
+
+    /**
+     * The app of an API key: its current key, or an earlier one that still works beside it.
+     *
+     * @param string $api_key
+     *
+     * @return array{app_id: int, old_key_id: int|null}|null old_key_id is set for an earlier key
+     */
+    public static function resolveApiKey($api_key)
+    {
         // API keys are strings; any other value is treated as no key.
         if (!is_string($api_key) || empty($api_key)) {
             return null;
         }
         $cacheKey = 'apikey2appid:' . $api_key;
-        try {
-            return \Cache::remember($cacheKey, \Config::get('df.default_cache_ttl'), function () use ($api_key){
-                return App::whereApiKey($api_key)->firstOrFail()->id;
-            });
-        } catch (ModelNotFoundException $ex) {
-            return null;
+        if (!empty($id = \Cache::get($cacheKey))) {
+            return ['app_id' => $id, 'old_key_id' => null];
         }
+        // Asked before the database, so that calls with an earlier key are as quick as others.
+        if (null !== $found = KeyOverlap::find($api_key)) {
+            return $found;
+        }
+        $found = KeyOverlap::look($api_key);
+        if (null !== $found && null === $found['old_key_id']) {
+            \Cache::add($cacheKey, $found['app_id'], \Config::get('df.default_cache_ttl'));
+        }
+
+        return $found;
     }
 
     /**

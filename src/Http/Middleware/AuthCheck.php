@@ -4,15 +4,18 @@ namespace DreamFactory\Core\Http\Middleware;
 
 use Auth;
 use Cache;
+use DreamFactory\Core\Components\KeyOverlap;
 use DreamFactory\Core\Enums\ServiceRequestorTypes;
 use DreamFactory\Core\Exceptions\UnauthorizedException;
 use DreamFactory\Core\Models\App;
 use DreamFactory\Core\Models\User;
 use DreamFactory\Core\Statistics\StatContext;
+use DreamFactory\Core\Utility\AccessStatusCodes;
 use DreamFactory\Core\Utility\JWTUtilities;
 use DreamFactory\Core\Utility\LoginAttemptLimiter;
 use DreamFactory\Core\Utility\ResponseFactory;
 use DreamFactory\Core\Utility\Session;
+use DreamFactory\Core\Utility\TestMark;
 use DreamFactory\Core\Enums\Verbs;
 use Illuminate\Http\Request;
 use JWTAuth;
@@ -184,7 +187,12 @@ class AuthCheck
                 // Get the API key
                 $apiKey = static::getApiKey($request);
                 Session::setApiKey($apiKey);
-                $appId = App::getAppIdByApiKey($apiKey);
+                $found = App::resolveApiKey($apiKey);
+                $appId = $found['app_id'] ?? null;
+                // Set when the call came with an earlier key of the app that still works beside the new one.
+                Session::put('old_key_id', $found['old_key_id'] ?? null);
+                // Like the token results below, reported by the AccessCheck middleware if access is refused.
+                Session::put('api_key_unknown', !empty($apiKey) && empty($appId));
 
                 // Get the session token (JWT)
                 $token = static::getJwt($request);
@@ -291,10 +299,38 @@ class AuthCheck
                 } catch (\Throwable $e2) {
                 }
 
-                return ResponseFactory::sendException($e);
+                return ResponseFactory::sendException(AccessStatusCodes::unrecognized($e));
             }
         }
 
         return $next($request);
+    }
+
+    /**
+     * While an app has two keys: when the old one was last used and the new one first. Runs after the response is sent.
+     *
+     * @param Request $request
+     * @param mixed   $response
+     */
+    public function terminate(Request $request, $response)
+    {
+        try {
+            $appId = Session::get('app.id');
+            if (empty($appId) || !KeyOverlap::isRunning(Session::get('app.old_key_until')) ||
+                empty(static::getApiKey($request))
+            ) {
+                return;
+            }
+            $oldKeyId = Session::get('old_key_id');
+            // A test in the admin interface does not show that an app has changed to the new key, but a call with the
+            // old key is always noted.
+            if (!$oldKeyId && TestMark::isTest($request)) {
+                return;
+            }
+            $address = config('df-agents.ledger.client_ip', true) ? mb_substr((string)$request->ip(), 0, 45) : null;
+            KeyOverlap::called((int)$appId, $oldKeyId, $address ?: null);
+        } catch (\Throwable $e) {
+            \Log::warning('Noting the use of a replaced API key failed: ' . $e->getMessage());
+        }
     }
 }

@@ -13,8 +13,9 @@ use Illuminate\Support\Facades\Log;
  * and services often wrap that text in their own ("Failed to retrieve records from
  * 'orders'.\n<driver message> (Connection: ...)"). Responses carry the message up
  * to the end of the driver's text, without the statement lines PostgreSQL and the
- * Oracle driver add to their messages; the full message goes to the application log at error level,
- * once per exception. With app.debug on, responses keep the full message.
+ * Oracle driver add to their messages; the message with the statement goes to the application log at
+ * error level, once per exception, without the values of the call (see forLog()). With app.debug on,
+ * responses keep the full message.
  */
 class ErrorMessage
 {
@@ -199,6 +200,83 @@ class ErrorMessage
         return rtrim(substr($message, 0, $pos));
     }
 
+    /**
+     * The message as the log keeps it: with connection and statement, without the values they were used
+     * with. A statement ends after the table, and values that databases repeat in their own text
+     * are left out. With app.debug on or at log level "debug" the message is kept as it is.
+     *
+     * @param string $message
+     *
+     * @return string
+     */
+    public static function forLog($message)
+    {
+        $message = (string)$message;
+        if (static::debug() || static::logsDebug()) {
+            return $message;
+        }
+
+        $gap = '…';
+        // Laravel has put the values into the statement; nothing tells them apart from it any more
+        $at = strpos($message, ', SQL: ');
+        if (false !== $at) {
+            $at += strlen(', SQL: ');
+            $message = substr($message, 0, $at) . static::statementForLog(substr($message, $at)) . ')';
+        }
+        // the Oracle driver lists them at the end
+        $at = strpos($message, "\n" . static::ORACLE_BINDINGS);
+        if (false !== $at) {
+            $message = substr($message, 0, $at) . "\n" . static::ORACLE_BINDINGS . $gap;
+        }
+
+        return preg_replace(
+            [
+                // PostgreSQL: Key (email)=(a@b.c) already exists. Failing row contains (1, a@b.c).
+                '/(Key \([^()]*\)=)\(.*?\)(?= (?:already|is|conflicts|=)|\.)/s',
+                '/(Failing row contains ).*?(?=\n|\z| \(Connection: )/s',
+                // SQL Server: The duplicate key value is (a@b.c).
+                '/(duplicate key value is ).*?(?=\.(?:\s|\z)| \(Connection: )/is',
+                // MySQL and others: Duplicate entry 'a@b.c' for key, Incorrect date value: 'x' for column
+                '/((?:entry|value:?|syntax for (?:type )?[\w ]+:|converting) )(?:\'.*?\'(?=[\s.,):]|\z)|"[^"\n]*")/is',
+            ],
+            ["$1($gap)", "$1$gap", "$1$gap", "$1$gap"],
+            $message
+        ) ?? static::withoutQueryDetails($message);
+    }
+
+    /**
+     * What a statement does to which table: "select id, name from claims …", "update claims …".
+     *
+     * @param string $sql
+     *
+     * @return string
+     */
+    protected static function statementForLog($sql)
+    {
+        $name = '(?:[\w$#@]+|"[^"]+"|`[^`]+`|\[[^\]]+\])(?:\.(?:[\w$#@]+|"[^"]+"|`[^`]+`|\[[^\]]+\]))*';
+        $sql = trim($sql);
+        if (preg_match("/^(insert\s+into|update|delete\s+from)\s+($name)/i", $sql, $m)) {
+            return "$m[1] $m[2] …";
+        }
+        if (preg_match("/^select\s+(.*?)\s+from\s+($name)(?![\w(])/is", $sql, $m)) {
+            // functions in the list can have values
+            $list = preg_match('/^count\((?:1|\*)\) as \S+$/i', $m[1]) || !strpbrk($m[1], "('") ? $m[1] : '…';
+
+            return "select $list from $m[2] …";
+        }
+
+        return (preg_match('/^\w+/', $sql, $m) ? $m[0] . ' ' : '') . '…';
+    }
+
+    protected static function logsDebug()
+    {
+        try {
+            return 'debug' === strtolower((string)config('logging.log_level', ''));
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
     protected static function debug()
     {
         try {
@@ -218,7 +296,7 @@ class ErrorMessage
         static::$logged[$exception] = true;
 
         try {
-            Log::error($message, ['exception_class' => get_class($exception), 'code' => $exception->getCode()]);
+            Log::error(static::forLog($message), ['exception_class' => get_class($exception), 'code' => $exception->getCode()]);
         } catch (\Throwable $e) {
             // no logger available (e.g. outside the application); the response is unaffected
         }

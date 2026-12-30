@@ -77,6 +77,15 @@ return [
     // user and the app; for users who have roles for other apps a warning is also logged, at most
     // once an hour for each user and app.
     'app_role_fallback'            => env('DF_APP_ROLE_FALLBACK', false),
+    // Status codes of calls that are refused. classic: as in earlier releases, 400 without a key or with one the
+    // server does not know, 401 when the role of a key does not cover the call, 403 for a person and for what is
+    // switched off. standard: 401 as long as the server does not know who is calling (with a WWW-Authenticate header),
+    // 403 once it does. The messages are the same. With df-system, administrators can override this at runtime with
+    // system/server_setting/access_status_codes.
+    'access_status_codes'          => env('DF_ACCESS_STATUS_CODES', 'classic'),
+    // Address at which this server reaches itself, e.g. "http://web". Only needed where neither http://127.0.0.1 nor
+    // APP_URL leads to it from the machine it runs on. See DreamFactory\Core\Utility\OwnAddress.
+    'internal_url'                 => env('DF_INTERNAL_URL'),
     // Session config
     'allow_forever_sessions'       => env('DF_ALLOW_FOREVER_SESSIONS', false),
     // Login attempt limits. Failed credential checks (login, HTTP Basic auth, current password checks,

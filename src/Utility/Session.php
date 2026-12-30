@@ -51,7 +51,14 @@ class Session
                 return false;
             }
             if (null !== $msg = static::getMissingAppRoleMessage()) {
-                throw new ForbiddenException($msg);
+                throw AccessStatusCodes::refused(new ForbiddenException($msg));
+            }
+            // Names the key only if one was sent and has a role: an unknown key has none, and a session can
+            // also have a role without a key.
+            if (!empty(static::getApiKey()) && !empty(static::getRoleId()) && !static::isAuthenticated()) {
+                throw AccessStatusCodes::refused(
+                    new ForbiddenException(static::getKeyRoleMessage($action, $service, $component))
+                );
             }
             $msg = ucfirst($action) . " access to ";
             if (!empty($component)) {
@@ -60,10 +67,27 @@ class Session
 
             $msg .= "service '$service' is not allowed by this user's role.";
 
-            throw new ForbiddenException($msg);
+            throw AccessStatusCodes::refused(new ForbiddenException($msg));
         }
 
         return true;
+    }
+
+    /**
+     * Says that the role of the API key in use does not cover a request. The text names what is passed in and
+     * nothing of the role, and reads the same whether or not the service and the component exist.
+     *
+     * @param string $action    - REST API action name
+     * @param string $service   - API name of the service
+     * @param string $component - API component/resource name
+     *
+     * @return string
+     */
+    public static function getKeyRoleMessage($action, $service, $component = null)
+    {
+        $path = rtrim($service . '/' . ltrim(strval($component), '/'), '/');
+
+        return "This API key's role does not allow " . static::cleanAction($action) . " on $path.";
     }
 
     /**
@@ -854,6 +878,7 @@ class Session
 
         Session::setUserInfo($userInfo);
         Session::put('app.id', $appId);
+        Session::put('app.old_key_until', array_get($appInfo ?: [], 'old_key_until'));
 
         if ($roleId) {
             Session::setRoleInfo(Role::getCachedInfo($roleId));

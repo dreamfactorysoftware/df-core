@@ -77,6 +77,20 @@ class RestException extends DfServiceException
     }
 
     /**
+     * Status of the answer and the code in its body, which are the same unless a code was given.
+     *
+     * @param int $status
+     *
+     * @return $this
+     */
+    public function answerWith($status)
+    {
+        $this->statusCode = $this->code = $status;
+
+        return $this;
+    }
+
+    /**
      * @return int
      */
     public function getStatusCode()

@@ -766,6 +766,7 @@ final class Interim
             'env_id'          => (string)Sql::state($c, 'env_id'),
             'parent_env_id'   => (($v = Sql::state($c, 'parent_env_id')) === null || $v === '') ? null : $v,
             'install_pk'      => Keys::installPublicKey($c),
+            'install_ref'     => Keys::installRef($c),
             'product'         => [
                 'version'            => (string)(config('app.version') ?: config('df.version') ?: ''),
                 'edition'            => $edition['level'] ?? null,

@@ -42,6 +42,12 @@ final class Budget
         return !$this->timeLeft() || !$this->bytesLeft();
     }
 
+    /** Seconds until the deadline, to the microsecond (INF when unlimited). */
+    public function remaining(): float
+    {
+        return is_infinite($this->deadline) ? INF : max(0.0, $this->deadline - microtime(true));
+    }
+
     /** Seconds until the deadline (PHP_INT_MAX when unlimited). */
     public function secondsLeft(): int
     {

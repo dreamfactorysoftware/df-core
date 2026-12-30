@@ -41,6 +41,11 @@ final class Interim
      * PostgreSQL 16, SQLite).
      */
     public const LIMITED_ROWS = 20000;
+    /**
+     * Seconds a run with a time budget but no statement deadline (the scheduled rollup's 60 s) needs left to start
+     * the interim report: the totals query at 200,000 rows took up to 12 s at p95 (MySQL 5.7), plus the request.
+     */
+    public const BUDGET_START = 15.0;
     /** Seconds before a licence report or a day close during which no interim report starts. */
     public const YIELD = 600;
     /** Seconds a run with a time limit needs left to start, and keeps after the request. */
@@ -123,8 +128,9 @@ final class Interim
     }
 
     /**
-     * True when the slot of $now has not been done and nothing holds the interim report back (state only, no query
-     * of the totals): the scheduled run then runs the rollup (see Checkin::scheduledRun()).
+     * True when the slot of $now has not been done and nothing holds the interim report back (no backoff, no blocked
+     * network; state only, no query of the totals): the scheduled run then runs the rollup (see
+     * Checkin::scheduledRun()).
      */
     public static function slotDue(Connection $c, int $now): bool
     {
@@ -137,8 +143,15 @@ final class Interim
         }
         $st = self::state($c);
 
-        return Dims::int($st['backoff_until'] ?? 0) <= $now &&
-            Dims::int($st['slot'] ?? 0) < self::slot($env, self::every($st), $now);
+        if (Dims::int($st['backoff_until'] ?? 0) > $now ||
+            Dims::int($st['slot'] ?? 0) >= self::slot($env, self::every($st), $now)) {
+            return false;
+        }
+        // a blocked network holds it back as in maybeSend(): no rollup every tick just for a skip
+        $daily = Checkin::state($c);
+
+        return !(in_array((string)($daily['last_error'] ?? ''), self::NETWORK_ERRORS, true) &&
+            Dims::int($daily['backoff_until'] ?? 0) > $now);
     }
 
     /** Stores the steering values of a signed answer (null: keep the current one). */
@@ -177,6 +190,9 @@ final class Interim
     {
         $limited = (bool)($ctx['limited'] ?? Sql::$deadline > 0);
         $force = !empty($ctx['force']);
+        // a run with a time budget and no statement deadline (the scheduled rollup): the interim report keeps to what
+        // is left of the budget (df:stats interim, forced, has none)
+        $budgeted = !$limited && !$force && $b->ms > 0;
         $skip = fn(string $reason) => ['sent' => false, 'reason' => $reason];
         if (!empty($ctx['daily_attempted'])) {
             return $skip('daily_attempted');
@@ -230,6 +246,20 @@ final class Interim
                         Dims::int($st['no_time_slot'] ?? 0) === $slot) {
                         return $skip('no_time_wait');
                     }
+                    // the stored rows of this slot's days were counted once and were too many even for the newest
+                    // day: no count again until the next slot (status() shows the reason)
+                    if (($st['skip'] ?? null) === 'too_many_rows' && Dims::int($st['skip_slot'] ?? 0) === $slot) {
+                        return $skip('too_many_rows');
+                    }
+                }
+                if ($budgeted) {
+                    if ($b->remaining() < self::BUDGET_START) {
+                        return $skip('no_time');
+                    }
+                    if (Dims::int($st['no_time_tries'] ?? 0) >= self::NO_TIME_TRIES &&
+                        Dims::int($st['no_time_slot'] ?? 0) === $slot) {
+                        return $skip('no_time_wait');
+                    }
                 }
             }
 
@@ -249,14 +279,28 @@ final class Interim
             }
             if ($json === null) {
                 try {
-                    $built = $limited ?
-                        Sql::withDeadline(max(0.05, self::left() - self::END_RESERVE),
-                            fn() => self::build($c, $now, $st, $force, self::$limitedRows)) :
-                        self::build($c, $now, $st, $force);
+                    if ($limited) {
+                        $built = Sql::withDeadline(max(0.05, self::left() - self::END_RESERVE),
+                            fn() => self::build($c, $now, $st, $force, self::$limitedRows));
+                    } elseif ($budgeted) {
+                        $built = Sql::withDeadline(max(0.05, $b->remaining() - self::END_RESERVE),
+                            fn() => self::build($c, $now, $st, $force));
+                    } else {
+                        $built = self::build($c, $now, $st, $force);
+                    }
                 } catch (LeaseLost $e) {
                     throw $e;
                 } catch (DeadlineReached $e) {
                     if ($limited) {
+                        return $skip('no_time');
+                    }
+                    if ($budgeted) {
+                        // out of the run's budget, not a failure: at most NO_TIME_TRIES such tries a slot
+                        $st['no_time_tries'] = (Dims::int($st['no_time_slot'] ?? 0) === $slot ?
+                                Dims::int($st['no_time_tries'] ?? 0) : 0) + 1;
+                        $st['no_time_slot'] = $slot;
+                        self::saveQuietly($lease, $st, $now, true);
+
                         return $skip('no_time');
                     }
 
@@ -268,7 +312,12 @@ final class Interim
                     return self::buildFailed($reason, $e, $now);
                 }
                 if ($built['reason'] === 'too_many_rows') {
-                    // left to a run without a time limit; the slot stays due
+                    // even the newest open day has more stored rows than a run with a time limit may total: left to
+                    // a run without one (the scheduled run, df:stats interim); the slot stays due, the count is not
+                    // repeated in this slot, and status() shows why
+                    self::saveQuietly($lease, ['skip' => 'too_many_rows', 'skip_slot' => $slot, 'skip_at' => $now] + $st,
+                        $now, true);
+
                     return $skip('too_many_rows');
                 }
                 if ($built['doc'] === null && !$force) {
@@ -303,8 +352,8 @@ final class Interim
             // phase 2: the request, in the same run only when there is time for it
             $timeout = (float)self::TIMEOUT;
             $connect = (float)self::CONNECT;
-            if ($limited) {
-                $left = self::left() - self::END_RESERVE;
+            if ($limited || $budgeted) {
+                $left = ($limited ? self::left() : $b->remaining()) - self::END_RESERVE;
                 $rtt = Dims::int($st['rtt_ms'] ?? 0) ?: (Dims::int(Checkin::state($c)['rtt_ms'] ?? 0) ?:
                     self::RTT_DEFAULT);
                 // a document prepared by an earlier run is tried with the time there is (at least MIN_TRY): the
@@ -317,7 +366,9 @@ final class Interim
                 $connect = min($connect, $left);
             }
 
-            return self::post($lease, $c, $st, $prepared, $json, $env, $now, $limited, $timeout, $connect);
+            // a request whose timeout was cut to the time left and ran out is out of time, not a failure
+            return self::post($lease, $c, $st, $prepared, $json, $env, $now,
+                $limited || ($budgeted && $timeout < (float)self::TIMEOUT), $timeout, $connect);
         } catch (LeaseLost $e) {
             throw $e;
         } catch (DeadlineReached $e) {
@@ -385,7 +436,7 @@ final class Interim
             'last_error'    => null,
             'no_time_tries' => 0,
         ]);
-        unset($st['prepared']);
+        unset($st['prepared'], $st['skip'], $st['skip_slot'], $st['skip_at']);
         if ($ack['interim_every'] !== null) {
             $st['every'] = $ack['interim_every'];
             $st['every_at'] = $now;
@@ -470,8 +521,9 @@ final class Interim
     /**
      * The document of $now: ['doc' => array|null, 'reason' => ..., 'hashes' => day => hash]. The document is null
      * ('no_open_days', 'unchanged') when no day after the last closed one has stored rows, or when each listed day's
-     * totals are those last acknowledged (see dayHash()), unless $force; and 'too_many_rows' when the listed days
-     * hold more than $rowLimit stored rows. Throws CheckinError('too_large') when the totals do not fit the group cap
+     * totals are those last acknowledged (see dayHash()), unless $force. With $rowLimit, only the newest days whose
+     * stored rows together fit it are listed, and the document is null ('too_many_rows') when the newest day alone
+     * holds more. Throws CheckinError('too_large') when the totals do not fit the group cap
      * or the document is larger than MAX_PLAIN.
      */
     public static function build(Connection $c, int $now, ?array $st = null, bool $force = false,
@@ -484,13 +536,28 @@ final class Interim
             return ['doc' => null, 'reason' => 'no_open_days', 'hashes' => []];
         }
         if ($rowLimit !== null) {
-            $rows = 0;
+            // the newest open days whose stored rows fit $rowLimit (the older open days also come with the next
+            // licence report's facts); none when the newest day alone has more
+            $perDay = [];
             foreach (['stat_hour', 'stat_bucket'] as $t) {
-                $rows += Dims::int($c->table($t)->whereIn('day', $days)->count());
+                foreach ($c->table($t)->whereIn('day', $days)->groupBy('day')
+                             ->selectRaw('day, COUNT(*) AS n')->get() as $r) {
+                    $perDay[Dims::int($r->day)] = ($perDay[Dims::int($r->day)] ?? 0) + Dims::int($r->n);
+                }
             }
-            if ($rows > $rowLimit) {
+            $fit = [];
+            $rows = 0;
+            foreach ($days as $day) {
+                $rows += $perDay[$day] ?? 0;
+                if ($rows > $rowLimit) {
+                    break;
+                }
+                $fit[] = $day;
+            }
+            if ($fit === []) {
                 return ['doc' => null, 'reason' => 'too_many_rows', 'hashes' => []];
             }
+            $days = $fit;
         }
         $salt = Sql::state($c, 'name_salt');
         $nameKey = ($salt === null || $salt === '') ? null : Keys::deriveNameKey($salt);
@@ -876,6 +943,9 @@ final class Interim
             'next_at'       => $next,
             'last_error'    => $st['last_error'] ?? ($b !== null && $b['active'] ? $b['reason'] : null),
             'last_error_at' => $st['last_error_at'] ?? null,
+            // why runs with a time limit left this slot alone (too_many_rows), until a send succeeds
+            'last_skip'     => $st['skip'] ?? null,
+            'last_skip_at'  => isset($st['skip_at']) ? Dims::int($st['skip_at']) : null,
             'rtt_ms'        => isset($st['rtt_ms']) ? Dims::int($st['rtt_ms']) : null,
         ];
     }

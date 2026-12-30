@@ -190,7 +190,7 @@ class Stats extends Command
         return $rows;
     }
 
-    /** Status row of the interim report: interval and who set it, last sent, next slot, last failure. */
+    /** Status row of the interim report: interval and who set it, last sent, next slot, last failure or skip. */
     private function interimRow(array $i): array
     {
         $every = (int)$i['every'];
@@ -199,7 +199,9 @@ class Stats extends Command
             '; ' . ($i['last_ok_at'] !== null ? 'last sent ' . gmdate('Y-m-d H:i:s', (int)$i['last_ok_at']) . 'Z' :
                 'not sent yet') .
             ($i['next_at'] !== null ? '; next after ' . gmdate('Y-m-d H:i:s', (int)$i['next_at']) . 'Z' : '') .
-            ($i['last_error'] !== null ? '; last attempt failed (' . $i['last_error'] . ')' : '');
+            ($i['last_error'] !== null ? '; last attempt failed (' . $i['last_error'] . ')' : '') .
+            (($i['last_skip'] ?? null) === 'too_many_rows' ? '; too many stored rows for a run started by a request: ' .
+                'sent by the scheduled run or df:stats interim' : '');
 
         return ['interim report', $text];
     }

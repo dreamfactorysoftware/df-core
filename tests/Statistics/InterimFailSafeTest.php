@@ -5,6 +5,7 @@ namespace DreamFactory\Core\Tests\Statistics;
 require_once __DIR__ . '/InterimTestCase.php';
 
 use DreamFactory\Core\Statistics\Backoff;
+use DreamFactory\Core\Statistics\Budget;
 use DreamFactory\Core\Statistics\Canonical;
 use DreamFactory\Core\Statistics\Checkin;
 use DreamFactory\Core\Statistics\Config;
@@ -16,6 +17,7 @@ use DreamFactory\Core\Statistics\Keys;
 use DreamFactory\Core\Statistics\Lease;
 use DreamFactory\Core\Statistics\Names;
 use DreamFactory\Core\Statistics\Recorder;
+use DreamFactory\Core\Statistics\Rollup;
 use DreamFactory\Core\Statistics\Snapshot;
 use DreamFactory\Core\Statistics\Sql;
 use Illuminate\Support\Facades\DB;
@@ -275,6 +277,77 @@ class InterimFailSafeTest extends InterimTestCase
         $this->assertSame(1, $queries);
     }
 
+    public function testRunsWithATimeLimitSendTheNewestOpenDaysThatFitAndShowWhyWhenNoneFits()
+    {
+        $t = $this->openDays();
+        $this->runAt($t, ['no_send' => true]);   // fold what is staged, so the counts below are the run's
+        $perDay = [];
+        foreach (['stat_hour', 'stat_bucket'] as $tb) {
+            foreach ($this->c->table($tb)->whereIn('day', [self::D1, self::D2, self::D3])->get(['day']) as $r) {
+                $perDay[(int)$r->day] = ($perDay[(int)$r->day] ?? 0) + 1;
+            }
+        }
+        $this->assertGreaterThan(1, $perDay[self::D3] ?? 0);
+        $counts = 0;
+        DB::connection(Sql::$fixed)->listen(function ($q) use (&$counts) {
+            if (stripos($q->sql, 'count(') !== false && str_contains($q->sql, 'stat_hour')) {
+                $counts++;
+            }
+        });
+        // the newest day alone is too many: skipped, remembered for the slot, shown by status(), and not counted again
+        Interim::$limitedRows = $perDay[self::D3] - 1;
+        $rep = Sql::withDeadline(Sql::WEB_RUN_SECONDS, fn() => $this->runAt($t + 60));
+        $this->assertSame('too_many_rows', $rep['interim']['reason']);
+        $this->assertSame(1, $counts);
+        $this->assertSame('too_many_rows', Interim::status($this->c, $t + 60)['last_skip']);
+        $this->assertNull(Backoff::active('interim', $t + 60));
+        $rep = Sql::withDeadline(Sql::WEB_RUN_SECONDS, fn() => $this->runAt($t + 120));
+        $this->assertSame('too_many_rows', $rep['interim']['reason']);
+        $this->assertSame(1, $counts);
+        $this->assertSame([], $this->got);
+        // the next slot counts again; the newest day fits, the one before does not: the document lists the newest day
+        Interim::$limitedRows = $perDay[self::D3] + ($perDay[self::D2] ?? 0) - 1;
+        $next = $this->nextSlot($t);
+        $rep = Sql::withDeadline(Sql::WEB_RUN_SECONDS, fn() => $this->runAt($next));
+        $this->assertTrue($rep['interim']['sent'], json_encode($rep['interim']));
+        $this->assertSame([self::D3], array_column(json_decode($this->got('interim')[0], true)['days'], 'day'));
+        $this->assertNull(Interim::status($this->c, $next)['last_skip']);
+        // a run without a time limit lists every open day again (their totals were not acknowledged yet)
+        $rep = $this->runAt($this->nextSlot($next));
+        $this->assertTrue($rep['interim']['sent'], json_encode($rep['interim']));
+        $this->assertSame([self::D3, self::D2, self::D1], array_column(json_decode($this->got('interim')[1], true)['days'], 'day'));
+    }
+
+    public function testTheScheduledRunKeepsTheInterimReportWithinItsBudget()
+    {
+        $t = $this->openDays();
+        $run = fn(int $now, int $ms) => Rollup::maybeRun(new Budget($ms), ['now' => $now, 'force' => true]) ?? [];
+        Rollup::$dbNow = $t;
+        // too little of the budget left to start
+        $this->assertSame('no_time', $run($t, (int)(1000 * Interim::BUDGET_START) - 2000)['interim']['reason']);
+        // the totals query runs out of the budget: no failure, no pause, at most NO_TIME_TRIES tries in the slot
+        Interim::$beforeTotals = function () {
+            throw new DeadlineReached('The statistics run reached its time limit; it continues with a later run.');
+        };
+        for ($i = 1; $i <= Interim::NO_TIME_TRIES; $i++) {
+            $this->assertSame('no_time', $run($t + 60 * $i, 60000)['interim']['reason']);
+        }
+        $this->assertSame('no_time_wait', $run($t + 600, 60000)['interim']['reason']);
+        $this->assertNull(Backoff::active('interim', $t + 600));
+        $this->assertNull(Interim::state($this->c)['last_error'] ?? null);
+        // the next slot: sent, with the request's timeouts within what is left of the budget
+        Interim::$beforeTotals = null;
+        $next = $this->nextSlot($t);
+        Rollup::$dbNow = $next;
+        $rep = $run($next, 60000);
+        $this->assertTrue($rep['interim']['sent'], json_encode($rep['interim']));
+        $opts = array_values(array_filter($this->got, fn($g) => $g[0] === 'interim'))[0][3];
+        $this->assertLessThanOrEqual(60.0, $opts['timeout']);
+        $this->assertLessThanOrEqual((float)Interim::TIMEOUT, $opts['timeout']);
+        // df:stats interim (forced) keeps its own limits
+        $this->assertTrue(Interim::maybeSend($this->lease($next + 60), new Budget(1000), $next + 60, ['force' => true])['sent']);
+    }
+
     public function testRunsWithATimeLimitLeaveTheInterimReportToTheScheduler()
     {
         $t = $this->openDays();
@@ -294,8 +367,10 @@ class InterimFailSafeTest extends InterimTestCase
         Sql::setState($this->c, Checkin::STATE, Canonical::encode(['last_error' => 'dns',
             'backoff_until' => $t + 3600]));
         $this->assertSame('network', $this->runAt($t)['interim']['reason']);
+        $this->assertFalse(Interim::slotDue($this->c, $t), 'no scheduled rollup just for a skip');
         // the day close of D1 in 5 minutes
         $this->c->table('stat_state')->where('name', Checkin::STATE)->delete();
+        $this->assertTrue(Interim::slotDue($this->c, $t));
         $closeD1 = Sql::dayStart(self::D1) + 86400 + 2 * 86400;
         $this->assertSame('yield', $this->runAt($closeD1 - 300)['interim']['reason']);
         $this->assertSame([], $this->got);

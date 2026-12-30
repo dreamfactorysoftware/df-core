@@ -242,6 +242,22 @@ class InterimFailSafeTest extends InterimTestCase
         $this->assertSame($prepared['sha256'], hash('sha256', $this->got('interim')[0]));
     }
 
+    public function testAOnceSlowAnswerDoesNotKeepRunsWithATimeLimitFromSending()
+    {
+        $t = $this->openDays();
+        // a slow round trip measured once (no run without a time limit here: php-fpm without a scheduler)
+        Sql::setState($this->c, Interim::STATE, Canonical::encode(['rtt_ms' => 60000]));
+        $rep = Sql::withDeadline(Sql::WEB_RUN_SECONDS, fn() => $this->runAt($t));
+        $this->assertSame('prepared', $rep['interim']['reason']);
+        $this->assertSame([], $this->got);
+        // the next run with a time limit tries the prepared document with the time it has
+        $prepared = Interim::state($this->c)['prepared'];
+        $rep = Sql::withDeadline(Sql::WEB_RUN_SECONDS, fn() => $this->runAt($t + 60));
+        $this->assertTrue($rep['interim']['sent']);
+        $this->assertSame($prepared['sha256'], hash('sha256', $this->got('interim')[0]));
+        $this->assertLessThan(60000, Interim::state($this->c)['rtt_ms']);
+    }
+
     public function testRunsWithATimeLimitLeaveManyRowsToARunWithoutOne()
     {
         $t = $this->openDays();

@@ -60,6 +60,8 @@ final class Interim
     public const NO_TIME_TRIES = 3;
     /** Round trip assumed before any exchange was measured, in milliseconds. */
     public const RTT_DEFAULT = 1000;
+    /** Seconds left (after END_RESERVE) that a run with a time limit needs to try a document an earlier run prepared. */
+    public const MIN_TRY = 1.0;
     public const STATUSES = ['stored', 'unconfirmed', 'duplicate', 'stale', 'ignored'];
     /** Answers that say the receiving side does not take interim reports. */
     public const UNSUPPORTED = [400, 404, 413, 415, 422];
@@ -234,6 +236,7 @@ final class Interim
             // phase 1: the document (a prepared one of this node, or a new one)
             $prepared = $st['prepared'] ?? null;
             $json = null;
+            $earlier = false;   // the document was prepared by an earlier run
             if (is_array($prepared) && $now - Dims::int($prepared['prepared_at'] ?? 0) < self::PREPARED_TTL) {
                 if (($prepared['node'] ?? '') !== NodeIdentity::key()) {
                     return $skip('prepared_elsewhere');
@@ -242,6 +245,7 @@ final class Interim
                 if (!is_string($json) || hash('sha256', $json) !== ($prepared['sha256'] ?? '')) {
                     $json = null;
                 }
+                $earlier = $json !== null;
             }
             if ($json === null) {
                 try {
@@ -303,7 +307,10 @@ final class Interim
                 $left = self::left() - self::END_RESERVE;
                 $rtt = Dims::int($st['rtt_ms'] ?? 0) ?: (Dims::int(Checkin::state($c)['rtt_ms'] ?? 0) ?:
                     self::RTT_DEFAULT);
-                if ($left < 1.5 * $rtt / 1000 + 0.3) {
+                // a document prepared by an earlier run is tried with the time there is (at least MIN_TRY): the
+                // estimate is only updated by a request that completes, so a once slow answer must not keep runs
+                // with a time limit from ever sending; a try that runs out of time is no_time (NO_TIME_TRIES a slot)
+                if ($left < 1.5 * $rtt / 1000 + 0.3 && !($earlier && $left >= self::MIN_TRY)) {
                     return ['sent' => false, 'reason' => 'prepared', 'seq' => Dims::int($prepared['seq'])];
                 }
                 $timeout = min($timeout, $left);

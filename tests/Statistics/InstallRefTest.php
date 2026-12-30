@@ -259,6 +259,7 @@ class InstallRefTest extends InterimTestCase
         $this->assertStringStartsWith(strtolower(php_uname('s') . ' ' . php_uname('r')), $data['server_os']);
         $this->assertSame(['email', 'ip_address', 'install_type', 'phone_number', 'license_level', 'license_key',
             'version', 'server_os', 'install_ref'], array_keys($data));
+        $this->assertSame('', $data['ip_address']);
         // on Windows without curl.cainfo: the Windows certificate store, as for the reports
         $prev = Checkin::$windows;
         try {

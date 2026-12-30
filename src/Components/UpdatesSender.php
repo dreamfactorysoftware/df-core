@@ -52,7 +52,8 @@ class UpdatesSender {
         $data = [];
         $data['service_type'] = $service_type;
         $data['instance_id'] = $instance_id;
-        $data['ip_address'] = getHostByName(getHostName());
+        // Sent empty: the field is kept because the receiving service still expects it.
+        $data['ip_address'] = '';
         $data['email'] = $email;
 
         return $data;

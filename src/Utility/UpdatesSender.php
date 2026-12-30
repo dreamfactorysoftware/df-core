@@ -26,7 +26,8 @@ class UpdatesSender
 
             $data = [
                 'email' => $userData['email'] ?? '',
-                'ip_address' => getHostByName(getHostName()),
+                // Sent empty: the field is kept because the receiving service still expects it.
+                'ip_address' => '',
                 'install_type' => env('DF_INSTALL', 'unknown'),
                 'phone_number' => $userData['phone'] ?? '',
                 'license_level' => Environment::getLicenseLevel(),

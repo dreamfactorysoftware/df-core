@@ -157,6 +157,12 @@ class ExportOpenDaysTest extends InterimTestCase
         file_put_contents($file, json_encode($f));
         $this->assertSame(1, Artisan::call('df:stats', ['action' => 'verify', '--file' => $file]));
         $this->assertStringContainsString('open_signature_invalid', Artisan::output());
+        // an open part of another installation beside the closed part is named as such
+        $f['open']['days'][0]['totals']['requests']--;
+        $f['open']['env_id'] = '00000000-0000-4000-8000-000000000001';
+        file_put_contents($file, json_encode($f));
+        $this->assertSame(1, Artisan::call('df:stats', ['action' => 'verify', '--file' => $file]));
+        $this->assertStringContainsString('open_identity_mismatch', Artisan::output());
         // --from/--to: only the closed day in the range: format 1; an open day in the range: format 2 with that day
         [$code, , $one] = $this->export($t, ['--from' => '2026-12-10', '--to' => '2026-12-10']);
         $this->assertSame(0, $code);

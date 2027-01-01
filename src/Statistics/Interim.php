@@ -55,7 +55,13 @@ final class Interim
     public const PREPARED_TTL = 900;
     public const BACKOFF_MIN = 3600;
     public const BACKOFF_MAX = 86400;
-    /** Seconds to wait after an answer that says the receiving side does not take interim reports. */
+    /**
+     * Seconds to wait after the first answer that says the receiving side does not take interim reports; each such
+     * answer in a row doubles the wait, up to UNSUPPORTED_WAIT (2, 4, 8, 16, then 24 hours). Such answers come from
+     * the address that also takes the licence reports, so the tries stay few: at most four in the first day.
+     */
+    public const UNSUPPORTED_FIRST = 7200;
+    /** Longest wait after answers that say the receiving side does not take interim reports. */
     public const UNSUPPORTED_WAIT = 86400;
     public const TIMEOUT = 10;
     public const CONNECT = 5;
@@ -142,9 +148,12 @@ final class Interim
             return false;
         }
         $st = self::state($c);
+        $slot = self::slot($env, self::every($st), $now);
 
-        if (Dims::int($st['backoff_until'] ?? 0) > $now ||
-            Dims::int($st['slot'] ?? 0) >= self::slot($env, self::every($st), $now)) {
+        // empty_slot: a run of this slot found no stored rows of an open day; ordinary rollups check again (the first
+        // one with rows sends), but the scheduled run forces none for it
+        if (Dims::int($st['backoff_until'] ?? 0) > $now || Dims::int($st['slot'] ?? 0) >= $slot ||
+            Dims::int($st['empty_slot'] ?? 0) >= $slot) {
             return false;
         }
         // a blocked network holds it back as in maybeSend(): no rollup every tick just for a skip
@@ -229,10 +238,8 @@ final class Interim
                     return $skip('network');
                 }
                 // give way to a licence report or a day close that is about to be due (never to an overdue one)
-                foreach ([Checkin::dueAt($c, $daily, $now), self::nextCloseAt($c)] as $t) {
-                    if ($t !== null && $t > $now && $t <= $now + self::YIELD) {
-                        return $skip('yield');
-                    }
+                if (self::yieldsTo($c, $daily, $now)) {
+                    return $skip('yield');
                 }
                 if ($limited) {
                     if (Checkin::schedulerRuns($c, $now) &&
@@ -321,7 +328,16 @@ final class Interim
                     return $skip('too_many_rows');
                 }
                 if ($built['doc'] === null && !$force) {
-                    self::save($lease, ['slot' => $slot, 'last_check_at' => $now] + $st, $now);
+                    if ($built['reason'] === 'no_open_days') {
+                        // nothing stored yet: the slot stays due, so the first run that finds rows sends them (no
+                        // wait for the next slot); empty_slot is written once a slot, and only keeps the scheduled
+                        // run from forcing rollups for it (see slotDue())
+                        if (Dims::int($st['empty_slot'] ?? 0) !== $slot) {
+                            self::save($lease, ['empty_slot' => $slot] + $st, $now);
+                        }
+                    } else {
+                        self::save($lease, ['slot' => $slot, 'last_check_at' => $now] + $st, $now);
+                    }
 
                     return $skip($built['reason']);
                 }
@@ -432,6 +448,7 @@ final class Interim
             'hashes'        => (array)($prepared['hashes'] ?? []),
             'rtt_ms'        => $prev > 0 ? (int)round(0.7 * $prev + 0.3 * $rtt) : $rtt,
             'fails'         => 0,
+            'unsupported_fails' => 0,
             'backoff_until' => 0,
             'last_error'    => null,
             'no_time_tries' => 0,
@@ -451,12 +468,18 @@ final class Interim
         return ['sent' => true, 'seq' => $seq, 'status' => $ack['status'], 'sha256' => $digest];
     }
 
-    /** A failed request: backs off (UNSUPPORTED_WAIT, or BACKOFF_MIN doubling up to BACKOFF_MAX). */
+    /**
+     * A failed request: backs off (after a "not supported" answer UNSUPPORTED_FIRST doubling up to UNSUPPORTED_WAIT,
+     * else BACKOFF_MIN doubling up to BACKOFF_MAX; see unsupportedWait()).
+     */
     private static function failed(Lease $lease, array $st, string $reason, int $now, bool $unsupported): array
     {
         $fails = Dims::int($st['fails'] ?? 0) + 1;
         $st['fails'] = $fails;
-        $st['backoff_until'] = $now + ($unsupported ? self::UNSUPPORTED_WAIT :
+        if ($unsupported) {
+            $st['unsupported_fails'] = Dims::int($st['unsupported_fails'] ?? 0) + 1;
+        }
+        $st['backoff_until'] = $now + ($unsupported ? self::unsupportedWait($st['unsupported_fails']) :
                 min(self::BACKOFF_MAX, self::BACKOFF_MIN * (2 ** min(10, $fails - 1))));
         $st['last_error'] = $reason;
         $st['last_error_at'] = $now;
@@ -469,6 +492,12 @@ final class Interim
             'Z. The licence report is not affected.', $now);
 
         return ['sent' => false, 'reason' => $reason];
+    }
+
+    /** Seconds to wait after the $n-th "not supported" answer in a row: 2, 4, 8, 16, then 24 hours. */
+    public static function unsupportedWait(int $n): int
+    {
+        return min(self::UNSUPPORTED_WAIT, self::UNSUPPORTED_FIRST * (2 ** min(10, max(1, $n) - 1)));
     }
 
     /**
@@ -507,8 +536,24 @@ final class Interim
         }
     }
 
+    /**
+     * True when a licence report or a day close is due within YIELD seconds (never for an overdue one): interim work
+     * then gives way. $daily: Checkin::state(), read when null.
+     */
+    public static function yieldsTo(Connection $c, ?array $daily, int $now): bool
+    {
+        $daily ??= Checkin::state($c);
+        foreach ([Checkin::dueAt($c, $daily, $now), self::nextCloseAt($c)] as $t) {
+            if ($t !== null && $t > $now && $t <= $now + self::YIELD) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /** When the next day may close (DayCloser::CLOSE_AFTER after the end of the day after the last closed one). */
-    private static function nextCloseAt(Connection $c): ?int
+    public static function nextCloseAt(Connection $c): ?int
     {
         $last = Dims::int($c->table('stat_chain')->max('day'));
         $day = $last > 0 ? Sql::nextDay($last) : Dims::int(Sql::state($c, 'first_day'));

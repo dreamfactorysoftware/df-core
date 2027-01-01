@@ -223,7 +223,7 @@ class InterimTest extends InterimTestCase
         Checkin::checkAck($this->c, $ack, $ack['plaintext_sha256'], ['env_id' => 'x']);
     }
 
-    public function testAReceiverThatDoesNotTakeInterimReportsIsAskedAgainADayLater()
+    public function testAReceiverThatDoesNotTakeInterimReportsIsAskedAgainLater()
     {
         $t = $this->openDays();
         foreach ([400, 404, 413, 415, 422] as $status) {
@@ -231,7 +231,7 @@ class InterimTest extends InterimTestCase
             $this->interim = fn(string $plain) => [$status, ''];
             $this->assertSame('http_' . $status, $this->runAt($t)['interim']['reason']);
             $st = Interim::state($this->c);
-            $this->assertSame(Interim::UNSUPPORTED_WAIT, $st['backoff_until'] - $t);
+            $this->assertSame(Interim::UNSUPPORTED_FIRST, $st['backoff_until'] - $t);
             $this->assertArrayNotHasKey('prepared', $st);
         }
         // busy: one hour, doubling to a day

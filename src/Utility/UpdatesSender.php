@@ -8,6 +8,7 @@ use DreamFactory\Core\Statistics\InstallRef;
 use GuzzleHttp\Client;
 use Illuminate\Support\Facades\Session;
 use Illuminate\Support\Facades\Config;
+use Illuminate\Support\Facades\Log;
 use DreamFactory\Core\Utility\Environment;
 
 class UpdatesSender
@@ -24,16 +25,19 @@ class UpdatesSender
                 return;
             }
 
+            // The receiving service stores these notices in columns that do not allow empty values (it turns an empty
+            // string into NULL), so every required field is sent non-empty and within its column's length. An
+            // unusable notice is answered 500 and lost.
             $data = [
-                'email' => $userData['email'] ?? '',
-                // Sent empty: the field is kept because the receiving service still expects it.
-                'ip_address' => '',
-                'install_type' => env('DF_INSTALL', 'unknown'),
-                'phone_number' => $userData['phone'] ?? '',
-                'license_level' => Environment::getLicenseLevel(),
-                'license_key' => env('DF_LICENSE_KEY', 'unknown'),
-                'version' => Config::get('app.version'),
-                'server_os' => static::serverOs(),
+                'email' => static::field($userData['email'] ?? null, 'unknown', 255),
+                // The server's address is not sent: 0.0.0.0 fills the required field.
+                'ip_address' => static::NO_ADDRESS,
+                'install_type' => static::field(env('DF_INSTALL'), 'unknown', 50),
+                'phone_number' => static::field($userData['phone'] ?? null, '', 20),
+                'license_level' => static::field(Environment::getLicenseLevel(), 'unknown', 50),
+                'license_key' => static::field(env('DF_LICENSE_KEY'), 'unknown', 50),
+                'version' => static::field(Config::get('app.version'), 'unknown', 20),
+                'server_os' => static::field(static::serverOs(), 'unknown', 255),
                 'install_ref' => static::installRef(),
             ];
 
@@ -45,13 +49,28 @@ class UpdatesSender
             }
 
             $client = new Client();
-            $promise = $client->postAsync(self::URL, $options);
-
-            $promise->wait();
-
+            $client->postAsync(self::URL, $options)->wait();
         } catch (\Throwable $e) {
-            // Fail silently
+            // Never stops the setup, but leaves a trace: the notice is sent only once, at the first administrator.
+            Log::warning('Install notification not delivered: ' . $e->getMessage());
         }
+    }
+
+    /** Placeholder for the address field the receiving service requires. */
+    public const NO_ADDRESS = '0.0.0.0';
+
+    /**
+     * A notice field as the receiving service can store it: a trimmed string cut to $max characters, or $fallback
+     * when the value is missing or empty.
+     */
+    public static function field($value, string $fallback, int $max): string
+    {
+        $value = is_scalar($value) ? trim((string)$value) : '';
+        if ($value === '') {
+            $value = $fallback;
+        }
+
+        return mb_substr($value, 0, $max);
     }
 
     /** Operating system name, release, version and machine type (php_uname() without the host name). */

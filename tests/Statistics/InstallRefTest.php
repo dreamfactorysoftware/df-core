@@ -259,7 +259,7 @@ class InstallRefTest extends InterimTestCase
         $this->assertStringStartsWith(strtolower(php_uname('s') . ' ' . php_uname('r')), $data['server_os']);
         $this->assertSame(['email', 'ip_address', 'install_type', 'phone_number', 'license_level', 'license_key',
             'version', 'server_os', 'install_ref'], array_keys($data));
-        $this->assertSame('', $data['ip_address']);
+        $this->assertSame('0.0.0.0', $data['ip_address']);
         // on Windows without curl.cainfo: the Windows certificate store, as for the reports
         $prev = Checkin::$windows;
         try {
@@ -274,6 +274,84 @@ class InstallRefTest extends InterimTestCase
             }
         } finally {
             Checkin::$windows = $prev;
+        }
+    }
+
+    /**
+     * The receiving service turns every empty string into NULL and stores the notices in columns that must not be
+     * NULL (fresh_instances: email, ip_address, install_type, license_level, license_key; created_services:
+     * instance_id, email, ip_address, service_type) and cannot be longer than their column. A notice with an empty
+     * or too long value is answered 500 and lost.
+     */
+    public function testEveryRequiredNoticeFieldIsNonEmptyAndFitsItsColumn()
+    {
+        $this->instanceTable();
+        $prev = ['DF_INSTALL' => getenv('DF_INSTALL'), 'DF_LICENSE_KEY' => getenv('DF_LICENSE_KEY')];
+        $prevArrays = [$_ENV, $_SERVER];
+        $toNull = fn (array $d) => array_map(fn ($v) => $v === '' ? null : $v, $d);
+        try {
+            // an open source install: DF_LICENSE_KEY= and DF_INSTALL= are present but empty
+            foreach (['DF_INSTALL', 'DF_LICENSE_KEY'] as $k) {
+                putenv($k . '=');
+                $_ENV[$k] = $_SERVER[$k] = '';
+            }
+            $prevConn = DB::getDefaultConnection();
+            DB::setDefaultConnection(static::CONN);
+            try {
+                UpdatesSender::sendFreshInstanceData(['email' => 'admin@example.test', 'phone' => '+1 (555) 010-0000 ext. 12345'], true);
+                $service = \DreamFactory\Core\Components\UpdatesSender::gatherServiceAnalyticData('sqlite');
+            } finally {
+                DB::setDefaultConnection($prevConn);
+            }
+            [, $data] = array_pop($this->notices);
+            $stored = $toNull($data);
+            $columns = ['email' => 255, 'ip_address' => 45, 'install_type' => 50, 'license_level' => 50, 'license_key' => 50];
+            foreach ($columns as $field => $max) {
+                $this->assertNotNull($stored[$field], $field);
+                $this->assertLessThanOrEqual($max, mb_strlen($stored[$field]), $field);
+            }
+            $this->assertSame('unknown', $data['license_key']);
+            $this->assertSame('unknown', $data['install_type']);
+            $this->assertLessThanOrEqual(20, mb_strlen($data['phone_number']));
+            $this->assertLessThanOrEqual(20, mb_strlen($data['version']));
+            $this->assertSame(UpdatesSender::NO_ADDRESS, $data['ip_address']);
+
+            // created services, from a session without a user (an API key): nothing throws, nothing is empty
+            $stored = $toNull($service);
+            foreach (['instance_id', 'email', 'ip_address', 'service_type'] as $field) {
+                $this->assertNotNull($stored[$field], $field);
+            }
+            $this->assertSame(self::ID, $service['instance_id']);
+            $this->assertSame('0.0.0.0', $service['ip_address']);
+        } finally {
+            foreach ($prev as $k => $v) {
+                $v === false ? putenv($k) : putenv($k . '=' . $v);
+            }
+            [$_ENV, $_SERVER] = $prevArrays;
+        }
+    }
+
+    public function testNoticeFieldsAreTrimmedAndCut()
+    {
+        $this->assertSame('unknown', UpdatesSender::field(null, 'unknown', 50));
+        $this->assertSame('unknown', UpdatesSender::field('  ', 'unknown', 50));
+        $this->assertSame('unknown', UpdatesSender::field(['x'], 'unknown', 50));
+        $this->assertSame('GOLD', UpdatesSender::field(' GOLD ', 'unknown', 50));
+        $this->assertSame('12345', UpdatesSender::field('1234567', 'unknown', 5));
+    }
+
+    public function testACreatedServiceNeverFailsWhenTheNoticeCannotBeBuilt()
+    {
+        // not signed in: nothing is sent and nothing throws
+        $sent = [];
+        \DreamFactory\Core\Components\UpdatesSender::$sender = function ($url, $data) use (&$sent) {
+            $sent[] = $data;
+        };
+        try {
+            \DreamFactory\Core\Components\UpdatesSender::sendServiceData('sqlite');
+            $this->assertSame([], $sent);
+        } finally {
+            \DreamFactory\Core\Components\UpdatesSender::$sender = null;
         }
     }
 

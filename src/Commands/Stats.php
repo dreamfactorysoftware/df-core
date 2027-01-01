@@ -7,6 +7,7 @@ use DreamFactory\Core\Statistics\Budget;
 use DreamFactory\Core\Statistics\Canonical;
 use DreamFactory\Core\Statistics\Checkin;
 use DreamFactory\Core\Statistics\Config;
+use DreamFactory\Core\Statistics\DayCloser;
 use DreamFactory\Core\Statistics\Dims;
 use DreamFactory\Core\Statistics\Flusher;
 use DreamFactory\Core\Statistics\Guard;
@@ -49,14 +50,14 @@ class Stats extends Command
                             {action=status : show, status, flush, rollup, export, attest, ack, verify, rebuild, checkin, interim, rekey, new-env, install or repair}
                             {--from= : First day (YYYY-MM-DD)}
                             {--to= : Last day (YYYY-MM-DD)}
-                            {--month= : Month (YYYY-MM)}
+                            {--month= : Month (YYYY-MM); export: default the current month so far, a past month writes its closed days only}
                             {--view= : View for show (requests, calls, failed, internal, ...)}
                             {--by= : Comma separated grouping for show (service, channel, origin, status, cache_hit, app_class, verb, tool, agent)}
                             {--all : flush: also the segment being written and every node directory}
                             {--force : rollup: run now whatever the schedule says}
                             {--partial : attest: allow a month with open days}
-                            {--sealed : export: write the sealed form}
-                            {--out= : export: file to write (default: standard output)}
+                            {--sealed : export: write the sealed form, the one to send to DreamFactory}
+                            {--out= : export: file to write (default: standard output, messages on standard error)}
                             {--file= : verify: an exported file; ack: an acknowledgement file}
                             {--line= : ack: an acknowledgement line}
                             {--from-journal : rebuild: restore days from the journal}
@@ -66,11 +67,38 @@ class Stats extends Command
 
     protected $description = 'Request statistics for administrators and licence reports';
 
+    protected $help = <<<'TEXT'
+export writes the request statistics of a period to a file, for installations without internet access (send the
+sealed form to DreamFactory) or for reading:
+
+  php artisan df:stats export --sealed --out=report.json
+      The current month so far, current to the minute: the closed days as a licence report, exactly as a closed
+      month's export, and the days not closed yet (at most 4, possibly of the previous month) as a signed interim
+      report, marked provisional and never used for licences. A day closes 48 hours after it ends.
+  php artisan df:stats export --month=YYYY-MM --sealed --out=report-YYYY-MM.json
+      A past month: its closed days only, as before. At the start of a month, export the previous month too once
+      its last day has closed; export and status say when.
+  php artisan df:stats export --from=YYYY-MM-DD --to=YYYY-MM-DD
+      Up to 400 days; the open days in the range go in too.
+  php artisan df:stats verify --file=report.json
+      Checks a plain export (the sealed form only DreamFactory can open).
+
+The export exits 0 whenever it wrote a file (what is in it is printed, and listed in the file's summary), 1 when
+there was nothing to write and 2 for options it cannot use.
+TEXT;
+
     /** Seconds after which a --scheduled run ends itself (the scheduler starts the next one 5 minutes later). */
     public const SCHEDULED_LIMIT = 240;
     /** Budgets of a --scheduled run, in milliseconds. */
     public const SCHEDULED_FLUSH_MS = 20000;
     public const SCHEDULED_ROLLUP_MS = 60000;
+    /** Budget of the fold before an export with open days, in milliseconds (it holds the rollup lease). */
+    public const EXPORT_FOLD_MS = 20000;
+    /** The format name of an export with open days. */
+    public const EXPORT_FORMAT = 'df-stat-export';
+
+    /** Test hook: the clock of df:stats export (null: time()). */
+    public static ?int $clock = null;
 
     public function handle()
     {
@@ -283,6 +311,10 @@ class Stats extends Command
                 $rows[] = ['journal', Config::journal() ? (string)(Sql::state($c, Journal::STATUS) ?? 'on') : 'off'];
                 foreach ($this->reportRows(Checkin::state($c), time(), Interim::status($c, time())) as $row) {
                     $rows[] = $row;
+                }
+                $prev = $this->previousMonthText($c, self::$clock ?? time());
+                if ($prev !== null) {
+                    $rows[] = ['previous month', $prev];
                 }
             }
         } catch (\Throwable $e) {
@@ -528,13 +560,40 @@ class Stats extends Command
         return ($rep['stopped'] ?? null) === 'error' ? 1 : 0;
     }
 
+    /**
+     * df:stats export: by default the current month so far, current to the minute (format 2, see exportOpen()): the
+     * closed days as a licence report, exactly as an export of a closed month writes them, and the open days as a
+     * signed interim report, provisional. --month of a past month (or --from/--to without an open day with stored
+     * rows) writes the licence report alone (format 1), as before.
+     */
     protected function doExport(): int
     {
-        [$from, $to] = $this->period();
-        if ($from === null) {
+        $start = self::$clock ?? time();
+        $plan = $this->exportPlan($start);
+        if ($plan === null) {
             return 2;
         }
-        $p = Statistics::report($from, $to);
+        if ($this->option('sealed')) {
+            if (!function_exists('sodium_crypto_box_seal')) {
+                $this->error('ext-sodium is not available; use the plain export.');
+
+                return 1;
+            }
+            if (Checkin::sealingKey() === null) {
+                $this->error('No report key is available; use the plain export.');
+
+                return 1;
+            }
+        }
+
+        return $plan['format'] === 1 ? $this->exportClosed($plan, $start) : $this->exportOpen($plan, $start);
+    }
+
+    /** The licence report of the closed days of the period (format 1). */
+    private function exportClosed(array $plan, int $now): int
+    {
+        [$from, $to] = [$plan['from'], $plan['to']];
+        $p = Statistics::report($from, $to, $now);
         if ($p['env_id'] === null) {
             $this->output->getErrorStyle()->writeln('<comment>No installation identity yet: the first rollup creates ' .
                 'it (php artisan df:stats rollup). The report has no closed days.</comment>');
@@ -542,16 +601,6 @@ class Stats extends Command
         $json = Canonical::encode($p);
         if ($this->option('sealed')) {
             $key = Checkin::sealingKey();
-            if (!function_exists('sodium_crypto_box_seal')) {
-                $this->error('ext-sodium is not available; use the plain export.');
-
-                return 1;
-            }
-            if ($key === null) {
-                $this->error('No report key is available; use the plain export.');
-
-                return 1;
-            }
             $json = json_encode(Checkin::seal($json, $key[0], $key[1]), JSON_UNESCAPED_SLASHES);
         }
         $out = $this->option('out');
@@ -563,14 +612,332 @@ class Stats extends Command
             }
             $this->info(count($p['days']) . ' closed day(s) written to ' . $out . ' (sha256 ' .
                 hash('sha256', $json) . ')');
-            if ($this->option('sealed')) {
-                $this->line(Checkin::SEND_FILE_HINT);
+        } else {
+            $this->line($json);
+        }
+        $c = Sql::connection();
+        if ($plan['month'] !== null) {
+            if (!$plan['previous']) {
+                $this->previousMonthNote($c, $now);
+            }
+            $label = $this->monthLabel($from);
+            $open = $this->unclosedDays($c, $from, $to, $now);
+            if ($open !== []) {
+                $this->say('  ' . $label . ' has ' . count($open) . ' day(s) not closed yet (' .
+                    implode(', ', array_map([$this, 'iso'], $open)) . '); the last closes at ' .
+                    $this->utc($this->closesAt($open[count($open) - 1])) . ' UTC. Export ' . $label .
+                    ' again after that for the whole month, or run php artisan df:stats export --sealed for the ' .
+                    'current figures.');
+            }
+            if ($p['days'] === []) {
+                $this->say('  ' . $label . ' has no closed days. DreamFactory cannot use this file.', 'warn');
+            }
+        } else {
+            $this->previousMonthNote($c, $now);
+        }
+        if ($out && $this->option('sealed')) {
+            $this->line(Checkin::SEND_FILE_HINT);
+        }
+
+        return 0;
+    }
+
+    /**
+     * The closed days and the open days of the period (format 2), one JSON object written as
+     * {"format":"df-stat-export","format_version":2,"generated_at":..,"period":{"from":..,"to":..},"closed":..,
+     * "open":..,"summary":..}: closed = the licence report of the closed days (as format 1, sealed with --sealed) or
+     * null, open = the interim report of the open days (sealed with --sealed, with the sha256 of its plaintext as
+     * digest) or null, summary = which days are in the file (no figures). Exit 0 whenever a file is written.
+     */
+    private function exportOpen(array $plan, int $start): int
+    {
+        [$from, $to] = [$plan['from'], $plan['to']];
+        $c = Sql::connection();
+        // a licence report or a day close due within minutes comes first: no fold, no open days
+        $yield = Interim::yieldsTo($c, null, $start);
+        if ($yield) {
+            $this->say('A licence report or day close is due within 10 minutes; export again after it.', 'warn');
+        } elseif (!Journal::mayCreate()) {
+            $this->say('As root, requests still buffered on this server are left out; run the export as the web ' .
+                'server\'s user for figures up to this minute. The open days are built from the requests already ' .
+                'stored, and their document number is reserved.', 'warn');
+        } else {
+            $this->bringUpToDate();
+        }
+        $now = self::$clock ?? time();
+        $p = Statistics::report($from, $to, $now);
+        $closed = $p['days'] === [] ? null : $p;
+        $c = Sql::connection();
+        $open = $yield ? ['doc' => null, 'reason' => 'busy', 'left_out' => 0] :
+            Interim::forExport($c, $now, $plan['open_from'], $plan['open_to']);
+        $doc = $open['doc'];
+        if ($closed === null && $doc === null) {
+            $this->previousMonthNote($c, $now);
+            if ($open['reason'] === 'no_identity' || $p['env_id'] === null) {
+                $this->error('No installation identity yet: the first rollup creates it (php artisan df:stats rollup).');
+            } else {
+                $this->error('Nothing to write: no request is recorded for ' . $plan['label'] . ' yet, and no day is ' .
+                    'open. Export again after the first requests (php artisan df:stats export --sealed ' .
+                    '--out=report.json).');
+            }
+
+            return 1;
+        }
+        $sealed = (bool)$this->option('sealed');
+        $key = $sealed ? Checkin::sealingKey() : null;
+        $closedJson = 'null';
+        if ($closed !== null) {
+            $closedJson = Canonical::encode($closed);
+            if ($sealed) {
+                $closedJson = json_encode(Checkin::seal($closedJson, $key[0], $key[1]), JSON_UNESCAPED_SLASHES);
+            }
+        }
+        $openJson = 'null';
+        if ($doc !== null) {
+            $openJson = Canonical::encode($doc);
+            if ($sealed) {
+                $openJson = json_encode(Checkin::seal($openJson, $key[0], $key[1]) +
+                    ['digest' => hash('sha256', $openJson)], JSON_UNESCAPED_SLASHES);
+            }
+        }
+        $openDays = array_map(fn($d) => ['day' => Dims::int($d['day']), 'through_hour' => Dims::int($d['through_hour'])],
+            $doc === null ? [] : $doc['days']);
+        $summary = [
+            'closed_days'   => count($p['days']),
+            'closed_from'   => $closed === null ? null : Dims::int($p['days'][0]['day']),
+            'closed_to'     => $closed === null ? null : Dims::int($p['days'][count($p['days']) - 1]['day']),
+            'open_days'     => $openDays,
+            'open_left_out' => Dims::int($open['left_out']),
+            'open_missing'  => $doc === null ? $open['reason'] : null,
+        ];
+        $json = '{"format":"' . self::EXPORT_FORMAT . '","format_version":2,"generated_at":' . $now .
+            ',"period":{"from":' . $from . ',"to":' . $to . '},"closed":' . $closedJson . ',"open":' . $openJson .
+            ',"summary":' . Canonical::encode($summary) . '}';
+        $out = $this->option('out');
+        if ($out) {
+            if (@file_put_contents($out, $json) === false) {
+                $this->error('Cannot write ' . $out);
+
+                return 1;
             }
         } else {
             $this->line($json);
         }
+        $this->say('Wrote ' . ($out ?: 'standard output') . ' (sha256 ' . hash('sha256', $json) . '): ' .
+            $plan['label'] . ' so far, as of ' . $this->utc($now) . ' UTC.', 'info');
+        $this->previousMonthNote($c, $now);
+        $this->say($closed === null ? '  Closed days: none yet.' : '  Closed days: ' . $summary['closed_days'] . ' (' .
+            $this->iso($summary['closed_from']) . ' to ' . $this->iso($summary['closed_to']) . ').');
+        if ($doc !== null) {
+            $today = Sql::day($now);
+            $list = array_map(fn($d) => $this->iso($d['day']) . ($d['day'] >= $today ?
+                    ' (requests up to ' . gmdate('H:i', $now) . ' UTC, the time of this export)' :
+                    ' (whole day, not closed yet)'), $openDays);
+            $this->say('  Open days, provisional (never used for licences): ' . implode(', ', $list));
+            if (min(array_column($openDays, 'day')) < $from) {
+                $this->say('  Open days may be in the previous month.');
+            }
+            $oldest = $openDays[count($openDays) - 1]['day'];
+            $this->say('  Each open day closes 48 hours after it ends: the next one, ' . $this->iso($oldest) .
+                ', closes at ' . $this->utc($this->closesAt($oldest)) . ' UTC.');
+            if ($open['left_out'] > 0) {
+                $this->say('  ' . $open['left_out'] . ' more open day(s) could not go in this file; their day close ' .
+                    'is waiting (' . (string)($doc['coverage']['close'] ?? '') . '). See php artisan df:stats status.',
+                    'warn');
+            }
+        } else {
+            $why = [
+                'busy'         => 'another rollup was running or a licence report is due; run the export again in 10 ' .
+                    'minutes',
+                'too_large'    => 'too many request groups for one document',
+                'no_signing'   => 'ext-sodium or the install key is not available',
+                'error'        => 'an error occurred (' . ($open['error'] ?? '') . ')',
+                'no_open_days' => 'no request is stored after the last closed day',
+                'no_identity'  => 'no installation identity yet (the first rollup creates it)',
+            ][$open['reason']] ?? (string)$open['reason'];
+            $this->say('  No open days in this file: ' . $why . '.', 'warn');
+        }
+        if ($sealed) {
+            $this->say(Checkin::SEND_FILE_HINT);
+            if ($doc !== null) {
+                $this->say('The open days are used if DreamFactory receives this file within 26 hours; after that, ' .
+                    'export again.');
+            }
+        } else {
+            $this->say('This is the plain form, for reading and php artisan df:stats verify --file=' . ($out ?: '<file>') .
+                '. For DreamFactory, add --sealed.');
+        }
+        $this->say('For a closed month use --month=YYYY-MM.');
 
         return 0;
+    }
+
+    /**
+     * Stores what this node has buffered and folds the staged rows (no day close, no report), so the open days are
+     * current to the minute. The fold holds the rollup lease for at most 20 seconds. A failure is a warning only.
+     */
+    private function bringUpToDate(): void
+    {
+        try {
+            Flusher::run(Budget::unlimited(), ['force' => true, 'ignore_backoff' => true, 'lock_required' => false,
+                'lock_wait' => 10]);
+            $rep = Rollup::maybeRun(new Budget(self::EXPORT_FOLD_MS), ['force' => true, 'fold_only' => true,
+                'lock_required' => false, 'lock_wait' => 10, 'no_send' => true, 'now' => self::$clock ?? time()]);
+            if ($rep === null || ($rep['stopped'] ?? null) !== null) {
+                $this->say('The latest requests could not be added now (another rollup is running or the database ' .
+                    'is paused); the open days are as of the last rollup.', 'warn');
+            }
+        } catch (\Throwable $e) {
+            $this->say('The latest requests could not be added now (' . $this->short($e) . '); the open days are as ' .
+                'of the last rollup.', 'warn');
+        }
+    }
+
+    /**
+     * The period of an export: ['from', 'to', 'format' => 1|2, 'month' => 'YYYY-MM'|null, 'previous' => bool (the
+     * month before the current one), 'label', 'open_from', 'open_to' (the range of the open days, null: any)]; null
+     * after an error message (exit 2).
+     */
+    private function exportPlan(int $now): ?array
+    {
+        $current = (int)gmdate('Ym', $now);
+        if ($this->option('from') || $this->option('to')) {
+            [$from, $to] = $this->range(0);
+            if (Sql::dayStart($to) - Sql::dayStart($from) > 400 * 86400) {
+                $this->error('At most 400 days.');
+
+                return null;
+            }
+            // open days are written only when the range holds one with stored rows
+            $c = Sql::connection();
+            $last = Dims::int($c->table('stat_chain')->max('day'));
+            $open = false;
+            foreach (['stat_hour', 'stat_bucket'] as $t) {
+                $open = $open || $c->table($t)->where('day', '>', max($last, Sql::day(Sql::dayStart($from) - 86400)))
+                        ->where('day', '<=', $to)->exists();
+            }
+
+            return ['from' => $from, 'to' => $to, 'format' => $open ? 2 : 1, 'month' => null, 'previous' => false,
+                'label' => $this->iso($from) . ' to ' . $this->iso($to), 'open_from' => $from, 'open_to' => $to];
+        }
+        $month = (string)($this->option('month') ?? gmdate('Y-m', $now));
+        if (!preg_match('/^(\d{4})-(\d{2})$/', $month, $m) || (int)$m[2] < 1 || (int)$m[2] > 12) {
+            $this->error('Use --month=YYYY-MM.');
+
+            return null;
+        }
+        $ym = (int)($m[1] . $m[2]);
+        if ($ym > $current) {
+            $this->error('Use a month up to the current one.');
+
+            return null;
+        }
+        $last = (int)gmdate('t', gmmktime(0, 0, 0, (int)$m[2], 1, (int)$m[1]));
+
+        return ['from' => $ym * 100 + 1, 'to' => $ym * 100 + $last, 'format' => $ym === $current ? 2 : 1,
+            'month' => $month, 'previous' => $ym === (int)gmdate('Ym', $this->monthStart($now) - 86400),
+            'label' => $this->monthLabel($ym * 100 + 1), 'open_from' => null, 'open_to' => null];
+    }
+
+    /**
+     * The note on the month before the one of $now: closed days DreamFactory has not acknowledged (to export too),
+     * else days not closed yet. Null when there is nothing to say.
+     */
+    protected function previousMonthText(\Illuminate\Database\Connection $c, int $now): ?string
+    {
+        $prev = $this->monthStart($now) - 86400;
+        $from = (int)gmdate('Ym01', $prev);
+        $to = (int)gmdate('Ymd', $prev);
+        $label = $this->monthLabel($from);
+        $ack = Dims::int(Report::ack($c)['ack_day'] ?? 0);
+        $n = Dims::int($c->table('stat_chain')->whereBetween('day', [max($from, $ack + 1), $to])->count());
+        if ($n > 0) {
+            return $label . ' has ' . $n . ' closed day(s) DreamFactory has not acknowledged yet. Export them too: ' .
+                'php artisan df:stats export --month=' . gmdate('Y-m', $prev) . ' --sealed --out=<file>';
+        }
+        $open = $this->unclosedDays($c, $from, $to, $now);
+        if ($open !== []) {
+            return $label . ' has ' . count($open) . ' day(s) not closed yet; the last closes at ' .
+                $this->utc($this->closesAt($open[count($open) - 1])) . ' UTC.';
+        }
+
+        return null;
+    }
+
+    private function previousMonthNote(\Illuminate\Database\Connection $c, int $now): void
+    {
+        try {
+            $text = $this->previousMonthText($c, $now);
+        } catch (\Throwable $e) {
+            $text = null;
+        }
+        if ($text !== null) {
+            $this->say($text, 'warn');
+        }
+    }
+
+    /** The days of [$from, $to] from the first recorded day on, up to today, that have not closed yet. */
+    private function unclosedDays(\Illuminate\Database\Connection $c, int $from, int $to, int $now): array
+    {
+        $first = Dims::int(Sql::state($c, 'first_day'));
+        if ($first <= 0) {
+            return [];
+        }
+        $last = Dims::int($c->table('stat_chain')->max('day'));
+        $out = [];
+        for ($d = max($from, $first); $d <= min($to, Sql::day($now)); $d = Sql::nextDay($d)) {
+            if ($d > $last) {
+                $out[] = $d;
+            }
+        }
+
+        return $out;
+    }
+
+    /** Start of the UTC month of $t. */
+    private function monthStart(int $t): int
+    {
+        return gmmktime(0, 0, 0, (int)gmdate('n', $t), 1, (int)gmdate('Y', $t));
+    }
+
+    /** When day $day may close (the start of the day after it, plus DayCloser::CLOSE_AFTER). */
+    private function closesAt(int $day): int
+    {
+        return Sql::dayStart($day) + 86400 + DayCloser::CLOSE_AFTER;
+    }
+
+    private function monthLabel(int $day): string
+    {
+        return gmdate('F Y', Sql::dayStart($day));
+    }
+
+    private function iso(int $day): string
+    {
+        return gmdate('Y-m-d', Sql::dayStart($day));
+    }
+
+    private function utc(int $t): string
+    {
+        return gmdate('Y-m-d H:i', $t);
+    }
+
+    /**
+     * A message of an export: on standard output when the file goes to --out, else on standard error (standard output
+     * carries the file).
+     */
+    private function say(string $text, string $style = 'line'): void
+    {
+        if ($this->option('out')) {
+            match ($style) {
+                'info'  => $this->info($text),
+                'warn'  => $this->warn($text),
+                default => $this->line($text),
+            };
+
+            return;
+        }
+        $tag = ['info' => 'info', 'warn' => 'comment'][$style] ?? null;
+        $this->output->getErrorStyle()->writeln($tag === null ? $text : '<' . $tag . '>' . $text . '</' . $tag . '>');
     }
 
     protected function doAttest(): int
@@ -634,11 +1001,16 @@ class Stats extends Command
     protected function doVerify(): int
     {
         if ($this->option('file')) {
-            $p = json_decode((string)@file_get_contents((string)$this->option('file')), true);
+            // a file saved by an editor may start with a byte order mark
+            $raw = ltrim(preg_replace('/^\xEF\xBB\xBF/', '', (string)@file_get_contents((string)$this->option('file'))));
+            $p = json_decode($raw, true);
             if (!is_array($p)) {
                 $this->error('Not a JSON file.');
 
                 return 1;
+            }
+            if (($p['format'] ?? null) === self::EXPORT_FORMAT) {
+                return $this->verifyExport($p);
             }
             if (isset($p['ct'])) {
                 $this->error('A sealed file can only be opened by its recipient; verify the plain export.');
@@ -675,6 +1047,51 @@ class Stats extends Command
         }
 
         return $r['status'] === 'ok' ? 0 : 1;
+    }
+
+    /** verify --file of an export with open days (format 2): the closed days as before, and the open days. */
+    private function verifyExport(array $p): int
+    {
+        if (($p['format_version'] ?? null) !== 2) {
+            $this->error('This export format version is not supported (unsupported_format).');
+
+            return 1;
+        }
+        $closed = $p['closed'] ?? null;
+        $open = $p['open'] ?? null;
+        if ((is_array($closed) && isset($closed['ct'])) || (is_array($open) && isset($open['ct']))) {
+            $this->error('A sealed file can only be opened by its recipient; verify the plain export.');
+
+            return 1;
+        }
+        if (!is_array($closed) && !is_array($open)) {
+            $this->error('The file has neither closed nor open days.');
+
+            return 1;
+        }
+        $r = is_array($closed) ? Verifier::verifyPayload($closed) : null;
+        $o = is_array($open) ? Verifier::verifyInterim($open) : null;
+        $problems = array_merge($r['problems'] ?? [], $o['problems'] ?? []);
+        if ($r !== null && $o !== null && (($closed['env_id'] ?? null) !== ($open['env_id'] ?? null) ||
+                ($closed['install_pk'] ?? null) !== ($open['install_pk'] ?? null))) {
+            $problems[] = ['day' => 0, 'code' => 'open_identity_mismatch'];
+        }
+        $status = $problems === [] ? 'ok' : 'mismatch';
+        if ($this->option('json')) {
+            $this->line(json_encode(['status' => $status, 'closed' => $r, 'open' => $o, 'problems' => $problems],
+                JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+        } else {
+            $this->line(strtoupper($status) . ': ' . ($r === null ? 'no closed days' : $r['days'] . ' day(s)' .
+                    (!empty($r['head']) ? ', head ' . substr((string)$r['head'], 0, 16) : '') .
+                    (isset($r['signature']) ? ', signature ' . $r['signature'] : '') .
+                    (($r['key_change'] ?? 'absent') !== 'absent' ? ', key change ' . $r['key_change'] : '')) .
+                '; ' . ($o === null ? 'no open days' : 'open days ' . $o['days'] . ', signature ' . $o['signature']));
+            foreach ($problems as $q) {
+                $this->line('  problem ' . $q['day'] . ' ' . $q['code']);
+            }
+        }
+
+        return $status === 'ok' ? 0 : 1;
     }
 
     protected function doRebuild(): int
@@ -817,31 +1234,6 @@ class Stats extends Command
         $from = $this->option('from') ? $this->day((string)$this->option('from')) : Sql::day(time() - $days * 86400);
 
         return [min($from, $to), max($from, $to)];
-    }
-
-    /** [from, to] of an export: --month, or --from/--to (span <= 400 days); default the previous month. */
-    private function period(): array
-    {
-        if ($this->option('from') || $this->option('to')) {
-            [$from, $to] = $this->range(0);
-            if (Sql::dayStart($to) - Sql::dayStart($from) > 400 * 86400) {
-                $this->error('At most 400 days.');
-
-                return [null, null];
-            }
-
-            return [$from, $to];
-        }
-        $month = (string)($this->option('month') ?? gmdate('Y-m', strtotime(gmdate('Y-m-01')) - 86400));
-        if (!preg_match('/^(\d{4})-(\d{2})$/', $month, $m)) {
-            $this->error('Use --month=YYYY-MM.');
-
-            return [null, null];
-        }
-        $ym = (int)($m[1] . $m[2]);
-        $last = (int)gmdate('t', gmmktime(0, 0, 0, (int)$m[2], 1, (int)$m[1]));
-
-        return [$ym * 100 + 1, $ym * 100 + $last];
     }
 
     private function day(string $v): int

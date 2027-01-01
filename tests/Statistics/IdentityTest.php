@@ -129,10 +129,18 @@ class IdentityTest extends StatsClosedTestCase
         $code = Artisan::call('df:stats', ['action' => 'attest', '--month' => gmdate('Y-m', $now), '--partial' => true]);
         $this->assertSame(1, $code);
         $this->assertStringContainsString('No installation identity yet', Artisan::output());
+        // a past month: the closed days as before, without an identity
         $file = $this->dir . '/export.json';
-        $code = Artisan::call('df:stats', ['action' => 'export', '--month' => gmdate('Y-m', $now), '--out' => $file]);
+        $prev = gmdate('Y-m', gmmktime(0, 0, 0, (int)gmdate('n', $now), 1, (int)gmdate('Y', $now)) - 86400);
+        $code = Artisan::call('df:stats', ['action' => 'export', '--month' => $prev, '--out' => $file]);
         $this->assertSame(0, $code);
         $this->assertNull(json_decode(file_get_contents($file), true)['env_id']);
+        // the current month: nothing closed and nothing open, so no file
+        $current = $this->dir . '/current.json';
+        $code = Artisan::call('df:stats', ['action' => 'export', '--out' => $current]);
+        $this->assertSame(1, $code);
+        $this->assertFileDoesNotExist($current);
+        $this->assertMatchesRegularExpression('/No installation identity yet|Nothing to write/', Artisan::output());
     }
 
     public function testNewEnvRotatesTheSaltOnlyBeforeTheFirstClose()

@@ -229,6 +229,14 @@ class StatsCommandTest extends StatsClosedTestCase
         [$code, $out] = $this->stats('export', ['--month' => $month, '--out' => $file]);
         $this->assertSame(0, $code, $out);
         $p = json_decode(file_get_contents($file), true);
+        if ($month === gmdate('Y-m')) {
+            // the current month: the closed days are the closed part of the file, the open days come with it
+            $this->assertSame(Stats::EXPORT_FORMAT, $p['format']);
+            $this->assertStringContainsString('so far, as of', $out);
+            $p = $p['closed'];
+        } else {
+            $this->assertArrayNotHasKey('format', $p);
+        }
         $q = Statistics::report(intdiv($day, 100) * 100 + 1, intdiv($day, 100) * 100 +
             (int)gmdate('t', Sql::dayStart($day)));
         unset($p['generated_at'], $p['signature'], $q['generated_at'], $q['signature']);
@@ -338,6 +346,30 @@ class StatsCommandTest extends StatsClosedTestCase
         $this->assertSame(1, $code);
         $this->assertStringContainsString('does not verify', $out);
         $this->assertNull(Sql::state($this->c, 'ack:last'));
+    }
+
+    public function testExportHelpAndOptions()
+    {
+        $help = Artisan::all()['df:stats']->getHelp();
+        $this->assertStringContainsString('The current month so far, current to the minute', $help);
+        $this->assertStringContainsString('--month=YYYY-MM --sealed', $help);
+        $this->assertStringContainsString('default the current month so far',
+            Artisan::all()['df:stats']->getDefinition()->getOption('month')->getDescription());
+        [$code, $out] = $this->stats('export', ['--month' => 'May']);
+        $this->assertSame(2, $code);
+        $this->assertStringContainsString('Use --month=YYYY-MM.', $out);
+        [$code, $out] = $this->stats('export', ['--from' => '2026-01-01', '--to' => '2027-03-01']);
+        $this->assertSame(2, $code);
+        $this->assertStringContainsString('At most 400 days.', $out);
+    }
+
+    public function testVerifyOfAnUnknownExportVersion()
+    {
+        $file = $this->dir . '/v3.json';
+        file_put_contents($file, "\xEF\xBB\xBF\n" . '{"format":"df-stat-export","format_version":3,"closed":null,"open":null}');
+        [$code, $out] = $this->stats('verify', ['--file' => $file]);
+        $this->assertSame(1, $code);
+        $this->assertStringContainsString('unsupported_format', $out);
     }
 
     public function testRebuild()

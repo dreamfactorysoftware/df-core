@@ -248,6 +248,64 @@ final class Verifier
     }
 
     /**
+     * Verifies the open days of an export (an interim report, plaintext form): its form (payload, version, identity,
+     * seq, one to Interim::MAX_DAYS days with their totals) and its signature with the install key it names.
+     * Returns ['status' => 'ok'|'mismatch', 'days' => int, 'signature' => 'ok'|'invalid'|'absent'|
+     * 'sodium_unavailable', 'problems' => [...]].
+     */
+    public static function verifyInterim(array $p): array
+    {
+        $problems = [];
+        if (($p['payload'] ?? null) !== Interim::PAYLOAD || ($p['payload_version'] ?? null) !== 1) {
+            return ['status' => 'mismatch', 'days' => 0, 'signature' => 'absent',
+                'problems' => [['day' => 0, 'code' => 'not_an_interim_report']]];
+        }
+        $isInt = fn($v) => is_int($v);
+        $form = is_string($p['env_id'] ?? null) && $p['env_id'] !== '' && is_string($p['install_pk'] ?? null) &&
+            $isInt($p['generated_at'] ?? null) && $isInt($p['seq'] ?? null) && $p['seq'] >= 1 &&
+            is_array($p['product'] ?? null) && is_array($p['basis'] ?? null) && is_array($p['coverage'] ?? null) &&
+            is_array($p['days'] ?? null) && array_is_list($p['days']) && count($p['days']) >= 1 &&
+            count($p['days']) <= Interim::MAX_DAYS;
+        foreach ($form ? $p['days'] : [] as $d) {
+            $ok = is_array($d) && $isInt($d['day'] ?? null) && $isInt($d['through_hour'] ?? null) &&
+                $d['through_hour'] >= 0 && $d['through_hour'] <= 23 && is_array($d['totals'] ?? null) &&
+                is_array($d['nodes'] ?? null) && $isInt($d['nodes_seen'] ?? null);
+            foreach ($ok ? Interim::TOTALS : [] as $k) {
+                $ok = $ok && $isInt($d['totals'][$k] ?? null) && $d['totals'][$k] >= 0;
+            }
+            if (!$ok) {
+                $problems[] = ['day' => is_array($d) ? Dims::int($d['day'] ?? 0) : 0, 'code' => 'open_day_form'];
+            }
+        }
+        if (!$form) {
+            $problems[] = ['day' => 0, 'code' => 'open_form'];
+        }
+        $sig = 'absent';
+        if (isset($p['signature']) && is_string($p['signature']) && $p['signature'] !== '') {
+            if (!function_exists('sodium_crypto_sign_verify_detached')) {
+                $sig = 'sodium_unavailable';
+            } else {
+                $pk = base64_decode((string)($p['install_pk'] ?? ''), true);
+                $s = base64_decode($p['signature'], true);
+                $ok = $pk !== false && $s !== false && strlen($pk) === SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES &&
+                    strlen($s) === SODIUM_CRYPTO_SIGN_BYTES &&
+                    sodium_crypto_sign_verify_detached($s, Report::signedMessage($p), $pk);
+                $sig = $ok ? 'ok' : 'invalid';
+            }
+        }
+        if ($sig === 'invalid' || $sig === 'absent') {
+            $problems[] = ['day' => 0, 'code' => 'open_signature_' . $sig];
+        }
+
+        return [
+            'status'    => $problems === [] ? 'ok' : 'mismatch',
+            'days'      => is_array($p['days'] ?? null) ? count($p['days']) : 0,
+            'signature' => $sig,
+            'problems'  => $problems,
+        ];
+    }
+
+    /**
      * The report's key change statement (Keys::rekey()): 'ok' when it hands over from parent_pk to the report's
      * install_pk for its env_id and the signature verifies, 'invalid' otherwise, 'sodium_unavailable' without
      * ext-sodium. Whether parent_pk is a key the receiving side knows is for that side to decide.

@@ -224,6 +224,20 @@ class ExportOpenDaysTest extends InterimTestCase
         $this->assertSame(2, $this->export($t, ['--month' => '2026-13'])[0]);
     }
 
+    public function testRequestsOfTheCurrentMinuteAreInTheFile()
+    {
+        // a request of this minute is still in the segment being written: the export stores it before it reads
+        $t = time();
+        Sql::setState($this->c, 'first_day', (string)Sql::day($t));
+        $this->holdDaily($t);
+        $this->segment($t, $this->line(['ts' => $t]));
+        [$code, $out, $json] = $this->export($t);
+        $this->assertSame(0, $code, $out);
+        $f = json_decode($json, true);
+        $this->assertSame([Sql::day($t)], array_column($f['open']['days'], 'day'));
+        $this->assertSame(1, $f['open']['days'][0]['totals']['requests']);
+    }
+
     public function testNothingToWrite()
     {
         $t = Sql::dayStart(self::D3) + 12 * 3600;

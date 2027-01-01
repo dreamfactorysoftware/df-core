@@ -779,8 +779,10 @@ TEXT;
     private function bringUpToDate(): void
     {
         try {
-            Flusher::run(Budget::unlimited(), ['force' => true, 'ignore_backoff' => true, 'lock_required' => false,
-                'lock_wait' => 10]);
+            // 'current': the requests of this minute, still in the segment being written, go in too (as an
+            // administrator's read of the statistics does), so the file holds every request up to the export
+            Flusher::run(Budget::unlimited(), ['force' => true, 'current' => true, 'ignore_backoff' => true,
+                'lock_required' => false, 'lock_wait' => 10]);
             $rep = Rollup::maybeRun(new Budget(self::EXPORT_FOLD_MS), ['force' => true, 'fold_only' => true,
                 'lock_required' => false, 'lock_wait' => 10, 'no_send' => true, 'now' => self::$clock ?? time()]);
             if ($rep === null || ($rep['stopped'] ?? null) !== null) {

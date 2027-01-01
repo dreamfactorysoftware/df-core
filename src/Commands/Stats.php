@@ -642,6 +642,20 @@ TEXT;
         return 0;
     }
 
+    /** Why an export holds no open days (Interim::forExport()'s reason). */
+    private function openMissingText(array $open): string
+    {
+        return [
+            'busy'         => 'another rollup was running or a licence report is due; run the export again in 10 ' .
+                'minutes',
+            'too_large'    => 'too many request groups for one document',
+            'no_signing'   => 'ext-sodium or the install key is not available',
+            'error'        => 'an error occurred (' . ($open['error'] ?? '') . ')',
+            'no_open_days' => 'no request is stored after the last closed day',
+            'no_identity'  => 'no installation identity yet (the first rollup creates it)',
+        ][$open['reason']] ?? (string)$open['reason'];
+    }
+
     /**
      * The closed days and the open days of the period (format 2), one JSON object written as
      * {"format":"df-stat-export","format_version":2,"generated_at":..,"period":{"from":..,"to":..},"closed":..,
@@ -675,6 +689,11 @@ TEXT;
             $this->previousMonthNote($c, $now);
             if ($open['reason'] === 'no_identity' || $p['env_id'] === null) {
                 $this->error('No installation identity yet: the first rollup creates it (php artisan df:stats rollup).');
+            } elseif ($open['reason'] !== 'no_open_days') {
+                // open days exist but could not go in the file (a licence report due, another rollup, ...): say so,
+                // not that nothing is recorded
+                $this->error('Nothing was written: ' . $plan['label'] . ' has no closed days yet, and its open days ' .
+                    'could not go in the file: ' . $this->openMissingText($open) . '.');
             } else {
                 $this->error('Nothing to write: no request is recorded for ' . $plan['label'] . ' yet, and no day is ' .
                     'open. Export again after the first requests (php artisan df:stats export --sealed ' .
@@ -746,16 +765,7 @@ TEXT;
                     'warn');
             }
         } else {
-            $why = [
-                'busy'         => 'another rollup was running or a licence report is due; run the export again in 10 ' .
-                    'minutes',
-                'too_large'    => 'too many request groups for one document',
-                'no_signing'   => 'ext-sodium or the install key is not available',
-                'error'        => 'an error occurred (' . ($open['error'] ?? '') . ')',
-                'no_open_days' => 'no request is stored after the last closed day',
-                'no_identity'  => 'no installation identity yet (the first rollup creates it)',
-            ][$open['reason']] ?? (string)$open['reason'];
-            $this->say('  No open days in this file: ' . $why . '.', 'warn');
+            $this->say('  No open days in this file: ' . $this->openMissingText($open) . '.', 'warn');
         }
         if ($sealed) {
             $this->say(Checkin::SEND_FILE_HINT);

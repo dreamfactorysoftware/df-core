@@ -238,6 +238,22 @@ class ExportOpenDaysTest extends InterimTestCase
         $this->assertSame(1, $f['open']['days'][0]['totals']['requests']);
     }
 
+    public function testADayCloseDueSoonWithNoClosedDaysSaysWhyNothingWasWritten()
+    {
+        // open days exist but the first day close is due within 10 minutes: no file, and the message says so
+        $this->openDays();
+        $close = Sql::dayStart(self::D1) + 86400 + 2 * 86400;
+        $this->holdDaily($close);
+        [$code, $out, $json] = $this->export($close - 60);
+        $this->assertSame(1, $code, $out);
+        $this->assertNull($json);
+        $this->assertStringContainsString('A licence report or day close is due within 10 minutes; export again after it.', $out);
+        $this->assertStringContainsString('Nothing was written: December 2026 has no closed days yet, and its open ' .
+            'days could not go in the file: another rollup was running or a licence report is due; run the export ' .
+            'again in 10 minutes.', $out);
+        $this->assertStringNotContainsString('no request is recorded', $out);
+    }
+
     public function testNothingToWrite()
     {
         $t = Sql::dayStart(self::D3) + 12 * 3600;

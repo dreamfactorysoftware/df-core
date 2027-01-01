@@ -37,9 +37,9 @@ final class Checkin
     public const URL = 'https://updates.dreamfactory.com/stat-report/v1';
 
     /** What an administrator does when this server cannot reach URL (status, df:stats checkin, the log). */
-    public const OFFLINE_HINT = 'Without internet access, write last month\'s report with php artisan df:stats export ' .
-        '--sealed --out=<file> (add --month=YYYY-MM for another month) and send the file to DreamFactory ' .
-        '(support@dreamfactory.com or your DreamFactory contact).';
+    public const OFFLINE_HINT = 'Without internet access, write this month\'s report so far with php artisan df:stats ' .
+        'export --sealed --out=<file> and send the file to DreamFactory (support@dreamfactory.com or your DreamFactory ' .
+        'contact). At the start of a month, also export the previous month with --month=YYYY-MM.';
 
     /** Printed after df:stats export --sealed has written a file. */
     public const SEND_FILE_HINT = 'Send this file to DreamFactory (support@dreamfactory.com or your DreamFactory ' .

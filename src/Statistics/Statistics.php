@@ -127,10 +127,13 @@ final class Statistics
         });
     }
 
-    /** The report document for closed days in [$from, $to] (identical to df:stats export). */
-    public static function report(int $from, int $to): array
+    /**
+     * The report document for closed days in [$from, $to] (identical to df:stats export of a closed month, and to the
+     * closed part of an export with open days), generated at $now (default: now).
+     */
+    public static function report(int $from, int $to, ?int $now = null): array
     {
-        return self::with(fn() => Report::payload(Sql::connection(), $from, $to));
+        return self::with(fn() => Report::payload(Sql::connection(), $from, $to, $now));
     }
 
     /** Verification result, journal status, report submission state and attestation lines. */

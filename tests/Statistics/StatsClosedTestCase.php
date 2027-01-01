@@ -43,6 +43,7 @@ abstract class StatsClosedTestCase extends StatsDbTestCase
         Journal::reset();
         Checkin::reset();
         Snapshot::reset();
+        \DreamFactory\Core\Commands\Stats::$clock = null;
     }
 
     /** Stages a mix of requests for $day (see the view assertions in ReportTest). */

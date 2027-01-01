@@ -48,6 +48,8 @@ final class Interim
     public const BUDGET_START = 15.0;
     /** Seconds before a licence report or a day close during which no interim report starts. */
     public const YIELD = 600;
+    /** An export also gives way to a licence report or day close overdue by at most this (two scheduler cycles). */
+    public const EXPORT_OVERDUE = 600;
     /** Seconds a run with a time limit needs left to start, and keeps after the request. */
     public const START_LEFT = 1.5;
     public const END_RESERVE = 0.6;
@@ -55,8 +57,19 @@ final class Interim
     public const PREPARED_TTL = 900;
     public const BACKOFF_MIN = 3600;
     public const BACKOFF_MAX = 86400;
-    /** Seconds to wait after an answer that says the receiving side does not take interim reports. */
+    /**
+     * Seconds to wait after the first answer that says the receiving side does not take interim reports; each such
+     * answer in a row doubles the wait, up to UNSUPPORTED_WAIT (2, 4, 8, 16, then 24 hours). Such answers come from
+     * the address that also takes the licence reports, so the tries stay few: at most four in the first day.
+     */
+    public const UNSUPPORTED_FIRST = 7200;
+    /** Longest wait after answers that say the receiving side does not take interim reports. */
     public const UNSUPPORTED_WAIT = 86400;
+    /** Seconds the open days of an export may take to total (see forExport()). */
+    public const EXPORT_BUILD = 50;
+    /** Seconds an export waits for the rollup lease to number its document, trying every EXPORT_RETRY seconds. */
+    public const EXPORT_LEASE_WAIT = 20;
+    public const EXPORT_RETRY = 2;
     public const TIMEOUT = 10;
     public const CONNECT = 5;
     /** Days the sent copies are kept. */
@@ -85,6 +98,8 @@ final class Interim
     public static int $groupCap = self::GROUP_CAP;
     public static int $limitedRows = self::LIMITED_ROWS;
     public static ?\Closure $beforeTotals = null;
+    /** Test hook: seconds an export waits for the lease (null: EXPORT_LEASE_WAIT). */
+    public static ?float $exportLeaseWait = null;
 
     public static function state(Connection $c): array
     {
@@ -142,9 +157,12 @@ final class Interim
             return false;
         }
         $st = self::state($c);
+        $slot = self::slot($env, self::every($st), $now);
 
-        if (Dims::int($st['backoff_until'] ?? 0) > $now ||
-            Dims::int($st['slot'] ?? 0) >= self::slot($env, self::every($st), $now)) {
+        // empty_slot: a run of this slot found no stored rows of an open day; ordinary rollups check again (the first
+        // one with rows sends), but the scheduled run forces none for it
+        if (Dims::int($st['backoff_until'] ?? 0) > $now || Dims::int($st['slot'] ?? 0) >= $slot ||
+            Dims::int($st['empty_slot'] ?? 0) >= $slot) {
             return false;
         }
         // a blocked network holds it back as in maybeSend(): no rollup every tick just for a skip
@@ -229,10 +247,8 @@ final class Interim
                     return $skip('network');
                 }
                 // give way to a licence report or a day close that is about to be due (never to an overdue one)
-                foreach ([Checkin::dueAt($c, $daily, $now), self::nextCloseAt($c)] as $t) {
-                    if ($t !== null && $t > $now && $t <= $now + self::YIELD) {
-                        return $skip('yield');
-                    }
+                if (self::yieldsTo($c, $daily, $now)) {
+                    return $skip('yield');
                 }
                 if ($limited) {
                     if (Checkin::schedulerRuns($c, $now) &&
@@ -321,7 +337,16 @@ final class Interim
                     return $skip('too_many_rows');
                 }
                 if ($built['doc'] === null && !$force) {
-                    self::save($lease, ['slot' => $slot, 'last_check_at' => $now] + $st, $now);
+                    if ($built['reason'] === 'no_open_days') {
+                        // nothing stored yet: the slot stays due, so the first run that finds rows sends them (no
+                        // wait for the next slot); empty_slot is written once a slot, and only keeps the scheduled
+                        // run from forcing rollups for it (see slotDue())
+                        if (Dims::int($st['empty_slot'] ?? 0) !== $slot) {
+                            self::save($lease, ['empty_slot' => $slot] + $st, $now);
+                        }
+                    } else {
+                        self::save($lease, ['slot' => $slot, 'last_check_at' => $now] + $st, $now);
+                    }
 
                     return $skip($built['reason']);
                 }
@@ -432,6 +457,7 @@ final class Interim
             'hashes'        => (array)($prepared['hashes'] ?? []),
             'rtt_ms'        => $prev > 0 ? (int)round(0.7 * $prev + 0.3 * $rtt) : $rtt,
             'fails'         => 0,
+            'unsupported_fails' => 0,
             'backoff_until' => 0,
             'last_error'    => null,
             'no_time_tries' => 0,
@@ -451,12 +477,18 @@ final class Interim
         return ['sent' => true, 'seq' => $seq, 'status' => $ack['status'], 'sha256' => $digest];
     }
 
-    /** A failed request: backs off (UNSUPPORTED_WAIT, or BACKOFF_MIN doubling up to BACKOFF_MAX). */
+    /**
+     * A failed request: backs off (after a "not supported" answer UNSUPPORTED_FIRST doubling up to UNSUPPORTED_WAIT,
+     * else BACKOFF_MIN doubling up to BACKOFF_MAX; see unsupportedWait()).
+     */
     private static function failed(Lease $lease, array $st, string $reason, int $now, bool $unsupported): array
     {
         $fails = Dims::int($st['fails'] ?? 0) + 1;
         $st['fails'] = $fails;
-        $st['backoff_until'] = $now + ($unsupported ? self::UNSUPPORTED_WAIT :
+        if ($unsupported) {
+            $st['unsupported_fails'] = Dims::int($st['unsupported_fails'] ?? 0) + 1;
+        }
+        $st['backoff_until'] = $now + ($unsupported ? self::unsupportedWait($st['unsupported_fails']) :
                 min(self::BACKOFF_MAX, self::BACKOFF_MIN * (2 ** min(10, $fails - 1))));
         $st['last_error'] = $reason;
         $st['last_error_at'] = $now;
@@ -469,6 +501,12 @@ final class Interim
             'Z. The licence report is not affected.', $now);
 
         return ['sent' => false, 'reason' => $reason];
+    }
+
+    /** Seconds to wait after the $n-th "not supported" answer in a row: 2, 4, 8, 16, then 24 hours. */
+    public static function unsupportedWait(int $n): int
+    {
+        return min(self::UNSUPPORTED_WAIT, self::UNSUPPORTED_FIRST * (2 ** min(10, max(1, $n) - 1)));
     }
 
     /**
@@ -507,8 +545,42 @@ final class Interim
         }
     }
 
+    /**
+     * True when a licence report or a day close is due within YIELD seconds (never for an overdue one): interim work
+     * then gives way. $daily: Checkin::state(), read when null.
+     */
+    public static function yieldsTo(Connection $c, ?array $daily, int $now): bool
+    {
+        $daily ??= Checkin::state($c);
+        foreach ([Checkin::dueAt($c, $daily, $now), self::nextCloseAt($c)] as $t) {
+            if ($t !== null && $t > $now && $t <= $now + self::YIELD) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * True when a licence report or a day close was due at most EXPORT_OVERDUE seconds ago and has not run yet (a
+     * report pending and not in backoff, or a day that may close and is not closed): the next scheduled run does it,
+     * so an export gives way to it too. Longer overdue (no scheduler, no network) does not hold an export back.
+     * $daily: Checkin::state(), read when null.
+     */
+    public static function overdue(Connection $c, ?array $daily, int $now): bool
+    {
+        $daily ??= Checkin::state($c);
+        foreach ([Checkin::dueAt($c, $daily, $now), self::nextCloseAt($c)] as $t) {
+            if ($t !== null && $t <= $now && $t >= $now - self::EXPORT_OVERDUE) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /** When the next day may close (DayCloser::CLOSE_AFTER after the end of the day after the last closed one). */
-    private static function nextCloseAt(Connection $c): ?int
+    public static function nextCloseAt(Connection $c): ?int
     {
         $last = Dims::int($c->table('stat_chain')->max('day'));
         $day = $last > 0 ? Sql::nextDay($last) : Dims::int(Sql::state($c, 'first_day'));
@@ -530,10 +602,45 @@ final class Interim
                                  ?int $rowLimit = null): array
     {
         $st ??= self::state($c);
+        $b = self::days($c, $now, $rowLimit);
+        if ($b['days'] === null) {
+            return ['doc' => null, 'reason' => $b['reason'], 'hashes' => []];
+        }
+        $acked = (array)($st['hashes'] ?? []);
+        $changed = $force;
+        foreach ($b['hashes'] as $day => $h) {
+            if (($acked[$day] ?? null) !== $h) {
+                $changed = true;
+            }
+        }
+        if (!$changed) {
+            return ['doc' => null, 'reason' => 'unchanged', 'hashes' => $b['hashes']];
+        }
+        $doc = self::document($c, $now, $st, $b['days'], $b['last_closed'], $b['name_key'], $b['hours_omitted']);
+        if (strlen(Canonical::encode($doc)) > self::MAX_PLAIN) {
+            throw new CheckinError('too_large');
+        }
+
+        return ['doc' => $doc, 'reason' => 'built', 'hashes' => $b['hashes']];
+    }
+
+    /**
+     * The entries of the open days, without the document around them: ['days' => list|null, 'reason' =>
+     * 'no_open_days'|'too_many_rows'|null, 'hashes' => day => hash, 'last_closed', 'name_key', 'hours_omitted',
+     * 'left_out' => open days with stored rows beyond MAX_DAYS (counted only with $countLeftOut)]. $from and $to
+     * (YYYYMMDD) keep to the open days in that range. See build().
+     */
+    private static function days(Connection $c, int $now, ?int $rowLimit = null, ?int $from = null, ?int $to = null,
+                                 bool $countLeftOut = false): array
+    {
         $lastClosed = Dims::int($c->table('stat_chain')->max('day'));
-        $days = self::openDays($c, $lastClosed, $now);
+        $days = self::openDays($c, $lastClosed, $now, $from, $to, $countLeftOut ? 0 : self::MAX_DAYS);
+        $leftOut = max(0, count($days) - self::MAX_DAYS);
+        $days = array_slice($days, 0, self::MAX_DAYS);
+        $none = fn(string $reason) => ['days' => null, 'reason' => $reason, 'hashes' => [], 'last_closed' => $lastClosed,
+            'name_key' => null, 'hours_omitted' => false, 'left_out' => $leftOut];
         if ($days === []) {
-            return ['doc' => null, 'reason' => 'no_open_days', 'hashes' => []];
+            return $none('no_open_days');
         }
         if ($rowLimit !== null) {
             // the newest open days whose stored rows fit $rowLimit (the older open days also come with the next
@@ -555,7 +662,7 @@ final class Interim
                 $fit[] = $day;
             }
             if ($fit === []) {
-                return ['doc' => null, 'reason' => 'too_many_rows', 'hashes' => []];
+                return $none('too_many_rows');
             }
             $days = $fit;
         }
@@ -582,22 +689,118 @@ final class Interim
             $hashes[(string)$day] = self::dayHash($d);
             $out[] = $d;
         }
-        $acked = (array)($st['hashes'] ?? []);
-        $changed = $force;
-        foreach ($hashes as $day => $h) {
-            if (($acked[$day] ?? null) !== $h) {
-                $changed = true;
+
+        return ['days' => $out, 'reason' => null, 'hashes' => $hashes, 'last_closed' => $lastClosed,
+            'name_key' => $nameKey, 'hours_omitted' => $hours === null, 'left_out' => $leftOut];
+    }
+
+    /**
+     * The open days for df:stats export: ['doc' => array|null, 'reason' => null|'no_open_days'|'no_identity'|
+     * 'no_signing'|'busy'|'too_large'|'error', 'left_out' => int, 'error' => class name (reason 'error' only)].
+     * The document is an ordinary interim report (same builder, same install key signature) of the open days up to
+     * $now, restricted to [$from, $to] when given. The totals are read without the rollup lease (at most
+     * EXPORT_BUILD seconds); the lease is then taken only to number the document: the next seq is stored and a
+     * prepared document dropped (it would carry a lower seq), while the slot, the acknowledged totals, the backoff and
+     * the licence report's state stay as they are. No sent copy is written, nothing is sent.
+     */
+    public static function forExport(Connection $c, int $now, ?int $from = null, ?int $to = null): array
+    {
+        $out = fn(?array $doc, ?string $reason, int $leftOut = 0, ?\Throwable $e = null) => ['doc' => $doc,
+                'reason' => $reason, 'left_out' => $leftOut] + ($e === null ? [] : ['error' => get_class($e)]);
+        try {
+            $env = (string)Sql::state($c, 'env_id');
+            if ($env === '' || !Keys::hasIdentity($c)) {
+                return $out(null, 'no_identity');
+            }
+            if (!Keys::sodium()) {
+                return $out(null, 'no_signing');
+            }
+        } catch (\Throwable $e) {
+            return $out(null, Sql::isTransient($e) ? 'busy' : 'error', 0, Sql::isTransient($e) ? null : $e);
+        }
+        $t0 = microtime(true);
+        $wait = self::$exportLeaseWait ?? (float)self::EXPORT_LEASE_WAIT;
+        $lease = null;
+        $b = null;
+        $next = 0;
+        // a rollup that runs while the totals are read may move rows between the two tables they are read from: when
+        // the lease was taken by another runner meanwhile, the totals are read once more
+        for ($try = 0; $lease === null; $try++) {
+            if ($try >= 2) {
+                return $out(null, 'busy', $b['left_out'] ?? 0);
+            }
+            try {
+                $gen = Dims::int($c->table('stat_state')->where('name', Lease::NAME)->value('lease_gen'));
+                $b = Sql::withDeadline(self::EXPORT_BUILD, fn() => self::days($c, $now, null, $from, $to, true));
+            } catch (DeadlineReached $e) {
+                return $out(null, 'busy');
+            } catch (CheckinError $e) {
+                $tooLarge = $e->getMessage() === 'too_large';
+
+                return $out(null, $tooLarge ? 'too_large' : 'error', 0, $tooLarge ? null : $e);
+            } catch (\Throwable $e) {
+                return $out(null, Sql::isTransient($e) ? 'busy' : 'error', 0, Sql::isTransient($e) ? null : $e);
+            }
+            if ($b['days'] === null) {
+                return $out(null, $b['reason'], $b['left_out']);
+            }
+            try {
+                // the next rollup keeps its time: the lease is given back with the due time it had
+                $tl = microtime(true);
+                while (true) {
+                    $next = Dims::int(Sql::state($c, Lease::NEXT_AT));
+                    $lease = Lease::acquire($c, $now + (int)(microtime(true) - $t0));
+                    if ($lease !== null) {
+                        break;
+                    }
+                    if (microtime(true) - $tl + self::EXPORT_RETRY > $wait) {
+                        return $out(null, 'busy', $b['left_out']);
+                    }
+                    usleep(self::EXPORT_RETRY * 1000000);
+                }
+                if (Dims::int($c->table('stat_state')->where('name', Lease::NAME)->value('lease_gen')) !== $gen + 1) {
+                    $lease->release($next > 0 ? $next : $now, $now);
+                    $lease = null;
+                }
+            } catch (\Throwable $e) {
+                return $out(null, Sql::isTransient($e) ? 'busy' : 'error', $b['left_out'],
+                    Sql::isTransient($e) ? null : $e);
             }
         }
-        if (!$changed) {
-            return ['doc' => null, 'reason' => 'unchanged', 'hashes' => $hashes];
-        }
-        $doc = self::document($c, $now, $st, $out, $lastClosed, $nameKey, $hours === null);
-        if (strlen(Canonical::encode($doc)) > self::MAX_PLAIN) {
-            throw new CheckinError('too_large');
-        }
+        try {
+            $doc = $lease->transaction(function (Connection $c) use ($b, $now) {
+                $st = self::state($c);
+                $doc = self::document($c, $now, $st, $b['days'], $b['last_closed'], $b['name_key'],
+                    $b['hours_omitted']);
+                if (!isset($doc['signature'])) {
+                    throw new CheckinError('no_signing');
+                }
+                if (strlen(Canonical::encode($doc)) > self::MAX_PLAIN) {
+                    throw new CheckinError('too_large');
+                }
+                $st['seq'] = Dims::int($doc['seq']);
+                unset($st['prepared']);
+                Sql::setState($c, self::STATE, Canonical::encode($st), $now);
 
-        return ['doc' => $doc, 'reason' => 'built', 'hashes' => $hashes];
+                return $doc;
+            }, $now);
+
+            return $out($doc, null, $b['left_out']);
+        } catch (LeaseLost $e) {
+            return $out(null, 'busy', $b['left_out']);
+        } catch (CheckinError $e) {
+            $known = in_array($e->getMessage(), ['no_signing', 'too_large'], true);
+
+            return $out(null, $known ? $e->getMessage() : 'error', $b['left_out'], $known ? null : $e);
+        } catch (\Throwable $e) {
+            return $out(null, Sql::isTransient($e) ? 'busy' : 'error', $b['left_out'],
+                Sql::isTransient($e) ? null : $e);
+        } finally {
+            try {
+                $lease->release($next > 0 ? $next : $now, $now);
+            } catch (\Throwable $e) {
+            }
+        }
     }
 
     /** Hash of what makes a day's figures: the day, its totals, its requests per hour and its nodes. */
@@ -606,21 +809,33 @@ final class Interim
         return hash('sha256', Canonical::encode([$d['day'], $d['totals'], $d['request_hours'], $d['nodes']]));
     }
 
-    /** The days after $lastClosed with stored rows (hourly or staged), newest first, at most MAX_DAYS. */
-    private static function openDays(Connection $c, int $lastClosed, int $now): array
+    /**
+     * The days after $lastClosed with stored rows (hourly or staged), newest first, at most $limit (0: every one, for
+     * the count of an export), within [$from, $to] when given.
+     */
+    private static function openDays(Connection $c, int $lastClosed, int $now, ?int $from = null, ?int $to = null,
+                                     int $limit = self::MAX_DAYS): array
     {
         $days = [];
         $until = Sql::day($now + 86400);
+        if ($to !== null) {
+            $until = min($until, $to);
+        }
+        $after = $from !== null ? max($lastClosed, Sql::day(Sql::dayStart($from) - 86400)) : $lastClosed;
         foreach (['stat_hour', 'stat_bucket'] as $t) {
-            foreach ($c->table($t)->where('day', '>', $lastClosed)->where('day', '<=', $until)->distinct()
-                         ->orderBy('day', 'desc')->limit(self::MAX_DAYS)->pluck('day') as $d) {
+            $q = $c->table($t)->where('day', '>', $after)->where('day', '<=', $until)->distinct()
+                ->orderBy('day', 'desc');
+            if ($limit > 0) {
+                $q->limit($limit);
+            }
+            foreach ($q->pluck('day') as $d) {
                 $days[Dims::int($d)] = true;
             }
         }
         $days = array_keys($days);
         rsort($days);
 
-        return array_slice($days, 0, self::MAX_DAYS);
+        return $limit > 0 ? array_slice($days, 0, $limit) : $days;
     }
 
     /**
@@ -957,5 +1172,6 @@ final class Interim
         self::$groupCap = self::GROUP_CAP;
         self::$limitedRows = self::LIMITED_ROWS;
         self::$beforeTotals = null;
+        self::$exportLeaseWait = null;
     }
 }

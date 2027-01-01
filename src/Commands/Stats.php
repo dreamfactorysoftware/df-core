@@ -669,8 +669,14 @@ TEXT;
         $c = Sql::connection();
         // a licence report or a day close due within minutes comes first: no fold, no open days
         $yield = Interim::yieldsTo($c, null, $start);
+        $overdue = !$yield && Interim::overdue($c, null, $start);
         if ($yield) {
             $this->say('A licence report or day close is due within 10 minutes; export again after it.', 'warn');
+        } elseif ($overdue) {
+            // the next scheduled run sends it (or closes the day): the export takes neither the lease nor a fold
+            $this->say('A licence report or day close is due now and runs with the next scheduled rollup; export ' .
+                'again in 10 minutes.', 'warn');
+            $yield = true;
         } elseif (!Journal::mayCreate()) {
             $this->say('As root, requests still buffered on this server are left out; run the export as the web ' .
                 'server\'s user for figures up to this minute. The open days are built from the requests already ' .

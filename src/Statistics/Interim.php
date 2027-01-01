@@ -48,6 +48,8 @@ final class Interim
     public const BUDGET_START = 15.0;
     /** Seconds before a licence report or a day close during which no interim report starts. */
     public const YIELD = 600;
+    /** An export also gives way to a licence report or day close overdue by at most this (two scheduler cycles). */
+    public const EXPORT_OVERDUE = 600;
     /** Seconds a run with a time limit needs left to start, and keeps after the request. */
     public const START_LEFT = 1.5;
     public const END_RESERVE = 0.6;
@@ -552,6 +554,24 @@ final class Interim
         $daily ??= Checkin::state($c);
         foreach ([Checkin::dueAt($c, $daily, $now), self::nextCloseAt($c)] as $t) {
             if ($t !== null && $t > $now && $t <= $now + self::YIELD) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * True when a licence report or a day close was due at most EXPORT_OVERDUE seconds ago and has not run yet (a
+     * report pending and not in backoff, or a day that may close and is not closed): the next scheduled run does it,
+     * so an export gives way to it too. Longer overdue (no scheduler, no network) does not hold an export back.
+     * $daily: Checkin::state(), read when null.
+     */
+    public static function overdue(Connection $c, ?array $daily, int $now): bool
+    {
+        $daily ??= Checkin::state($c);
+        foreach ([Checkin::dueAt($c, $daily, $now), self::nextCloseAt($c)] as $t) {
+            if ($t !== null && $t <= $now && $t >= $now - self::EXPORT_OVERDUE) {
                 return true;
             }
         }

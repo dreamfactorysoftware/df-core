@@ -126,6 +126,69 @@ class ExportDailyUnchangedTest extends InterimTestCase
         $this->assertSame([], $this->got('daily'));
     }
 
+    /** The paths where two decoded documents differ. */
+    private static function diffPaths(mixed $a, mixed $b, string $at = ''): array
+    {
+        if (!is_array($a) || !is_array($b)) {
+            return $a === $b ? [] : [$at];
+        }
+        $out = [];
+        foreach (array_unique(array_merge(array_keys($a), array_keys($b))) as $k) {
+            $out = array_merge($out, self::diffPaths($a[$k] ?? null, $b[$k] ?? null, $at . '/' . $k));
+        }
+
+        return $out;
+    }
+
+    public function testAnExportBeforeTheDaysFirstRunChangesOnlyTheStateRowCountOfItsSnapshot()
+    {
+        // the accepted effect (same as df:stats interim before the first run): the export makes the interim report's
+        // state row before the day's snapshot is taken, so the snapshot's storage count of stat_state is higher; no
+        // figure, day, quality or send time changes
+        $t = $this->openDays();
+        Sql::setState($this->c, Checkin::STATE, Canonical::encode(['backoff_until' => $t + 3650 * 86400]));
+        $this->assertNotNull(Keys::installPublicKey($this->c));
+        Flusher::run(Budget::unlimited(), ['force' => true, 'lock_required' => false]);
+        Sql::purge();
+        DB::purge(Sql::$fixed);
+        copy($this->dir . '/a.sqlite', $this->dir . '/snapshot.sqlite');
+        $close = Sql::dayStart(self::D3) + 86400 + 2 * 86400 + 60;
+
+        $this->useStack('stat_control', $this->dir . '/a.sqlite');
+        $this->scheduledRun($t);
+        $this->scheduledRun($close);
+        $snapB = json_decode((string)$this->c->table('stat_snapshot')->where('day', self::D3)->value('doc'), true);
+        $plainB = Checkin::plaintext($this->c, $close);
+
+        Sql::purge();
+        DB::purge(Sql::$fixed);
+        copy($this->dir . '/snapshot.sqlite', $this->dir . '/a.sqlite');
+        $this->useStack('stat_exports', $this->dir . '/a.sqlite');
+        $this->assertSame([], $this->c->table('stat_snapshot')->where('day', self::D3)->pluck('day')->all());
+        $this->assertSame(0, $this->export($t - 60), Artisan::output());
+        $this->scheduledRun($t);
+        $this->scheduledRun($close);
+        $snapA = json_decode((string)$this->c->table('stat_snapshot')->where('day', self::D3)->value('doc'), true);
+        $plainA = Checkin::plaintext($this->c, $close);
+
+        $this->assertNotNull($snapB);
+        $changed = self::diffPaths($snapB, $snapA);
+        $this->assertNotSame([], $changed, 'the effect exists (if this fails, it is gone: update the design note)');
+        foreach ($changed as $path) {
+            $this->assertStringStartsWith('/storage/stat_state/', $path);
+        }
+        $strip = function (array $p): array {
+            foreach ($p['days'] as &$d) {
+                unset($d['snapshot'], $d['digest'], $d['prev_head'], $d['head']);
+            }
+
+            return $p;
+        };
+        $this->assertSame(array_column($plainB['days'], 'day'), array_column($plainA['days'], 'day'));
+        $this->assertSame(['/integrity/head', '/attestation', '/signature'], self::diffPaths($strip($plainB), $strip($plainA)),
+            'beside the snapshot only the digests that cover it change');
+    }
+
     public function testAnExportJustBeforeTheLicenceReportLeavesEverythingToIt()
     {
         $this->openDays();
@@ -156,6 +219,58 @@ class ExportDailyUnchangedTest extends InterimTestCase
         $before = count($this->got('daily'));
         $this->runAt($due);
         $this->assertCount($before + 1, $this->got('daily'));
+    }
+
+    public function testAnExportJustAfterTheLicenceReportWasDueLeavesItToTheNextScheduledRun()
+    {
+        $this->openDays();
+        $this->daily = fn(string $plain) => [503, ''];
+        $this->closeThrough(self::D1, self::D1);
+        Sql::setState($this->c, Checkin::STATE, Canonical::encode(['backoff_until' =>
+            Sql::dayStart(self::D1) + 86400 + 2 * 86400 + 7200]));
+        $due = Checkin::dueAt($this->c, Checkin::state($this->c), time());
+        $this->bucket([], self::D3, 20, 50);
+        $staged = $this->rows('stat_bucket');
+        $next = Sql::state($this->c, Lease::NEXT_AT);
+        $checkin = Sql::state($this->c, Checkin::STATE);
+        $gen = $this->c->table('stat_state')->where('name', Lease::NAME)->value('lease_gen');
+        // overdue by 1 s, before the next scheduled run: no fold, no lease, no seq; the open days are left out
+        $this->assertSame(0, $this->export($due + 1));
+        $this->assertStringContainsString('A licence report or day close is due now and runs with the next ' .
+            'scheduled rollup; export again in 10 minutes.', Artisan::output());
+        $f = json_decode(file_get_contents($this->dir . '/e-' . ($due + 1) . '.json'), true);
+        $this->assertSame('busy', $f['summary']['open_missing']);
+        $this->assertSame([self::D1], array_column($f['closed']['days'], 'day'));
+        $this->assertSame($staged, $this->rows('stat_bucket'));
+        $this->assertSame($next, Sql::state($this->c, Lease::NEXT_AT));
+        $this->assertSame($checkin, Sql::state($this->c, Checkin::STATE));
+        $this->assertSame($gen, $this->c->table('stat_state')->where('name', Lease::NAME)->value('lease_gen'),
+            'the rollup lease was not taken');
+        $this->assertArrayNotHasKey('seq', Interim::state($this->c));
+        // the scheduled run right after it sends the licence report
+        $this->daily = fn(string $plain) => [200, $this->dailyAck($plain)];
+        $before = count($this->got('daily'));
+        $this->runAt($due + 240);
+        $this->assertCount($before + 1, $this->got('daily'));
+    }
+
+    public function testALicenceReportLongOverdueDoesNotHoldTheExportBack()
+    {
+        $this->openDays();
+        $this->daily = fn(string $plain) => [503, ''];
+        $this->closeThrough(self::D1, self::D1);
+        Sql::setState($this->c, Checkin::STATE, Canonical::encode(['backoff_until' =>
+            Sql::dayStart(self::D1) + 86400 + 2 * 86400 + 7200]));
+        $due = Checkin::dueAt($this->c, Checkin::state($this->c), time());
+        $this->bucket([], self::D3, 20, 50);
+        // no scheduler and no network: the report stays due; after EXPORT_OVERDUE the export goes ahead as usual
+        $at = $due + Interim::EXPORT_OVERDUE + 1;
+        $this->assertFalse(Interim::overdue($this->c, null, $at));
+        $this->assertTrue(Interim::overdue($this->c, null, $due));
+        $this->assertSame(0, $this->export($at), Artisan::output());
+        $f = json_decode(file_get_contents($this->dir . '/e-' . $at . '.json'), true);
+        $this->assertNull($f['summary']['open_missing']);
+        $this->assertNotNull($f['open']);
     }
 
     public function testTheTotalsAreReadWithoutTheLease()
